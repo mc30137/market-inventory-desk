@@ -1,0 +1,33 @@
+# Local user credentials & persistent ledgers (NEVER commit)
+config.json
+excluded_items.json
+listed_assets.json
+purchase_ledger.json
+item_nameid_cache.json
+market_data_cache.json
+inventory_cache.json
+
+# Runtime logs
+*.log
+self_test.log
+error.log
+
+# PyInstaller & Python build artifacts
+build/
+dist/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Release / handoff archives & backup files
+*.zip
+*.bak
+*.bak_*
+
+# Local AI agent & IDE / OS metadata
+.workbuddy/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

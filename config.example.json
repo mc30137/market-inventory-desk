@@ -1,0 +1,21 @@
+{
+  "steam_id": "",
+  "session_id": "",
+  "steam_login_secure": "",
+  "remember_login": true,
+  "login_session_saved_at": "",
+  "proxy_url": "",
+  "buff_session": "",
+  "buff_device_id": "",
+  "strategy": "T1",
+  "max_listings_per_item": 25,
+  "enable_pyramid": true,
+  "pyramid_min_qty": 4,
+  "min_price_cny": 0.5,
+  "min_acceptable_price_cny": null,
+  "pricing_floor_ratio": 0.78,
+  "delay_min_sec": 1.5,
+  "delay_max_sec": 2.2,
+  "steamdt_api_key": "",
+  "csqaq_api_token": ""
+}

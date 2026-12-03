@@ -1,0 +1,636 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Dual-Horizon Pricing Engine (T+1 / T+14) & 4-State Regime Detector (src/pricing.py)
+===================================================================================
+Implements velocity-scaled Order Wall targeting, AetherSwap gap jumping,
+4-state market regime classification (BLEED / RALLY / CRASH_REBOUND / RANGE),
+Flash-Pump Circuit Breaker, and Pyramid Tiered Listing generation.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+from typing import Dict, List, Optional, Tuple
+
+from src.models import (
+    GAP_THRESHOLDS,
+    AppConfig,
+    InventoryGroup,
+    ItemValuation,
+    MarketMetrics,
+    OrderTier,
+    PricePoint,
+    PyramidBatch,
+    SteamFeeCalculator,
+)
+
+# Steam CNY market's absolute minimum buyer price: seller 1¢ + 1¢ + 1¢ fees.
+STEAM_ABS_MIN_BUYER_CNY = 0.03
+
+class SmartPricingEngine:
+    def __init__(self, config: AppConfig):
+        self.config = config
+
+    @staticmethod
+    def _vwap(pts: List[PricePoint]) -> float:
+        vol = sum(p.volume for p in pts)
+        if vol <= 0:
+            return sum(p.price_cny for p in pts) / len(pts) if pts else 0.0
+        return sum(p.price_cny * p.volume for p in pts) / vol
+
+    @staticmethod
+    def _filter_price_outliers(
+        pts: List[PricePoint], anchor: float
+    ) -> List[PricePoint]:
+        """Drop obvious bad prints (e.g. ¥333 for a ¥0.21 skin).
+
+        Steam's price history occasionally contains single-unit mispriced
+        sales that are hundreds of times above the live ask.  They would
+        otherwise dominate the volume-weighted averages and trigger a fake
+        "crash rebound" regime.
+        """
+        if not pts or anchor <= 0:
+            return pts
+        hi = anchor * 20.0
+        lo = anchor * 0.05
+        kept = [p for p in pts if lo <= p.price_cny <= hi]
+        return kept if kept else pts
+
+    @staticmethod
+    def _percentile(pts: List[PricePoint], q: float, trim_top: float = 0.05) -> float:
+        if not pts:
+            return 0.0
+        sp = sorted(pts, key=lambda p: p.price_cny)
+        tot = sum(max(1, p.volume) for p in sp)
+        target = tot * (1.0 - trim_top) * max(0.0, min(1.0, q))
+        acc = 0.0
+        for p in sp:
+            acc += max(1, p.volume)
+            if acc >= target:
+                return p.price_cny
+        return sp[-1].price_cny
+
+    @staticmethod
+    def _linreg_7d(pts: List[PricePoint], now_ts: dt.datetime) -> Tuple[float, float]:
+        buckets: Dict[int, List[PricePoint]] = {}
+        for p in pts:
+            d_ago = int((now_ts - p.timestamp).total_seconds() // 86400)
+            if 0 <= d_ago <= 7:
+                buckets.setdefault(7 - d_ago, []).append(p)
+        if len(buckets) < 3:
+            return 0.0, 0.0
+        xs = sorted(buckets.keys())
+        ys = [SmartPricingEngine._vwap(buckets[x]) for x in xs]
+        n = len(xs)
+        mx = sum(xs) / n
+        my = sum(ys) / n
+        if my <= 0:
+            return 0.0, 0.0
+        sxy = sum((xs[i] - mx) * (ys[i] - my) for i in range(n))
+        sxx = sum((xs[i] - mx) ** 2 for i in range(n))
+        syy = sum((ys[i] - my) ** 2 for i in range(n))
+        if sxx <= 1e-9 or syy <= 1e-9:
+            return 0.0, 0.0
+        slope = (sxy / sxx) / my
+        r2 = (sxy ** 2) / (sxx * syy)
+        return slope, max(0.0, min(1.0, r2))
+
+    @staticmethod
+    def _gap_threshold(price: float) -> float:
+        for ceil_p, abs_t, rel_t in GAP_THRESHOLDS:
+            if price < ceil_p:
+                return max(abs_t, price * rel_t)
+        return max(10.0, price * 0.015)
+
+    def _wall_and_gap(
+        self, tiers: List[OrderTier], wall_vol: int, ignore_dust: int
+    ) -> Tuple[float, str]:
+        if not tiers:
+            return 0.0, "无盘口"
+        filtered: List[OrderTier] = []
+        skipped = 0
+        for t in tiers:
+            if not filtered and t.tier_volume <= 3 and skipped + t.tier_volume <= ignore_dust:
+                skipped += t.tier_volume
+                continue
+            filtered.append(t)
+        if not filtered:
+            filtered = tiers
+
+        wall_t = filtered[-1]
+        wall_i = len(filtered) - 1
+        for idx, t in enumerate(filtered):
+            if (t.cumulative_volume - skipped) >= wall_vol:
+                wall_t = t
+                wall_i = idx
+                break
+
+        chosen = wall_t.price_cny
+        reason = f"动态卖单墙(前{wall_vol}件)@¥{wall_t.price_cny:.2f}"
+        acc = 0
+        for i in range(min(len(filtered) - 1, wall_i + 1)):
+            cp = filtered[i].price_cny
+            np_ = filtered[i + 1].price_cny
+            acc += filtered[i].tier_volume
+            if (np_ - cp) >= self._gap_threshold(cp) and acc <= max(ignore_dust * 2, wall_vol // 2):
+                chosen = round(np_ - 0.01, 2)
+                reason = f"跳过断层(¥{cp:.2f}→¥{np_:.2f}挂¥{chosen:.2f})"
+                break
+        else:
+            if wall_i > 0:
+                chosen = round(wall_t.price_cny - 0.01, 2)
+                reason = f"卡位卖单墙(前{wall_vol}件)@¥{chosen:.2f}"
+
+        return max(filtered[0].price_cny, chosen), reason
+
+    def evaluate_item(
+        self,
+        group: InventoryGroup,
+        tiers: List[OrderTier],
+        bid1: float,
+        history: List[PricePoint],
+        ext_cash: Optional[float] = None,
+    ) -> ItemValuation:
+        ask1 = tiers[0].price_cny if tiers else 1.0
+        bid1 = bid1 if bid1 > 0 else round(ask1 * 0.85, 2)
+        now_ts = history[-1].timestamp if history else dt.datetime.utcnow()
+
+        p24 = self._filter_price_outliers(
+            [p for p in history if (now_ts - p.timestamp).total_seconds() <= 86400],
+            ask1,
+        )
+        p7 = self._filter_price_outliers(
+            [p for p in history if (now_ts - p.timestamp).total_seconds() <= 7 * 86400],
+            ask1,
+        )
+        p14 = self._filter_price_outliers(
+            [p for p in history if (now_ts - p.timestamp).total_seconds() <= 14 * 86400],
+            ask1,
+        )
+        p30 = self._filter_price_outliers(
+            [p for p in history if (now_ts - p.timestamp).total_seconds() <= 30 * 86400],
+            ask1,
+        )
+
+        vwap_24h = self._vwap(p24) or ask1
+        vwap_7d = self._vwap(p7) or vwap_24h
+        vwap_14d = self._vwap(p14) or vwap_7d
+        vwap_30d = self._vwap(p30) or vwap_14d
+
+        p65_24h = self._percentile(p24 or p7, 0.65) or ask1
+        p85_14d = self._percentile(p14 or p30, 0.85) or ask1
+        p90_14d = self._percentile(p14 or p30, 0.90) or ask1
+
+        d_vol = max(10.0, sum(p.volume for p in p7) / 7.0) if p7 else 100.0
+        ev_pts = [p for p in p7 if p.timestamp.hour in (12, 13, 14, 15, 16, 17, 20, 21, 22, 23, 0)]
+        ev_vol = max(5.0, sum(p.volume for p in ev_pts) / 7.0) if ev_pts else d_vol * 0.38
+
+        p3h = [p for p in history if (now_ts - p.timestamp).total_seconds() <= 3 * 3600]
+        last_3h_vol = float(sum(p.volume for p in p3h))
+        exp_3h_vol = max(5.0, d_vol * (3.0 / 24.0))
+
+        slope_7d, r2_7d = self._linreg_7d(p7, now_ts)
+
+        if p14:
+            h14 = self._percentile(p14, 0.95, 0.02)
+            l14 = self._percentile(p14, 0.05, 0.02)
+            dd14 = (h14 - l14) / h14 if h14 > 0 else 0.0
+            reb = (ask1 - l14) / l14 if l14 > 0 else 0.0
+        else:
+            dd14, reb = 0.0, 0.0
+
+        # Flash-Pump Circuit Breaker
+        is_pump = False
+        pump_notes: List[str] = []
+        if vwap_7d > 0 and (ask1 / vwap_7d) >= 1.15 and last_3h_vol >= 3.8 * exp_3h_vol:
+            is_pump = True
+            pump_notes.append(
+                f"现价突破7日均价+{(ask1/vwap_7d - 1)*100:.1f}%且近3h成交激增{last_3h_vol/exp_3h_vol:.1f}倍"
+            )
+        elif vwap_7d > 0 and (ask1 / vwap_7d) >= 1.28:
+            is_pump = True
+            pump_notes.append(f"现价单边暴涨突破7日均价+{(ask1/vwap_7d - 1)*100:.1f}%")
+
+        cross_r: Optional[float] = None
+        if ext_cash and ext_cash > 0 and ask1 > 0:
+            cross_r = ext_cash / ask1
+            if cross_r >= self.config.cross_platform_pump_ratio:
+                is_pump = True
+                pump_notes.append(f"场外底价(¥{ext_cash:.2f})/Steam达{cross_r:.2f}，场外先行抢筹")
+
+        if dd14 >= 0.18 and reb >= 0.06:
+            regime, regime_cn = "CRASH_REBOUND", "暴跌后反弹"
+        elif vwap_7d < vwap_30d * 0.985 and slope_7d <= -0.003 and r2_7d >= 0.40:
+            regime, regime_cn = "BLEED", "连续阴跌期"
+        elif vwap_7d > vwap_30d * 1.01 and slope_7d >= 0.003 and r2_7d >= 0.35:
+            regime, regime_cn = "RALLY", "连续上涨期"
+        else:
+            regime, regime_cn = "RANGE", "常态震荡期"
+
+        # Use a display-only cost estimate when the user hasn't entered a real
+        # purchase price.  Never write it back into `group.unit_buy_cost_cny`,
+        # otherwise `save_user_item_prefs()` would persist the estimate as if
+        # the user had typed it (the old ¥10 fallback used to poison the
+        # whitelist with 10 * 0.70 = ¥7.00 for every item).
+        effective_cost = group.unit_buy_cost_cny
+        cost_is_estimated = False
+        if effective_cost <= 0:
+            if ext_cash and ext_cash > 0:
+                effective_cost = round(ext_cash, 2)
+            else:
+                effective_cost = round(
+                    vwap_7d * self.config.default_assumed_cash_ratio, 2
+                )
+            cost_is_estimated = True
+
+        metrics = MarketMetrics(
+            ask1_cny=ask1,
+            bid1_cny=bid1,
+            vwap_24h=vwap_24h,
+            vwap_7d=vwap_7d,
+            vwap_14d=vwap_14d,
+            vwap_30d=vwap_30d,
+            p65_24h=p65_24h,
+            p85_14d=p85_14d,
+            p90_14d=p90_14d,
+            daily_volume_7d=d_vol,
+            evening_peak_volume=ev_vol,
+            last_3h_volume=last_3h_vol,
+            expected_3h_volume=exp_3h_vol,
+            slope_7d_pct_per_day=slope_7d,
+            r_squared_7d=r2_7d,
+            drawdown_14d_pct=dd14,
+            rebound_from_low_pct=reb,
+            regime=regime,
+            regime_cn=regime_cn,
+            is_pump_alert=is_pump,
+            pump_reason="；".join(pump_notes),
+            external_cash_cny=ext_cash,
+            cross_platform_ratio=cross_r,
+            history=history,
+            tiers=tiers,
+        )
+
+        # Compute T+1 & T+14 prices
+        if regime == "BLEED":
+            w1 = max(3, int(round(ev_vol * 0.22)))
+            p_w1, n_w1 = self._wall_and_gap(tiers, w1, max(2, int(w1 * 0.15)))
+            t1_b = max(p_w1, round(p65_24h * 0.99, 2))
+            t1_r = f"[阴跌抢跑] {n_w1}，卡当晚开箱波峰快出"
+
+            w14 = max(5, int(round(ev_vol * 0.40)))
+            p_w14, _ = self._wall_and_gap(tiers, w14, 4)
+            t14_b = max(t1_b, p_w14, round(vwap_7d * 0.995, 2))
+            t14_r = f"[阴跌自动缩短] 日均跌{abs(slope_7d)*100:.2f}%，禁止死拿两周，改卡48h波峰防站岗"
+        elif regime == "RALLY":
+            w1 = max(5, int(round(ev_vol * 0.50)))
+            p_w1, n_w1 = self._wall_and_gap(tiers, w1, max(4, int(w1 * 0.25)))
+            bump = round(ask1 * (1.0 + max(0.01, slope_7d * 1.5)), 2)
+            t1_b = max(p_w1, bump, p65_24h)
+            t1_r = f"[上涨抬墙] {n_w1}，叠加日内上涨斜率"
+
+            w14 = max(15, int(round(d_vol * 1.5)))
+            p_w14, _ = self._wall_and_gap(tiers, w14, 8)
+            extrap = round(ask1 * (1.0 + min(0.22, max(0.04, slope_7d * 10.0))), 2)
+            t14_b = max(p_w14, p90_14d, extrap)
+            t14_r = f"[慢牛顺势外推] 10日趋势外推+周末P90波峰(¥{t14_b:.2f})防卖飞"
+        elif regime == "CRASH_REBOUND":
+            w1 = max(8, int(round(ev_vol * 0.45)))
+            p_w1, n_w1 = self._wall_and_gap(tiers, w1, max(6, int(w1 * 0.30)))
+            t1_b = max(p_w1, round(p65_24h * 1.02, 2))
+            t1_r = f"[反弹跳坑] 跳过首日解锁散户踩踏区，{n_w1}"
+
+            w14 = max(15, int(round(d_vol * 1.2)))
+            p_w14, _ = self._wall_and_gap(tiers, w14, 10)
+            t14_b = max(p_w14, round(max(p85_14d, vwap_14d * 1.06), 2), round(t1_b * 1.04, 2))
+            t14_r = f"[二次反弹波峰] 躲开首周抛压潮，锚定14日P85反弹阻力位(¥{t14_b:.2f})"
+        else:
+            w1 = max(4, int(round(ev_vol * 0.35)))
+            p_w1, n_w1 = self._wall_and_gap(tiers, w1, max(3, int(w1 * 0.20)))
+            t1_b = max(p_w1, round(p65_24h, 2))
+            t1_r = f"[晚间开箱潮汐] 锚定黄金档消化量({w1}件)，{n_w1}"
+
+            w14 = max(10, int(round(d_vol * 1.1)))
+            p_w14, _ = self._wall_and_gap(tiers, w14, 6)
+            t14_b = max(p_w14, round(p85_14d, 2), round(t1_b * 1.02, 2))
+            t14_r = f"[周末开箱波峰] 锚定14日P85分位与深墙阻力位(¥{t14_b:.2f})"
+
+        # --- Market-clearing price vs. user reservation price -------------
+        # `min_price_cny` must never be used as a listing price floor: doing so
+        # turned a real ¥0.21 market into a fake ¥0.50 listing.  Compute the
+        # market price from the live ask / VWAP, then decide separately whether
+        # the user is willing to sell at that price.
+        reservation_cny = (
+            self.config.min_acceptable_price_cny
+            if self.config.min_acceptable_price_cny is not None
+            else self.config.min_price_cny
+        )
+        history_floor = round(
+            vwap_7d * self.config.pricing_floor_ratio, 2
+        )
+        # Do not let an old/high VWAP drag a crashed low-price item far above
+        # the live ask.  15% is the outer bound for the history anchor.
+        effective_history_floor = min(
+            history_floor, round(ask1 * 1.15, 2)
+        )
+        t1_b = max(STEAM_ABS_MIN_BUYER_CNY, effective_history_floor, t1_b)
+        t14_b = max(t1_b, t14_b)
+
+        below_reservation = False
+        reservation_reason = ""
+        if (
+            reservation_cny is not None
+            and reservation_cny > 0
+            and ask1 < reservation_cny
+        ):
+            # The live market is already below the user's floor.  Keep the
+            # real market price for display, but never generate a sellable
+            # batch at either the fake floor or the user's higher floor.
+            t1_b = max(STEAM_ABS_MIN_BUYER_CNY, min(t1_b, ask1))
+            t14_b = max(t1_b, t14_b)
+            below_reservation = True
+            reservation_reason = (
+                f"市场可成交价 ¥{t1_b:.2f} 低于设定底价 ¥{reservation_cny:.2f}，已跳过上架"
+            )
+            t1_r = f"{t1_r}｜{reservation_reason}"
+
+        _, t1_s, t1_b_act = SteamFeeCalculator.buyer_yuan_to_seller(t1_b)
+        _, t14_s, t14_b_act = SteamFeeCalculator.buyer_yuan_to_seller(t14_b)
+
+        batches_t1 = self._build_pyramid(group, t1_b_act, metrics)
+        batches_t14 = self._build_pyramid(group, t14_b_act, metrics)
+
+        return ItemValuation(
+            group=group,
+            metrics=metrics,
+            t1_buyer_cny=t1_b_act,
+            t1_seller_cny=t1_s,
+            t1_reason=t1_r,
+            t14_buyer_cny=t14_b_act,
+            t14_seller_cny=t14_s,
+            t14_reason=t14_r,
+            halted_by_circuit_breaker=is_pump,
+            halt_reason=f"防卖飞自动锁仓：{metrics.pump_reason}" if is_pump else "",
+            effective_cost_cny=effective_cost,
+            cost_is_estimated=cost_is_estimated,
+            batches_t1=batches_t1,
+            batches_t14=batches_t14,
+            below_reservation_price=below_reservation,
+            reservation_reason=reservation_reason,
+        )
+
+    def rebuild_batches(
+        self,
+        group: InventoryGroup,
+        metrics: MarketMetrics,
+        t1_buyer_cny: float,
+        t14_buyer_cny: float,
+    ) -> Tuple[List[PyramidBatch], List[PyramidBatch]]:
+        """Re-split cached T+1/T+14 price levels onto a changed asset list.
+
+        Used by the v1.7 incremental sync when a previously cooldown-only item
+        unfreezes (its cached valuation has prices but no batches).
+        """
+        return (
+            self._build_pyramid(group, float(t1_buyer_cny or 0.0), metrics),
+            self._build_pyramid(group, float(t14_buyer_cny or 0.0), metrics),
+        )
+
+    def _build_pyramid(
+        self, group: InventoryGroup, base_buyer: float, metrics: MarketMetrics
+    ) -> List[PyramidBatch]:
+        assets = group.asset_ids[: self.config.max_listings_per_item]
+        tot = len(assets)
+        if tot == 0:
+            return []
+        if tot < self.config.pyramid_min_qty:
+            sc, sy, by = SteamFeeCalculator.buyer_yuan_to_seller(base_buyer)
+            return [PyramidBatch(1, assets, by, sy, sc, "单档基准价(100%)")]
+
+        if metrics.is_pump_alert or metrics.regime == "RALLY":
+            specs = [
+                (0.25, 1.00, "阶梯1-基准探路(25%)"),
+                (0.25, 1.04, "阶梯2-波段加速(+4%)"),
+                (0.20, 1.09, "阶梯3-主升浪卡位(+9%)"),
+                (0.15, 1.16, "阶梯4-突破溢价(+16%)"),
+                (0.15, 1.28, "阶梯5-防绝版天价(+28%)"),
+            ]
+        elif metrics.regime == "BLEED":
+            specs = [
+                (0.50, 1.00, "阶梯1-主力抢跑(50%)"),
+                (0.30, 1.01, "阶梯2-晚间波峰(+1%)"),
+                (0.20, 1.025, "阶梯3-周末脉冲(+2.5%)"),
+            ]
+        else:
+            specs = [
+                (0.35, 1.00, "阶梯1-基准主力(35%)"),
+                (0.30, 1.025, "阶梯2-次档卡位(+2.5%)"),
+                (0.20, 1.06, "阶梯3-周末波峰(+6%)"),
+                (0.15, 1.12, "阶梯4-脉冲摸高(+12%)"),
+            ]
+
+        res: List[PyramidBatch] = []
+        cur = 0
+        for idx, (w, m, note) in enumerate(specs, start=1):
+            if cur >= tot:
+                break
+            cnt = (tot - cur) if idx == len(specs) else min(tot - cur, max(1, int(round(tot * w))))
+            sub = assets[cur : cur + cnt]
+            cur += cnt
+            tb = max(base_buyer + (idx - 1) * 0.01, round(base_buyer * m, 2))
+            sc, sy, by = SteamFeeCalculator.buyer_yuan_to_seller(tb)
+            res.append(PyramidBatch(idx, sub, by, sy, sc, note))
+        return res
+
+
+# ---------------------------------------------------------------------------
+# Demo Dataset Generator (Includes Cases, Stickers & Self-Use Play Skins)
+# ---------------------------------------------------------------------------
+def build_demo_valuations(config: AppConfig) -> List[ItemValuation]:
+    engine = SmartPricingEngine(config)
+    now = dt.datetime(2026, 12, 2, 16, 0, 0)
+
+    def gen_hist(
+        base_p: float,
+        slope: float,
+        d_vol: int,
+        crash: bool = False,
+        pump: bool = False,
+    ) -> List[PricePoint]:
+        pts: List[PricePoint] = []
+        for d_off in range(30, -1, -1):
+            for hr in (2, 8, 14, 21):
+                ts = now - dt.timedelta(days=d_off, hours=(24 - hr))
+                t = 30 - d_off
+                if crash:
+                    if t < 18:
+                        p = base_p * 1.14
+                    elif t < 22:
+                        p = base_p * 0.78
+                    else:
+                        p = base_p * (0.83 + 0.024 * (t - 22))
+                else:
+                    p = base_p * (1.0 + slope * (t - 22))
+                if hr == 21:
+                    p *= 1.036
+                    v = int(d_vol * 0.42)
+                elif hr == 8:
+                    p *= 0.985
+                    v = int(d_vol * 0.15)
+                else:
+                    v = int(d_vol * 0.215)
+                pts.append(PricePoint(ts, round(p, 2), v))
+        if pump:
+            pts.append(
+                PricePoint(
+                    now - dt.timedelta(hours=1),
+                    round(base_p * 1.25, 2),
+                    d_vol * 2,
+                )
+            )
+        return pts
+
+    specs = [
+        (
+            InventoryGroup(
+                market_hash_name="Kilowatt Case",
+                market_name_cn="千瓦武器箱 (十月暴跌抄底反弹)",
+                app_id=730,
+                context_id=2,
+                is_commodity=True,
+                item_type="武器箱",
+                asset_ids=[f"300{i}" for i in range(45)],
+                excluded_self_use=False,
+                unit_buy_cost_cny=3.95,  # Bought during Oct panic dip!
+            ),
+            [
+                OrderTier(7.50, 3, 3),
+                OrderTier(7.62, 14, 17),
+                OrderTier(8.15, 42, 59),
+                OrderTier(8.30, 110, 169),
+                OrderTier(8.60, 290, 459),
+            ],
+            7.35,
+            gen_hist(7.60, 0.004, 480, crash=True),
+            5.55,
+        ),
+        (
+            InventoryGroup(
+                market_hash_name="Revolution Case",
+                market_name_cn="变革武器箱 (连续上涨慢牛)",
+                app_id=730,
+                context_id=2,
+                is_commodity=True,
+                item_type="武器箱",
+                asset_ids=[f"200{i}" for i in range(30)],
+                excluded_self_use=False,
+                unit_buy_cost_cny=4.15,
+            ),
+            [
+                OrderTier(5.80, 2, 2),
+                OrderTier(5.88, 12, 14),
+                OrderTier(6.18, 35, 49),
+                OrderTier(6.25, 90, 139),
+                OrderTier(6.40, 260, 399),
+            ],
+            5.65,
+            gen_hist(5.85, 0.0085, 520),
+            4.25,
+        ),
+        (
+            InventoryGroup(
+                market_hash_name="Dreams & Nightmares Case",
+                market_name_cn="梦魇武器箱 (近期缩量阴跌)",
+                app_id=730,
+                context_id=2,
+                is_commodity=True,
+                item_type="武器箱",
+                asset_ids=[f"100{i}" for i in range(25)],
+                excluded_self_use=False,
+                unit_buy_cost_cny=8.10,
+            ),
+            [
+                OrderTier(11.10, 2, 2),
+                OrderTier(11.28, 18, 20),
+                OrderTier(11.35, 45, 65),
+                OrderTier(11.48, 120, 185),
+                OrderTier(11.65, 310, 495),
+            ],
+            10.85,
+            gen_hist(11.30, -0.006, 430),
+            7.85,
+        ),
+        (
+            InventoryGroup(
+                market_hash_name="Sticker | Crown (Foil)",
+                market_name_cn="印花 | 皇冠（闪亮）[自用收藏]",
+                app_id=730,
+                context_id=2,
+                is_commodity=True,
+                item_type="珍藏印花",
+                asset_ids=["88801"],
+                excluded_self_use=True,  # Excluded self-use item!
+                unit_buy_cost_cny=2150.00,
+            ),
+            [
+                OrderTier(3180.00, 1, 1),
+                OrderTier(3250.00, 3, 4),
+            ],
+            2980.00,
+            gen_hist(3150.0, 0.001, 12),
+            2350.00,
+        ),
+        (
+            InventoryGroup(
+                market_hash_name="AK-47 | Vulcan (Field-Tested)",
+                market_name_cn="AK-47 | 火神 (久经沙场) [自用主战枪皮]",
+                app_id=730,
+                context_id=2,
+                is_commodity=False,
+                item_type="步枪皮肤",
+                asset_ids=["99901"],
+                excluded_self_use=True,  # Excluded self-use play skin!
+                unit_buy_cost_cny=1420.00,
+            ),
+            [
+                OrderTier(1980.00, 1, 1),
+                OrderTier(2020.00, 4, 5),
+            ],
+            1890.00,
+            gen_hist(1960.0, -0.001, 18),
+            1480.00,
+        ),
+        (
+            InventoryGroup(
+                market_hash_name="Paris 2023 Legends Sticker Capsule",
+                market_name_cn="2023巴黎锦标赛传奇组印花胶囊 (突发绝版扫货异动)",
+                app_id=730,
+                context_id=2,
+                is_commodity=True,
+                item_type="印花胶囊",
+                asset_ids=[f"400{i}" for i in range(40)],
+                excluded_self_use=False,
+                unit_buy_cost_cny=1.75,
+            ),
+            [
+                OrderTier(3.15, 5, 5),
+                OrderTier(3.40, 12, 17),
+                OrderTier(3.85, 25, 42),
+            ],
+            3.05,
+            gen_hist(2.50, 0.002, 600, pump=True),
+            2.65,
+        ),
+    ]
+
+    return [
+        engine.evaluate_item(grp, trs, b1, hist, ext)
+        for grp, trs, b1, hist, ext in specs
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Modern Dark-Theme Tkinter GUI Application
+# ---------------------------------------------------------------------------

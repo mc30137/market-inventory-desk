@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+v1.8 TurboSync speed-regression tests
+=====================================
+1. `QueryPriceHistory` gets its own session breaker (first item probes, the
+   rest jump straight to the legacy endpoint);
+2. an incremental re-price reuses the cached 6h history curve;
+3. self-use items skip the slow 30-day history pull;
+4. `upsert_valuation()` persists each item immediately without wiping others;
+5. the adaptive burst window / external-domain bypass / write spacing;
+6. startup auto-pull no longer blocks on the old 0.8s + 1.2s sleeps.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from typing import Any, Dict, List
+from unittest import mock
+
+import steam_autolister_gui as gui_mod
+from src.models import (
+    InventoryGroup,
+    ItemValuation,
+    MarketMetrics,
+    OrderTier,
+    PricePoint,
+)
+from src.pricing import SmartPricingEngine
+from src.storage import InventorySnapshotCache
+
+
+def _group(hash_name: str, assets: List[str], excluded: bool = False) -> InventoryGroup:
+    return InventoryGroup(
+        market_hash_name=hash_name,
+        market_name_cn=hash_name,
+        app_id=730,
+        context_id=2,
+        is_commodity=False,
+        item_type="武器皮肤",
+        asset_ids=list(assets),
+        excluded_self_use=excluded,
+    )
+
+
+def _valuation(group: InventoryGroup, ask1: float = 9.0) -> ItemValuation:
+    history = [
+        PricePoint(dt.datetime(2026, 12, 1, 20, 0), ask1, 50),
+        PricePoint(dt.datetime(2026, 12, 2, 20, 0), ask1, 60),
+    ]
+    metrics = MarketMetrics(
+        ask1_cny=ask1,
+        bid1_cny=ask1 * 0.9,
+        vwap_24h=ask1,
+        vwap_7d=ask1,
+        vwap_14d=ask1,
+        vwap_30d=ask1,
+        p65_24h=ask1,
+        p85_14d=ask1 * 1.1,
+        p90_14d=ask1 * 1.15,
+        daily_volume_7d=100.0,
+        evening_peak_volume=40.0,
+        last_3h_volume=10.0,
+        expected_3h_volume=12.5,
+        slope_7d_pct_per_day=0.01,
+        r_squared_7d=0.6,
+        drawdown_14d_pct=0.0,
+        rebound_from_low_pct=0.0,
+        regime="RANGE",
+        regime_cn="区间震荡",
+        is_pump_alert=False,
+        pump_reason="",
+        history=history,
+    )
+    return SmartPricingEngine(gui_mod.AppConfig()).evaluate_item(
+        group, [OrderTier(ask1, 10, 10)], ask1 * 0.9, history, None
+    )
+
+
+class _TempConfigMixin:
+    def make_config(self) -> Any:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        return gui_mod.AppConfig(
+            steam_id="76561198123456789",
+            session_id="abcdef0123456789abcdef01",
+            steam_login_secure="76561198123456789||fake",
+            config_file=os.path.join(self._tmp.name, "config.json"),
+            exclusion_file=os.path.join(self._tmp.name, "excluded_items.json"),
+            listed_assets_file=os.path.join(self._tmp.name, "listed_assets.json"),
+            purchase_ledger_file=os.path.join(self._tmp.name, "purchase_ledger.json"),
+            inventory_cache_file=os.path.join(self._tmp.name, "inventory_cache.json"),
+        )
+
+
+class TestHistoryBreaker(unittest.TestCase):
+    def test_query_price_history_breaker_skips_new_api_after_first_failure(self) -> None:
+        client = gui_mod.SteamClient(gui_mod.AppConfig())
+        with mock.patch.object(
+            client, "_query_action", side_effect=RuntimeError("timeout")
+        ) as query_action, mock.patch.object(
+            client, "request_json", return_value={"prices": []}
+        ):
+            self.assertEqual(client.fetch_history("AK-47 | Redline", fast_mode=True), [])
+            self.assertFalse(client._history_channel_open())
+            self.assertEqual(client.fetch_history("Kilowatt Case", fast_mode=True), [])
+
+        # The unreachable new API is only probed once for the whole session.
+        self.assertEqual(query_action.call_count, 1)
+
+
+class TestHistoryReuse(_TempConfigMixin, unittest.TestCase):
+    def test_incremental_reprice_reuses_cached_history(self) -> None:
+        hash_name = "AK-47 | Redline (Field-Tested)"
+        cfg = self.make_config()
+        backend = gui_mod.AppleDesktopBackend(cfg)
+        backend.snapshot_cache.sync_from_valuations([_valuation(_group(hash_name, ["a1"]))])
+
+        tiers = [OrderTier(9.0, 5, 5)]
+        # Simulate a forced re-price while the cache still holds fresh history.
+        with mock.patch.object(
+            backend.client,
+            "fetch_inventory_groups",
+            return_value=[_group(hash_name, ["a1"])],
+        ), mock.patch.object(
+            backend.snapshot_cache,
+            "compute_diff",
+            return_value={
+                "addedCount": 0,
+                "removedCount": 0,
+                "unfrozenCount": 0,
+                "reusedHashCount": 0,
+                "totalHashCount": 1,
+                "firstRun": False,
+                "newHashNames": [hash_name],
+            },
+        ), mock.patch.object(
+            backend.client, "fetch_orderbook", return_value=(tiers, 8.5)
+        ) as orderbook, mock.patch.object(
+            backend.client, "fetch_history"
+        ) as history, mock.patch.object(
+            backend.client, "fetch_external_cash_price", return_value=None
+        ):
+            ok, message = backend.fetch_real_inventory(incremental=True)
+
+        self.assertTrue(ok, message)
+        self.assertEqual(orderbook.call_count, 1)
+        self.assertEqual(history.call_count, 0)
+        self.assertTrue(backend.valuations[0].metrics.history)
+
+    def test_self_use_items_skip_the_30_day_history_pull(self) -> None:
+        cfg = self.make_config()
+        backend = gui_mod.AppleDesktopBackend(cfg)
+        group = _group("★ Karambit | Fade (Factory New)", ["k1"], excluded=True)
+        tiers = [OrderTier(9000.0, 2, 2)]
+
+        with mock.patch.object(
+            backend.client, "fetch_inventory_groups", return_value=[group]
+        ), mock.patch.object(
+            backend.client, "fetch_orderbook", return_value=(tiers, 8500.0)
+        ), mock.patch.object(
+            backend.client, "fetch_history", side_effect=AssertionError("no history")
+        ) as history, mock.patch.object(
+            backend.client, "fetch_external_cash_price", return_value=None
+        ):
+            ok, message = backend.fetch_real_inventory(incremental=True)
+
+        self.assertTrue(ok, message)
+        self.assertEqual(history.call_count, 0)
+        self.assertTrue(backend.valuations[0].group.excluded_self_use)
+        self.assertGreater(backend.valuations[0].t1_buyer_cny, 0)
+
+
+class TestPerItemPersistence(_TempConfigMixin, unittest.TestCase):
+    def test_upsert_valuation_keeps_previous_items_and_writes_immediately(self) -> None:
+        cfg = self.make_config()
+        cache = InventorySnapshotCache(cfg.inventory_cache_file, cfg.steam_id)
+        first = _valuation(_group("Gallery Case", ["g1"]))
+        cache.sync_from_valuations([first])
+
+        second = _valuation(_group("Kilowatt Case", ["k1", "k2"]))
+        cache.upsert_valuation(second)
+
+        reloaded = InventorySnapshotCache(cfg.inventory_cache_file, cfg.steam_id)
+        self.assertEqual(
+            set(reloaded.valuations), {"Gallery Case", "Kilowatt Case"}
+        )
+        self.assertEqual(reloaded.asset_index["k2"]["hash_name"], "Kilowatt Case")
+        with open(cfg.inventory_cache_file, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["schema_version"], 1)
+
+
+class TestAdaptiveThrottle(unittest.TestCase):
+    def test_burst_sustain_window_and_external_bypass(self) -> None:
+        client = gui_mod.SteamClient(gui_mod.AppConfig())
+        captured: List[tuple] = []
+
+        def fake_uniform(lo: float, hi: float) -> float:
+            captured.append((round(lo, 2), round(hi, 2)))
+            return (lo + hi) / 2.0
+
+        with mock.patch("time.sleep"), mock.patch(
+            "src.steam_client.random.uniform", side_effect=fake_uniform
+        ):
+            for _ in range(9):
+                client._throttle(url="https://steamcommunity.com/market/priceoverview/")
+            client._throttle(write=True, url="https://steamcommunity.com/market/sellitem/")
+            before = len(captured)
+            client._throttle(url="https://open.steamdt.com/open/cs2/v1/price/single")
+
+        self.assertEqual(captured[0], (0.35, 0.5))
+        self.assertEqual(captured[7], (0.35, 0.5))
+        self.assertEqual(captured[8], (0.65, 0.95))
+        self.assertEqual(captured[9], (1.5, 2.2))
+        # External open-platform calls are not routed through the Steam bucket.
+        self.assertEqual(len(captured), before)
+
+
+class TestStartupNoBlockingSleep(_TempConfigMixin, unittest.TestCase):
+    def test_startup_uses_saved_session_without_two_second_sleep(self) -> None:
+        cfg = self.make_config()
+        cfg.buff_session = "buff-cookie"
+        backend = gui_mod.AppleDesktopBackend(cfg)
+        started = threading.Event()
+        sleeps: List[float] = []
+
+        def fake_sleep(sec: float) -> None:
+            sleeps.append(float(sec))
+
+        with mock.patch("time.sleep", side_effect=fake_sleep), mock.patch.object(
+            backend,
+            "start_inventory_sync",
+            side_effect=lambda **kwargs: started.set(),
+        ) as start_sync:
+            backend.start_startup_auto_pull_if_ready()
+            self.assertTrue(started.wait(2.0), "startup sync did not start")
+
+        self.assertEqual(start_sync.call_count, 1)
+        self.assertEqual(start_sync.call_args.kwargs.get("incremental"), True)
+        self.assertTrue(all(s < 0.5 for s in sleeps), sleeps)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
