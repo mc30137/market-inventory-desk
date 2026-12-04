@@ -361,6 +361,7 @@ class SmartPricingEngine:
 
         batches_t1 = self._build_pyramid(group, t1_b_act, metrics)
         batches_t14 = self._build_pyramid(group, t14_b_act, metrics)
+        dl_plan = self.compute_deadline_plan(group, metrics, t1_b_act, t14_b_act)
 
         return ItemValuation(
             group=group,
@@ -379,7 +380,181 @@ class SmartPricingEngine:
             batches_t14=batches_t14,
             below_reservation_price=below_reservation,
             reservation_reason=reservation_reason,
+            deadline_date=dl_plan["deadline_date"],
+            deadline_effective_days=dl_plan["deadline_effective_days"],
+            deadline_missed_by_cooldown=dl_plan["deadline_missed_by_cooldown"],
+            deadline_buyer_cny=dl_plan["deadline_buyer_cny"],
+            deadline_seller_cny=dl_plan["deadline_seller_cny"],
+            deadline_reason=dl_plan["deadline_reason"],
+            batches_deadline=dl_plan["batches_deadline"],
         )
+
+
+    @staticmethod
+    def parse_deadline_datetime(date_str: str) -> Optional[dt.datetime]:
+        raw = str(date_str or "").strip()
+        if not raw:
+            return None
+        for fmt, add_eod in (
+            ("%Y-%m-%d %H:%M:%S", False),
+            ("%Y-%m-%d %H:%M", False),
+            ("%Y-%m-%d", True),
+            ("%Y/%m/%d", True),
+        ):
+            try:
+                parsed = dt.datetime.strptime(raw, fmt)
+                if add_eod:
+                    parsed = parsed.replace(hour=23, minute=59, second=59)
+                return parsed
+            except ValueError:
+                continue
+        return None
+
+    def compute_deadline_plan(
+        self,
+        group: InventoryGroup,
+        metrics: MarketMetrics,
+        t1_b_act: float,
+        t14_b_act: float,
+        now: Optional[dt.datetime] = None,
+    ) -> Dict[str, Any]:
+        """Compute target sell-by deadline price & pyramid batches for one item.
+
+        Accounts for:
+        1. Whether the item is still in 7-day trade protection (`cooldown_until`),
+           so effective selling window = `deadline_dt - max(now, unlock_dt)`.
+        2. Daily turnover volume vs holding quantity (`absorption_days`).
+        3. Continuous horizon interpolation between emergency undercut (`ask1 - 0.01`),
+           `T+1` (24h fast clearing), and `T+14` (14-day peak).
+        """
+        now_dt = now or dt.datetime.now()
+        raw_date = str(
+            getattr(group, "target_sell_by_date", "")
+            or getattr(self.config, "target_sell_by_date", "")
+            or ""
+        ).strip()
+        deadline_dt = self.parse_deadline_datetime(raw_date)
+        if deadline_dt is None:
+            _, t1_s, t1_b = SteamFeeCalculator.buyer_yuan_to_seller(t1_b_act)
+            return {
+                "deadline_date": "",
+                "deadline_effective_days": 0.0,
+                "deadline_missed_by_cooldown": False,
+                "deadline_buyer_cny": t1_b,
+                "deadline_seller_cny": t1_s,
+                "deadline_reason": "未设置卖出截止日（默认沿用 T+1 快出价）",
+                "batches_deadline": self._build_pyramid(group, t1_b, metrics),
+            }
+
+        # Determine earliest time this item can actually be listed on the market
+        unlock_dt = now_dt
+        if group.marketable_quantity == 0 and group.cooldown_quantity > 0:
+            cd_dt = self.parse_deadline_datetime(str(group.cooldown_until or ""))
+            if cd_dt is not None:
+                unlock_dt = max(now_dt, cd_dt)
+            else:
+                est_days = float(group.cooldown_remaining_days or 7.0)
+                unlock_dt = now_dt + dt.timedelta(days=max(0.5, est_days))
+
+        effective_days = (deadline_dt - unlock_dt).total_seconds() / 86400.0
+        daily_vol = max(1.0, float(metrics.daily_volume_7d or 1.0))
+        qty = max(1, int(group.quantity or 1))
+        absorption_days = min(6.0, qty / max(1.0, daily_vol * 0.25))
+        net_window_days = effective_days - max(0.0, absorption_days - 0.4)
+
+        ask1 = max(STEAM_ABS_MIN_BUYER_CNY, float(metrics.ask1_cny or t1_b_act))
+        bid1 = float(metrics.bid1_cny or 0.0)
+        undercut_ask = max(STEAM_ABS_MIN_BUYER_CNY, round(ask1 - 0.01, 2))
+        missed_by_cooldown = False
+
+        if group.marketable_quantity == 0 and group.cooldown_quantity > 0 and effective_days < 0:
+            missed_by_cooldown = True
+            target_b = undercut_ask
+            reason = (
+                f"⚠️ 冷却解冻({group.cooldown_until or '约7天后'})晚于截止日({raw_date})，"
+                f"无法赶在该日期前上架；解冻后建议压卖一(¥{target_b:.2f})极速出货"
+            )
+            flat_only = True
+        elif effective_days <= 0.5 or net_window_days <= 0.25:
+            urgent_price = max(
+                STEAM_ABS_MIN_BUYER_CNY,
+                bid1 if (bid1 > 0 and bid1 >= ask1 * 0.88) else max(STEAM_ABS_MIN_BUYER_CNY, round(ask1 - 0.02, 2)),
+            )
+            target_b = min(undercut_ask, urgent_price)
+            reason = (
+                f"[🔥 距截止日({raw_date})仅剩{max(0.0, effective_days*24):.1f}h·临期必出] "
+                f"压卖一/贴求购(¥{target_b:.2f})单档全推，防错过促销降价"
+            )
+            flat_only = True
+        elif net_window_days <= 1.8:
+            target_b = min(t1_b_act, undercut_ask)
+            reason = (
+                f"[⚡ 距截止日({raw_date})有效售期{effective_days:.1f}天·抢跑必出] "
+                f"压当前卖一1分(¥{target_b:.2f})单档插队优先成交"
+            )
+            flat_only = True
+        elif net_window_days <= 3.5:
+            target_b = t1_b_act
+            reason = (
+                f"[📅 距截止日({raw_date})有效售期{effective_days:.1f}天·T+1档] "
+                f"锚定24h晚间波峰价(¥{target_b:.2f})稳健出清"
+            )
+            flat_only = False
+        elif net_window_days < 11.0:
+            alpha = min(1.0, max(0.0, (net_window_days - 2.0) / 9.0))
+            target_b = round(t1_b_act + alpha * (t14_b_act - t1_b_act), 2)
+            reason = (
+                f"[📅 距截止日({raw_date})有效售期{effective_days:.1f}天·按期插值] "
+                f"按剩余窗口在T+1与T+14间取{int(round(alpha*100))}%分位(¥{target_b:.2f})"
+            )
+            flat_only = False
+        else:
+            target_b = t14_b_act
+            reason = (
+                f"[📅 距截止日({raw_date})有效售期{effective_days:.1f}天·窗口充裕] "
+                f"采用T+14双周波峰价(¥{target_b:.2f})最大化到手余额"
+            )
+            flat_only = False
+
+        sc, sy, by = SteamFeeCalculator.buyer_yuan_to_seller(target_b)
+        if flat_only:
+            assets = group.asset_ids[: self.config.max_listings_per_item]
+            batches_dl = (
+                [PyramidBatch(1, assets, by, sy, sc, f"截止日必出单档({raw_date})")]
+                if assets
+                else []
+            )
+        else:
+            batches_dl = self._build_pyramid(group, by, metrics)
+
+        return {
+            "deadline_date": raw_date,
+            "deadline_effective_days": round(effective_days, 2),
+            "deadline_missed_by_cooldown": missed_by_cooldown,
+            "deadline_buyer_cny": by,
+            "deadline_seller_cny": sy,
+            "deadline_reason": reason,
+            "batches_deadline": batches_dl,
+        }
+
+    def recompute_deadline_for_valuation(
+        self, val: ItemValuation, now: Optional[dt.datetime] = None
+    ) -> None:
+        """In-place refresh of deadline pricing when user changes target sell-by date."""
+        plan = self.compute_deadline_plan(
+            val.group,
+            val.metrics,
+            val.t1_buyer_cny,
+            val.t14_buyer_cny,
+            now=now,
+        )
+        val.deadline_date = plan["deadline_date"]
+        val.deadline_effective_days = plan["deadline_effective_days"]
+        val.deadline_missed_by_cooldown = plan["deadline_missed_by_cooldown"]
+        val.deadline_buyer_cny = plan["deadline_buyer_cny"]
+        val.deadline_seller_cny = plan["deadline_seller_cny"]
+        val.deadline_reason = plan["deadline_reason"]
+        val.batches_deadline = plan["batches_deadline"]
 
     def rebuild_batches(
         self,

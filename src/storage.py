@@ -64,6 +64,8 @@ class PersistenceManager:
             "buff_session": cfg.buff_session if include_secrets else "",
             "buff_device_id": cfg.buff_device_id if include_secrets else "",
             "strategy": cfg.strategy,
+            "target_sell_by_date": getattr(cfg, "target_sell_by_date", ""),
+            "deadline_urgent_hours": getattr(cfg, "deadline_urgent_hours", 36.0),
             "max_listings_per_item": cfg.max_listings_per_item,
             "enable_pyramid": cfg.enable_pyramid,
             "pyramid_min_qty": cfg.pyramid_min_qty,
@@ -111,6 +113,11 @@ class PersistenceManager:
                 for k, v in (data.get("buy_costs") or {}).items()
                 if float(v or 0) > 0
             },
+            "sell_by_dates": {
+                str(k): str(v).strip()
+                for k, v in (data.get("sell_by_dates") or {}).items()
+                if str(v or "").strip()
+            },
         }
         cleared = [str(x) for x in (data.get("legacy_cleared_hashes") or []) if str(x)]
         if cleared:
@@ -155,6 +162,7 @@ class PersistenceManager:
                 "user_excluded_hashes": hashes,
                 "user_excluded_asset_ids": data.get("user_excluded_asset_ids") or [],
                 "buy_costs": data.get("buy_costs") or {},
+                "sell_by_dates": data.get("sell_by_dates") or {},
             },
         )
 
@@ -179,6 +187,41 @@ class PersistenceManager:
                 "user_excluded_hashes": data.get("user_excluded_hashes") or [],
                 "user_excluded_asset_ids": data.get("user_excluded_asset_ids") or [],
                 "buy_costs": merged,
+                "sell_by_dates": data.get("sell_by_dates") or {},
+            },
+        )
+
+    @staticmethod
+    def load_sell_by_dates(path: str = "excluded_items.json") -> Dict[str, str]:
+        data = PersistenceManager._read_exclusion_file(path)
+        out: Dict[str, str] = {}
+        for k, v in (data.get("sell_by_dates") or {}).items():
+            s = str(v or "").strip()
+            if s:
+                out[str(k)] = s
+        return out
+
+    @staticmethod
+    def save_item_sell_by_date(
+        hash_name: str, sell_by_date: str, path: str = "excluded_items.json"
+    ) -> None:
+        name = str(hash_name or "").strip()
+        if not name:
+            return
+        data = PersistenceManager._read_exclusion_file(path)
+        dates = dict(data.get("sell_by_dates") or {})
+        clean_date = str(sell_by_date or "").strip()
+        if clean_date:
+            dates[name] = clean_date
+        else:
+            dates.pop(name, None)
+        PersistenceManager._write_exclusion_file(
+            path,
+            {
+                "user_excluded_hashes": data.get("user_excluded_hashes") or [],
+                "user_excluded_asset_ids": data.get("user_excluded_asset_ids") or [],
+                "buy_costs": data.get("buy_costs") or {},
+                "sell_by_dates": dates,
             },
         )
 

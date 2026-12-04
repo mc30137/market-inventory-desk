@@ -31,6 +31,107 @@ from src.models import (
     SellResult,
 )
 
+
+HOT_MARKET_CATALOG: List[Dict[str, Any]] = [
+    {
+        "hashName": "Kilowatt Case",
+        "cnName": "千瓦武器箱",
+        "itemType": "武器箱",
+        "isCommodity": True,
+        "suggestedBuffCost": 3.95,
+        "defaultAskCny": 7.50,
+    },
+    {
+        "hashName": "Revolution Case",
+        "cnName": "变革武器箱",
+        "itemType": "武器箱",
+        "isCommodity": True,
+        "suggestedBuffCost": 2.45,
+        "defaultAskCny": 4.35,
+    },
+    {
+        "hashName": "Dreams & Nightmares Case",
+        "cnName": "梦魇武器箱",
+        "itemType": "武器箱",
+        "isCommodity": True,
+        "suggestedBuffCost": 8.10,
+        "defaultAskCny": 13.80,
+    },
+    {
+        "hashName": "Fracture Case",
+        "cnName": "裂空武器箱",
+        "itemType": "武器箱",
+        "isCommodity": True,
+        "suggestedBuffCost": 1.65,
+        "defaultAskCny": 2.95,
+    },
+    {
+        "hashName": "Recoil Case",
+        "cnName": "反冲武器箱",
+        "itemType": "武器箱",
+        "isCommodity": True,
+        "suggestedBuffCost": 1.15,
+        "defaultAskCny": 2.05,
+    },
+    {
+        "hashName": "Gallery Case",
+        "cnName": "画廊武器箱",
+        "itemType": "武器箱",
+        "isCommodity": True,
+        "suggestedBuffCost": 4.60,
+        "defaultAskCny": 7.90,
+    },
+    {
+        "hashName": "Anubis Collection Package",
+        "cnName": "阿努比斯收藏包",
+        "itemType": "纪念包/收藏包",
+        "isCommodity": True,
+        "suggestedBuffCost": 9.84,
+        "defaultAskCny": 15.20,
+    },
+    {
+        "hashName": "Copenhagen 2024 Contenders Sticker Capsule",
+        "cnName": "2024年哥本哈根锦标赛竞争组印花胶囊",
+        "itemType": "印花胶囊",
+        "isCommodity": True,
+        "suggestedBuffCost": 1.25,
+        "defaultAskCny": 2.05,
+    },
+    {
+        "hashName": "Copenhagen 2024 Legends Sticker Capsule",
+        "cnName": "2024年哥本哈根锦标赛传奇组印花胶囊",
+        "itemType": "印花胶囊",
+        "isCommodity": True,
+        "suggestedBuffCost": 1.28,
+        "defaultAskCny": 2.10,
+    },
+    {
+        "hashName": "Austin 2025 Legends Autograph Capsule",
+        "cnName": "2025年奥斯汀锦标赛传奇组亲笔签名胶囊",
+        "itemType": "印花胶囊",
+        "isCommodity": True,
+        "suggestedBuffCost": 1.32,
+        "defaultAskCny": 2.12,
+    },
+    {
+        "hashName": "2020 RMR Contenders",
+        "cnName": "2020 RMR 竞争组战队胶囊",
+        "itemType": "印花胶囊",
+        "isCommodity": True,
+        "suggestedBuffCost": 1.31,
+        "defaultAskCny": 2.08,
+    },
+    {
+        "hashName": "AK-47 | Slate (Field-Tested)",
+        "cnName": "AK-47 | 墨岩 (久经沙场)",
+        "itemType": "武器皮肤",
+        "isCommodity": False,
+        "suggestedBuffCost": 17.50,
+        "defaultAskCny": 26.80,
+    },
+]
+
+
 class SteamClient(ListingPatrolMixin):
     def __init__(self, config: AppConfig):
         self.config = config
@@ -45,6 +146,7 @@ class SteamClient(ListingPatrolMixin):
         self._history_breaker_until: float = 0.0
         # v1.8: adaptive read burst window (burst first, then sustained).
         self._read_req_count: int = 0
+        self.last_protected_context_error: str = ""
         self.nameid_cache: Dict[str, int] = dict(BUILTIN_ITEM_NAMEIDS)
         if os.path.exists(config.cache_file):
             try:
@@ -426,19 +528,27 @@ class SteamClient(ListingPatrolMixin):
 
         `contextid=16` is an owner-private endpoint: it needs the logged-in
         cookies plus an inventory `Referer`.  A failure there must not abort
-        the whole sync, hence `strict=False`.
+        the whole sync, hence `strict=False`, while recording
+        `self.last_protected_context_error` so cached 7-day CD items are preserved.
         """
         assets_all: List[Dict[str, Any]] = []
         desc_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
         start_assetid: Optional[str] = None
         is_secondary = int(context_id) != int(self.config.context_id)
-        headers = self._inventory_referer() if is_secondary else None
+        if is_secondary:
+            self.last_protected_context_error = ""
+        headers = self._inventory_referer()
+        headers["X-Requested-With"] = "XMLHttpRequest"
         request_kwargs: Dict[str, Any] = {"extra_headers": headers}
         if not strict:
-            # A missing/empty contextid=16 must fail fast: the default 4x20s
-            # retry budget would otherwise stall every routine sync.
+            # Allow 2 attempts so a single 429 or transient timeout after contextid=2
+            # actually retries once instead of immediately dropping all 7-day CD items.
             request_kwargs.update(
-                {"max_retries_override": 1, "timeout_override": 8.0}
+                {
+                    "max_retries_override": 2,
+                    "backoff_429_override": 3.0,
+                    "timeout_override": 10.0,
+                }
             )
 
         while True:
@@ -452,13 +562,17 @@ class SteamClient(ListingPatrolMixin):
             )
             try:
                 data = self.request_json(url, **request_kwargs)
-            except Exception:
+            except Exception as exc:
                 if strict:
                     raise
+                if is_secondary:
+                    self.last_protected_context_error = str(exc)
                 return [], {}
             if not data or not data.get("success"):
                 if strict:
                     raise RuntimeError("读取 Steam 库存失败，请检查 Cookie 或加速器状态")
+                if is_secondary:
+                    self.last_protected_context_error = f"success={data.get('success') if isinstance(data, dict) else 'null'}"
                 return [], {}
 
             for d in data.get("descriptions", []):
@@ -1144,4 +1258,151 @@ class SteamClient(ListingPatrolMixin):
         res = self.sell_item_structured(asset_id, seller_cents)
         return res.success, res.message
 
+    def get_default_market_catalog(self) -> List[Dict[str, Any]]:
+        """Returns the built-in curated catalog of popular CS2 market commodities."""
+        return [dict(item) for item in HOT_MARKET_CATALOG]
+
+    def search_market_items(
+        self, query: str = "", count: int = 12
+    ) -> List[Dict[str, Any]]:
+        """
+        Searches current items on the Steam Community Market via
+        GET /market/search/render/?query=...&appid=730&norender=1
+        and merges/falls back to HOT_MARKET_CATALOG so both Chinese and English
+        queries work reliably even when Steam search is rate-limited.
+        """
+        q = (query or "").strip()
+        q_lower = q.lower()
+        catalog_by_hash = {
+            str(entry["hashName"]): dict(entry) for entry in HOT_MARKET_CATALOG
+        }
+
+        # Filter built-in catalog by Chinese or English keyword
+        matched_catalog: List[Dict[str, Any]] = []
+        for entry in HOT_MARKET_CATALOG:
+            if (
+                not q_lower
+                or q_lower in str(entry["cnName"]).lower()
+                or q_lower in str(entry["hashName"]).lower()
+                or q_lower in str(entry["itemType"]).lower()
+            ):
+                matched_catalog.append(dict(entry))
+
+        results: List[Dict[str, Any]] = []
+        seen_hashes = set()
+
+        # Query live Steam Community Market search endpoint when query is provided
+        # or when online session/network is available.
+        encoded_q = urllib.parse.quote(q)
+        lim = max(1, min(int(count or 12), 25))
+        url = (
+            "https://steamcommunity.com/market/search/render/"
+            f"?query={encoded_q}&start=0&count={lim}"
+            f"&search_descriptions=0&sort_column=popular&sort_dir=desc"
+            f"&appid={self.config.app_id}&norender=1"
+        )
+        try:
+            data = self.request_json(
+                url,
+                headers={"Referer": "https://steamcommunity.com/market/search?appid=730"},
+            )
+        except Exception:
+            data = {}
+        if isinstance(data, dict) and data.get("results"):
+            raw_list = data.get("results") or []
+            if isinstance(raw_list, list):
+                for row in raw_list:
+                    if not isinstance(row, dict):
+                        continue
+                    hash_name = str(
+                        row.get("hash_name")
+                        or (row.get("asset_description") or {}).get("market_hash_name")
+                        or row.get("name")
+                        or ""
+                    ).strip()
+                    if not hash_name or hash_name in seen_hashes:
+                        continue
+                    ad = row.get("asset_description") or {}
+                    cn_name = str(
+                        row.get("name")
+                        or ad.get("market_name")
+                        or catalog_by_hash.get(hash_name, {}).get("cnName")
+                        or hash_name
+                    ).strip()
+                    sell_price_cents = int(row.get("sell_price") or 0)
+                    sell_price_text = str(row.get("sell_price_text") or "").strip()
+                    ask_cny = (
+                        round(sell_price_cents / 100.0, 2)
+                        if sell_price_cents > 0
+                        else (float(re.sub(r"[^0-9.]", "", sell_price_text) or 0.0) if sell_price_text else 0.0)
+                    )
+                    sell_listings = int(row.get("sell_listings") or 0)
+                    cat_meta = catalog_by_hash.get(hash_name, {})
+                    is_commodity = bool(
+                        ad.get("commodity", cat_meta.get("isCommodity", True))
+                    )
+                    item_type = str(
+                        ad.get("type")
+                        or cat_meta.get("itemType")
+                        or ("消耗品/箱子" if is_commodity else "武器皮肤")
+                    ).strip()
+                    results.append(
+                        {
+                            "hashName": hash_name,
+                            "cnName": cn_name,
+                            "itemType": item_type,
+                            "isCommodity": is_commodity,
+                            "ask1Cny": round(
+                                ask_cny
+                                or float(cat_meta.get("defaultAskCny") or 0.0),
+                                2,
+                            ),
+                            "sellListings": sell_listings,
+                            "suggestedBuffCost": float(
+                                cat_meta.get("suggestedBuffCost") or 0.0
+                            ),
+                            "source": "steam_live",
+                        }
+                    )
+                    seen_hashes.add(hash_name)
+
+        # Merge matched built-in catalog items so Chinese keyword searches or
+        # offline/rate-limited environments always return rich results.
+        for cat in matched_catalog:
+            h = str(cat["hashName"])
+            if h in seen_hashes:
+                continue
+            results.append(
+                {
+                    "hashName": h,
+                    "cnName": str(cat["cnName"]),
+                    "itemType": str(cat["itemType"]),
+                    "isCommodity": bool(cat.get("isCommodity", True)),
+                    "ask1Cny": round(float(cat.get("defaultAskCny") or 0.0), 2),
+                    "sellListings": 0,
+                    "suggestedBuffCost": round(
+                        float(cat.get("suggestedBuffCost") or 0.0), 2
+                    ),
+                    "source": "catalog",
+                }
+            )
+            seen_hashes.add(h)
+
+        # If a custom query didn't match catalog or live API (e.g. offline custom hashName),
+        # synthesize a direct inspectable entry so the user can still inspect any item name.
+        if q and not results:
+            results.append(
+                {
+                    "hashName": q,
+                    "cnName": q,
+                    "itemType": "市场检索饰品",
+                    "isCommodity": True,
+                    "ask1Cny": 0.0,
+                    "sellListings": 0,
+                    "suggestedBuffCost": 0.0,
+                    "source": "custom",
+                }
+            )
+
+        return results[:lim]
 

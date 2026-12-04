@@ -37,9 +37,10 @@ from src.cdp_auto_auth import (
     navigate_tab,
     open_cdp_tab,
 )
-from src.models import AppConfig, ItemValuation, MarketMetrics, OrderTier
+from src.listing_patrol_mixin import patrol_decision
+from src.models import AppConfig, InventoryGroup, ItemValuation, MarketMetrics, OrderTier, PricePoint, SteamFeeCalculator
 from src.pricing import SmartPricingEngine
-from src.steam_client import SteamClient
+from src.steam_client import HOT_MARKET_CATALOG, SteamClient
 from src.storage import (
     InventorySnapshotCache,
     ListedAssetLedger,
@@ -54,6 +55,7 @@ DESKTOP_BRIDGE_JS = r"""
   if (window.location.hostname !== "127.0.0.1" && window.location.hostname !== "localhost") {
     return;
   }
+  window.__safDesktopBridge = true;
   // 1. Unthrottled Web Worker Heartbeat + pagehide Beacon
   function sendHeartbeat() {
     fetch("/api/heartbeat", {
@@ -72,11 +74,17 @@ DESKTOP_BRIDGE_JS = r"""
         var d = res.data;
         var sig = [
           d.dataSource || "",
+          d.strategy || "",
+          d.enablePyramid ? "1" : "0",
+          d.patrolEnabled ? "1" : "0",
+          d.targetSellByDate || "",
           (d.items || []).length,
           d.sellableTotal || 0,
           (d.items || []).filter(function(x) { return x.excludedSelfUse; }).length,
           (d.items || []).reduce(function(a, x) { return a + (x.pendingQuantity || 0); }, 0),
-          (d.items || []).reduce(function(a, x) { return a + (x.listedQuantity || 0); }, 0),
+          (d.items || []).reduce(function(a, x) { return a + (x.listedQuantity || 0) + (x.myListedCount || 0); }, 0),
+          d.cooldownTotal || 0,
+          d.myListedTotal || 0,
           d.lastSyncMessage || "",
           d.autoLoginStatus || "",
           d.autoLoginInProgress ? "1" : "0",
@@ -119,6 +127,8 @@ DESKTOP_BRIDGE_JS = r"""
   window.applyBackendStatePayload = function(data) {
     if (!data || typeof state === "undefined") return;
     state.strategy = data.strategy || state.strategy;
+    if (data.targetSellByDate !== undefined) state.targetSellByDate = data.targetSellByDate || "";
+    if (data.lastPatrolReport !== undefined) state.lastPatrolReport = data.lastPatrolReport;
     state.enablePyramid = data.enablePyramid !== undefined ? data.enablePyramid : state.enablePyramid;
     state.patrolEnabled = data.patrolEnabled !== undefined ? data.patrolEnabled : state.patrolEnabled;
     state.dataSource = data.dataSource || "empty";
@@ -138,12 +148,23 @@ DESKTOP_BRIDGE_JS = r"""
       elapsedSec: 0
     };
 
+    if (Array.isArray(data.manifestCatalog || data.marketCatalog)) {
+      state.marketCatalog = data.marketCatalog || data.manifestCatalog;
+    }
     if (Array.isArray(data.items)) {
+      var prevItem = (state.items || []).find(function(x) { return x.id === state.selectedId; });
+      var prevHash = prevItem ? prevItem.hashName : (state.selectedHashName || "");
       state.items = data.items;
-      if (!state.items.some(function(x) { return x.id === state.selectedId; })) {
+      var matchedByHash = prevHash ? state.items.find(function(x) { return x.hashName === prevHash; }) : null;
+      if (matchedByHash) {
+        state.selectedId = matchedByHash.id;
+        state.selectedHashName = matchedByHash.hashName;
+      } else if (!state.items.some(function(x) { return x.id === state.selectedId; })) {
         state.selectedId = state.items.length ? state.items[0].id : "";
+        state.selectedHashName = state.items.length ? state.items[0].hashName : "";
       }
     }
+    var wasAutoLoginRunning = Boolean(state.autoLoginInProgress);
     state.autoLoginInProgress = Boolean(data.autoLoginInProgress || (state.inventorySync && state.inventorySync.inProgress));
     state.autoLoginStatus = data.autoLoginStatus || "";
     var bannerEl = document.getElementById("autoLoginLiveBanner");
@@ -156,7 +177,7 @@ DESKTOP_BRIDGE_JS = r"""
         bannerEl.classList.add("hidden");
       }
     }
-    if (!state.autoLoginInProgress && state.dataSource === "real" && document.getElementById("modalSettings")) {
+    if (wasAutoLoginRunning && !state.autoLoginInProgress && state.dataSource === "real" && document.getElementById("modalSettings")) {
       document.getElementById("modalSettings").classList.add("hidden");
     }
     if (typeof updateDataSourceBadges === "function") {
@@ -194,6 +215,15 @@ DESKTOP_BRIDGE_JS = r"""
 
   function triggerLivePullRealInventory(mode) {
     var syncMode = (mode === "full") ? "full" : "incremental";
+    var hasCookieInput = !!(((document.getElementById("cfgSteamLoginSecure") || {}).value || "").trim() ||
+      ((document.getElementById("inputSmartCookiePaste") || {}).value || "").trim());
+    var hasSavedCookie = typeof state !== "undefined" && state.configSummary && state.configSummary.has_steam_cookie;
+    if (!hasCookieInput && !hasSavedCookie) {
+      var ms = document.getElementById("modalSettings");
+      if (ms) ms.classList.remove("hidden");
+      if (typeof showToast === "function") showToast("👉 请先登录 Steam 或粘贴 steamLoginSecure 再拉取库存");
+      return Promise.resolve();
+    }
     if (typeof state !== "undefined" && state.inventorySync && state.inventorySync.inProgress) {
       if (typeof showToast === "function") showToast("⏳ 库存正在加载中，请稍候...");
       if (typeof renderAll === "function") renderAll();
@@ -398,26 +428,6 @@ DESKTOP_BRIDGE_JS = r"""
       });
     }
 
-    document.addEventListener("change", function(e) {
-      var t = e.target;
-      if (t && t.classList && t.classList.contains("toggle-self-use") && typeof state !== "undefined") {
-        var id = t.getAttribute("data-id");
-        var item = state.items.find(function(x) { return x.id === id; });
-        if (item) {
-          fetch("/api/toggle_self_use", {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({hashName: item.hashName, excluded: !t.checked})
-          })
-            .then(function(r) { return r.json(); })
-            .then(function(res) {
-              if (res && res.state) window.applyBackendStatePayload(res.state);
-            })
-            .catch(function() {});
-        }
-      }
-    });
-
     ["btnRunBuffAutoSync", "btnWizardBuffAutoLogin"].forEach(function(id) {
       var el = document.getElementById(id);
       if (el) {
@@ -466,10 +476,16 @@ DESKTOP_BRIDGE_JS = r"""
 
 def resolve_resource_path(rel_path: str) -> str:
     """Resolves bundled resource path for both source run and PyInstaller _MEIPASS."""
-    base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-    cand = os.path.join(base_dir, rel_path)
-    if os.path.exists(cand):
-        return cand
+    module_dir = os.path.dirname(os.path.abspath(__file__))
+    bases = []
+    if getattr(sys, "_MEIPASS", None):
+        bases.append(sys._MEIPASS)  # type: ignore[attr-defined]
+    bases.append(os.path.dirname(module_dir))
+    bases.append(module_dir)
+    for base_dir in bases:
+        cand = os.path.join(base_dir, rel_path)
+        if os.path.exists(cand):
+            return cand
     return os.path.abspath(rel_path)
 
 
@@ -528,10 +544,14 @@ class AppleDesktopBackend:
             proxy_url=config.proxy_url,
         )
         self.valuations: List[ItemValuation] = []
+        self.active_market_listings: List[Any] = []
+        self.my_listing_valuations: Dict[str, ItemValuation] = {}
+        self.market_watch_valuations: Dict[str, ItemValuation] = {}
         self.inventory_sync = InventorySyncCoordinator(self)
         self.data_source: str = "empty"  # "empty" / "cache" / "real"
         self.last_sync_message: str = "尚未加载真实库存，请点击「拉取真实库存」连接你的 Steam 账号。"
         self.last_diff: Dict[str, Any] = {}
+        self.last_patrol_report: Dict[str, Any] = {}
 
         # v1.7: mount the previous inventory snapshot before any network call,
         # so the window paints the real list in ~0.05s instead of going blank
@@ -541,6 +561,7 @@ class AppleDesktopBackend:
             config.steam_id,
         )
         self._restore_snapshot_on_startup()
+        self._restore_my_listings_from_ledger_on_startup()
         self.connection_status: Dict[str, Dict[str, Any]] = {
             "steam": {
                 "ok": False,
@@ -571,6 +592,14 @@ class AppleDesktopBackend:
         self.has_connected: bool = False
         self.close_requested_ts: Optional[float] = None
 
+
+    def _restore_my_listings_from_ledger_on_startup(self) -> None:
+        """Restores any items recorded in listed_assets.json that are no longer in backpack."""
+        try:
+            self._rebuild_my_listing_valuations_from_sources(fetch_market_metrics=False)
+        except Exception:
+            pass
+
     def _restore_snapshot_on_startup(self) -> None:
         """Paint the previous inventory snapshot before touching the network."""
         if not self.snapshot_cache.has_snapshot():
@@ -585,7 +614,13 @@ class AppleDesktopBackend:
             excl_set, _incl, _costs = PersistenceManager.load_tri_state_prefs(
                 self.config.exclusion_file
             )
+            sell_dates = PersistenceManager.load_sell_by_dates(
+                self.config.exclusion_file
+            )
             vals = self.snapshot_cache.snapshot_valuations(excl_set)
+            for v in vals:
+                v.group.target_sell_by_date = sell_dates.get(v.group.market_hash_name, "")
+                self.engine.recompute_deadline_for_valuation(v)
         except Exception:
             return
         if not vals:
@@ -653,7 +688,7 @@ class AppleDesktopBackend:
         self, valuation: ItemValuation, blocked: set, unit_cost: float
     ) -> Dict[str, List[Dict[str, Any]]]:
         matrix: Dict[str, List[Dict[str, Any]]] = {}
-        for strategy in ("T1", "T14"):
+        for strategy in ("T1", "T14", "DEADLINE"):
             for pyramid in (True, False):
                 key = f"{strategy}_{'pyramid' if pyramid else 'flat'}"
                 matrix[key] = self._state_batches(
@@ -691,7 +726,7 @@ class AppleDesktopBackend:
     def start_batch_sell(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         self.touch_heartbeat()
         strategy = str(payload.get("strategy") or self.config.strategy).upper()
-        if strategy not in ("T1", "T14"):
+        if strategy not in ("T1", "T14", "DEADLINE"):
             strategy = "T1"
         enable_pyramid = payload.get(
             "enable_pyramid", self.config.enable_pyramid
@@ -706,6 +741,151 @@ class AppleDesktopBackend:
             items=items,
             async_mode=async_mode,
         )
+
+
+    def run_deadline_and_pump_patrol(
+        self, relist_after_cancel: bool = True, now: Optional[dt.datetime] = None
+    ) -> Dict[str, Any]:
+        """Proactively inspect active Steam listings, cancel listings that risk
+        missing the user's target sell-by deadline (or flash-pumped / stale items),
+        and automatically re-list deadline-cancelled items at the updated fast-exit price!"""
+        self.touch_heartbeat()
+        now_dt = now or dt.datetime.now()
+        val_by_hash: Dict[str, ItemValuation] = {
+            v.group.market_hash_name: v for v in self.valuations
+        }
+        if not self.config.steam_login_secure or not self.config.session_id:
+            report = {
+                "ok": False,
+                "inspected": 0,
+                "cancelled": 0,
+                "repriced": 0,
+                "message": "请先在「账号连接向导」完成 Steam 登录并配置 Cookie 后再执行临期巡检",
+                "actions": [],
+            }
+            self.last_patrol_report = copy.deepcopy(report)
+            return report
+        try:
+            active_listings = self.client.fetch_my_active_listings()
+        except Exception as e:
+            report = {
+                "ok": False,
+                "inspected": 0,
+                "cancelled": 0,
+                "repriced": 0,
+                "message": f"读取在售挂单失败: {e}",
+                "actions": [],
+            }
+            self.last_patrol_report = copy.deepcopy(report)
+            return report
+
+        actions: List[Dict[str, Any]] = []
+        cancelled_cnt = 0
+        repriced_cnt = 0
+        urgent_h = float(getattr(self.config, "deadline_urgent_hours", 36.0) or 36.0)
+
+        for listing in active_listings:
+            val = val_by_hash.get(listing.market_hash_name)
+            is_pump = bool(val and val.halted_by_circuit_breaker)
+            ask1 = float(val.metrics.ask1_cny if val else 0.0)
+            d_vol = float(val.metrics.daily_volume_7d if val else 0.0)
+            raw_dl = (
+                (val.deadline_date if val else "")
+                or getattr(self.config, "target_sell_by_date", "")
+                or ""
+            )
+            dl_dt = self.engine.parse_deadline_datetime(raw_dl) if raw_dl else None
+
+            should_cancel, reason = patrol_decision(
+                listed_at=listing.listed_at,
+                is_pump=is_pump,
+                relist_after_days=7.0,
+                now=now_dt,
+                deadline_dt=dl_dt,
+                listed_buyer_cny=listing.buyer_pays_cny,
+                current_ask1_cny=ask1,
+                daily_volume_7d=d_vol,
+                urgent_hours=urgent_h,
+            )
+            if not should_cancel:
+                continue
+
+            ok_c, msg_c = self.client.cancel_market_listing(listing.listing_id)
+            action_row: Dict[str, Any] = {
+                "listingId": listing.listing_id,
+                "assetId": listing.asset_id,
+                "hashName": listing.market_hash_name,
+                "oldBuyerCny": listing.buyer_pays_cny,
+                "cancelled": ok_c,
+                "reason": reason,
+                "repriced": False,
+                "newBuyerCny": 0.0,
+                "newSellerCents": 0,
+                "message": msg_c,
+            }
+            if ok_c:
+                cancelled_cnt += 1
+                if listing.asset_id:
+                    self.listed_ledger.mark_cancelled(
+                        listing.asset_id, listing.market_hash_name, reason
+                    )
+                if relist_after_cancel and not is_pump and listing.asset_id and val is not None:
+                    self.engine.recompute_deadline_for_valuation(val, now=now_dt)
+                    undercut = max(0.03, round((ask1 or listing.buyer_pays_cny) - 0.01, 2))
+                    cand_buyer = (
+                        min(val.deadline_buyer_cny, undercut)
+                        if val.deadline_buyer_cny > 0
+                        else undercut
+                    )
+                    s_cents, _s_yuan, b_yuan = SteamFeeCalculator.buyer_yuan_to_seller(cand_buyer)
+                    sell_res = self.client.sell_item_structured(
+                        asset_id=listing.asset_id,
+                        seller_cents=s_cents,
+                        market_hash_name=listing.market_hash_name,
+                        buyer_cny=b_yuan,
+                    )
+                    action_row["newBuyerCny"] = b_yuan
+                    action_row["newSellerCents"] = s_cents
+                    if sell_res.success:
+                        repriced_cnt += 1
+                        action_row["repriced"] = True
+                        action_row["message"] = (
+                            f"已主动撤单并改挂 ¥{b_yuan:.2f} ({sell_res.message})"
+                        )
+                        if sell_res.requires_confirmation:
+                            self.listed_ledger.mark_pending(
+                                listing.asset_id,
+                                listing.market_hash_name,
+                                s_cents,
+                                b_yuan,
+                                sell_res.message,
+                            )
+                        else:
+                            self.listed_ledger.mark_listed(
+                                listing.asset_id,
+                                listing.market_hash_name,
+                                s_cents,
+                                b_yuan,
+                                sell_res.message,
+                            )
+                    else:
+                        action_row["message"] = f"已撤单，重挂失败: {sell_res.message}"
+            actions.append(action_row)
+
+        summary_msg = (
+            f"巡检完成：共检查 {len(active_listings)} 笔在售挂单，"
+            f"主动撤下 {cancelled_cnt} 笔，自动改价重挂 {repriced_cnt} 笔"
+        )
+        report = {
+            "ok": True,
+            "inspected": len(active_listings),
+            "cancelled": cancelled_cnt,
+            "repriced": repriced_cnt,
+            "message": summary_msg,
+            "actions": actions,
+        }
+        self.last_patrol_report = copy.deepcopy(report)
+        return report
 
     def reconcile_listed_assets(self) -> Dict[str, int]:
         """Best-effort reconciliation against `/market/mylistings`."""
@@ -733,6 +913,751 @@ class AppleDesktopBackend:
             return prefix + f"冷却中 · 约 {max(1, int(round(days * 24)))} 小时后可售"
         return prefix + f"冷却中 · 约 {days:.1f} 天后可售（{until}）"
 
+
+    def _serialize_order_tiers(self, m: MarketMetrics) -> List[Dict[str, Any]]:
+        """Serializes top 6 live Steam market sell order tiers (卖一 ~ 卖六)."""
+        tiers_out: List[Dict[str, Any]] = []
+        raw_tiers = list(getattr(m, "tiers", []) or [])[:6]
+        prev_cum = 0
+        for idx, t in enumerate(raw_tiers):
+            buyer_cny = round(float(getattr(t, "price_cny", 0.0) or 0.0), 2)
+            if buyer_cny <= 0:
+                continue
+            cum_vol = max(prev_cum, int(getattr(t, "cumulative_volume", 0) or 0))
+            tier_vol = max(1, cum_vol - prev_cum) if cum_vol > prev_cum else max(1, cum_vol)
+            prev_cum = cum_vol
+            _, seller_net, _ = SteamFeeCalculator.buyer_yuan_to_seller(buyer_cny)
+            tiers_out.append(
+                {
+                    "rank": idx + 1,
+                    "label": f"卖{['一','二','三','四','五','六'][idx]}",
+                    "priceCny": buyer_cny,
+                    "sellerNetCny": round(seller_net, 2),
+                    "tierVolume": tier_vol,
+                    "cumulativeVolume": cum_vol,
+                }
+            )
+        if not tiers_out and float(getattr(m, "ask1_cny", 0.0) or 0.0) > 0:
+            ask1 = round(float(m.ask1_cny), 2)
+            _, seller_net, _ = SteamFeeCalculator.buyer_yuan_to_seller(ask1)
+            tiers_out.append(
+                {
+                    "rank": 1,
+                    "label": "卖一",
+                    "priceCny": ask1,
+                    "sellerNetCny": round(seller_net, 2),
+                    "tierVolume": 1,
+                    "cumulativeVolume": 1,
+                }
+            )
+        return tiers_out
+
+    def _collect_my_listings_by_hash(self) -> Dict[str, List[Dict[str, Any]]]:
+        """Combines live `/market/mylistings` (`self.active_market_listings`) and
+        local `self.listed_ledger.listed` (`listed_assets.json`), deduplicating by
+        `listing_id` and `asset_id` so every item the user listed on the market has
+        its exact listed price (`buyerCny`), after-tax net (`sellerNetCny`), and status.
+        """
+        by_hash: Dict[str, List[Dict[str, Any]]] = {}
+        seen_asset_ids: set = set()
+        seen_listing_ids: set = set()
+
+        for act in list(getattr(self, "active_market_listings", []) or []):
+            h = str(getattr(act, "market_hash_name", "") or "").strip()
+            if not h:
+                continue
+            lid = str(getattr(act, "listing_id", "") or "").strip()
+            aid = str(getattr(act, "asset_id", "") or "").strip()
+            buyer_cny = round(float(getattr(act, "buyer_pays_cny", 0.0) or 0.0), 2)
+            if buyer_cny <= 0:
+                continue
+            if lid and lid in seen_listing_ids:
+                continue
+            if lid:
+                seen_listing_ids.add(lid)
+            if aid:
+                seen_asset_ids.add(aid)
+            seller_cny = float(getattr(act, "seller_receives_cny", 0.0) or 0.0)
+            if seller_cny <= 0:
+                _, seller_cny, _ = SteamFeeCalculator.buyer_yuan_to_seller(buyer_cny)
+            by_hash.setdefault(h, []).append(
+                {
+                    "listingId": lid,
+                    "assetId": aid,
+                    "hashName": h,
+                    "cnName": str(getattr(act, "market_name_cn", "") or h),
+                    "buyerCny": buyer_cny,
+                    "sellerNetCny": round(seller_cny, 2),
+                    "status": str(getattr(act, "status", "listed") or "listed"),
+                }
+            )
+
+        raw_map = getattr(self.listed_ledger, "listed", {}) or {}
+        for aid_key, rec in raw_map.items():
+            if not isinstance(rec, dict):
+                continue
+            aid = str(aid_key or "").strip()
+            if aid and aid in seen_asset_ids:
+                continue
+            r_status = str(rec.get("status") or "")
+            if r_status not in ("listed", "pending_confirmation"):
+                continue
+            if r_status == "pending_confirmation" and not self.listed_ledger.is_blocked(aid):
+                continue
+            h = str(rec.get("hash_name") or rec.get("market_hash_name") or "").strip()
+            buyer_cny = round(float(rec.get("buyer_cny") or 0.0), 2)
+            if not h or buyer_cny <= 0:
+                continue
+            seller_cents = int(rec.get("seller_cents") or 0)
+            if seller_cents > 0:
+                seller_cny = round(seller_cents / 100.0, 2)
+            else:
+                _, seller_cny, _ = SteamFeeCalculator.buyer_yuan_to_seller(buyer_cny)
+            by_hash.setdefault(h, []).append(
+                {
+                    "listingId": str(rec.get("listing_id") or ""),
+                    "assetId": aid,
+                    "hashName": h,
+                    "cnName": h,
+                    "buyerCny": buyer_cny,
+                    "sellerNetCny": seller_cny,
+                    "status": r_status,
+                }
+            )
+        return by_hash
+
+    def _build_my_listing_summary(
+        self,
+        hash_name: str,
+        current_ask1_cny: float,
+        t1_buyer_cny: float,
+        vwap_7d_cny: float = 0.0,
+        by_hash_cache: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    ) -> Dict[str, Any]:
+        """Builds detailed breakdown of the user's own active market listings for `hash_name`."""
+        by_hash = by_hash_cache if by_hash_cache is not None else self._collect_my_listings_by_hash()
+        entries = by_hash.get(hash_name) or []
+        if not entries:
+            return {
+                "myListedCount": 0,
+                "myListedPrices": [],
+                "myAvgListedBuyerCny": 0.0,
+                "myAvgListedSellerCny": 0.0,
+                "myOverpricedCount": 0,
+                "myListingTiers": [],
+            }
+
+        prices = [float(e["buyerCny"]) for e in entries if float(e["buyerCny"]) > 0]
+        nets = [float(e["sellerNetCny"]) for e in entries if float(e["sellerNetCny"]) > 0]
+        unique_sorted = sorted({round(p, 2) for p in prices})
+        avg_buyer = round(sum(prices) / len(prices), 2) if prices else 0.0
+        avg_seller = round(sum(nets) / len(nets), 2) if nets else 0.0
+
+        # Group by (buyerCny, status)
+        tier_groups: Dict[Tuple[float, str], Dict[str, Any]] = {}
+        for e in entries:
+            b_cny = round(float(e["buyerCny"]), 2)
+            st = str(e.get("status") or "listed")
+            key = (b_cny, st)
+            if key not in tier_groups:
+                tier_groups[key] = {
+                    "buyerCny": b_cny,
+                    "sellerNetCny": round(float(e["sellerNetCny"]), 2),
+                    "count": 0,
+                    "status": st,
+                    "listingIds": [],
+                    "assetIds": [],
+                }
+            tier_groups[key]["count"] += 1
+            if e.get("listingId"):
+                tier_groups[key]["listingIds"].append(str(e["listingId"]))
+            if e.get("assetId"):
+                tier_groups[key]["assetIds"].append(str(e["assetId"]))
+
+        tiers_out: List[Dict[str, Any]] = []
+        overpriced_cnt = 0
+        ask1 = float(current_ask1_cny or 0.0)
+        t1 = float(t1_buyer_cny or ask1 or 0.0)
+        vwap = float(vwap_7d_cny or ask1 or 0.0)
+        for (b_cny, st), tg in sorted(tier_groups.items(), key=lambda x: x[0][0]):
+            diff_ask = round(b_cny - ask1, 2) if ask1 > 0 else 0.0
+            diff_ask_pct = round((diff_ask / ask1) * 100.0, 1) if ask1 > 0 else 0.0
+            diff_t1 = round(b_cny - t1, 2) if t1 > 0 else 0.0
+            diff_vwap = round(b_cny - vwap, 2) if vwap > 0 else 0.0
+            is_overpriced = bool(ask1 > 0 and b_cny > round(ask1 + 0.02, 2))
+            if is_overpriced:
+                overpriced_cnt += int(tg["count"])
+            if ask1 <= 0:
+                diag = "等待读取当前市场卖一价"
+                level = "neutral"
+            elif diff_ask > max(0.05, round(ask1 * 0.03, 2)):
+                diag = (
+                    f"⚠️ 定价偏高：比当前市场卖一(¥{ask1:.2f})高 +¥{diff_ask:.2f} (+{diff_ask_pct:.1f}%)，"
+                    "排队靠后可能难卖，可一键改挂卖一价"
+                )
+                level = "high"
+            elif diff_ask > 0.01:
+                diag = (
+                    f"📈 略高于卖一：比当前卖一(¥{ask1:.2f})高 +¥{diff_ask:.2f} (+{diff_ask_pct:.1f}%)，"
+                    "等待晚间波峰消化"
+                )
+                level = "slight_high"
+            elif diff_ask >= -0.02:
+                diag = f"✅ 贴近当前市场卖一(¥{ask1:.2f})，处于前排极易成交"
+                level = "optimal"
+            else:
+                diag = f"🔥 低于当前市场卖一(¥{ask1:.2f}) ¥{abs(diff_ask):.2f}，将优先秒出"
+                level = "low"
+            tiers_out.append(
+                {
+                    **tg,
+                    "diffVsAsk1Cny": diff_ask,
+                    "diffVsAsk1Pct": diff_ask_pct,
+                    "diffVsT1Cny": diff_t1,
+                    "diffVsVwap7dCny": diff_vwap,
+                    "isOverpriced": is_overpriced,
+                    "diagnosisLevel": level,
+                    "diagnosisText": diag,
+                }
+            )
+
+        return {
+            "myListedCount": len(entries),
+            "myListedPrices": unique_sorted,
+            "myAvgListedBuyerCny": avg_buyer,
+            "myAvgListedSellerCny": avg_seller,
+            "myOverpricedCount": overpriced_cnt,
+            "myListingTiers": tiers_out,
+        }
+
+    def _get_my_listed_prices(self, hash_name: str) -> Tuple[List[float], float]:
+        """Backward-compatible wrapper returning (unique_sorted_prices, avg_buyer_cny)."""
+        summary = self._build_my_listing_summary(hash_name, 0.0, 0.0)
+        return summary["myListedPrices"], summary["myAvgListedBuyerCny"]
+
+    def _rebuild_my_listing_valuations_from_sources(
+        self, fetch_market_metrics: bool = False
+    ) -> None:
+        """Ensures every item the user has listed on the market (even if 0 remain
+        in their backpack!) has an `ItemValuation` so it appears in the list & chart.
+        """
+        by_hash = self._collect_my_listings_by_hash()
+        inv_hashes = {v.group.market_hash_name for v in self.valuations}
+        excl_set, _incl, saved_costs = PersistenceManager.load_tri_state_prefs(
+            self.config.exclusion_file
+        )
+        saved_deadlines = PersistenceManager.load_sell_by_dates(
+            self.config.exclusion_file
+        )
+        cat_by_hash = {str(e["hashName"]): dict(e) for e in HOT_MARKET_CATALOG}
+
+        new_my_vals: Dict[str, ItemValuation] = {}
+        for h, entries in by_hash.items():
+            if h in inv_hashes:
+                continue
+            existing = self.my_listing_valuations.get(h)
+            if existing is not None and not fetch_market_metrics:
+                new_my_vals[h] = existing
+                continue
+
+            cn_name = next(
+                (str(e.get("cnName")) for e in entries if e.get("cnName") and e.get("cnName") != h),
+                cat_by_hash.get(h, {}).get("cnName") or h,
+            )
+            cat_meta = cat_by_hash.get(h, {})
+            avg_listed_buyer = round(
+                sum(float(e["buyerCny"]) for e in entries) / max(1, len(entries)), 2
+            )
+
+            # Check snapshot cache first
+            cached_entry = self.snapshot_cache.valuations.get(h)
+            grp = InventoryGroup(
+                market_hash_name=h,
+                market_name_cn=str(cn_name),
+                app_id=self.config.app_id,
+                context_id=self.config.context_id,
+                is_commodity=bool(cat_meta.get("isCommodity", True)),
+                item_type=str(cat_meta.get("itemType") or "市场在售饰品"),
+                asset_ids=[],
+                cooldown_asset_ids=[],
+                excluded_self_use=(h in excl_set),
+                unit_buy_cost_cny=float(saved_costs.get(h) or 0.0),
+                target_sell_by_date=saved_deadlines.get(h, ""),
+            )
+            ledger_cost, src_note = self.purchase_ledger.compute_weighted_unit_cost(
+                market_hash_name=h,
+                market_name_cn=grp.market_name_cn,
+                inventory_qty=max(1, len(entries)),
+                fallback_cost=grp.unit_buy_cost_cny,
+            )
+            if ledger_cost > 0:
+                grp.unit_buy_cost_cny = ledger_cost
+
+            if cached_entry and not fetch_market_metrics:
+                try:
+                    val = ItemValuation.from_cache_dict(cached_entry, grp)
+                    self.engine.recompute_deadline_for_valuation(val)
+                    new_my_vals[h] = val
+                    continue
+                except Exception:
+                    pass
+
+            tiers: List[OrderTier] = []
+            bid1 = 0.0
+            ask1 = 0.0
+            if fetch_market_metrics:
+                try:
+                    tiers, bid1 = self.client.fetch_orderbook(h, fast_mode=True)
+                    if tiers:
+                        ask1 = tiers[0].price_cny
+                except Exception:
+                    tiers, bid1 = [], 0.0
+                if ask1 <= 0:
+                    try:
+                        ask1 = float(self.client.fetch_price_overview(h, fast_mode=True) or 0.0)
+                    except Exception:
+                        ask1 = 0.0
+            if ask1 <= 0:
+                if cached_entry and isinstance(cached_entry.get("metrics"), dict):
+                    ask1 = float(cached_entry["metrics"].get("ask1_cny") or 0.0)
+                    bid1 = float(cached_entry["metrics"].get("bid1_cny") or 0.0)
+                if ask1 <= 0:
+                    ask1 = float(cat_meta.get("defaultAskCny") or avg_listed_buyer or 5.0)
+            if bid1 <= 0:
+                bid1 = round(ask1 * 0.94, 2)
+            if not tiers:
+                tiers = [
+                    OrderTier(price_cny=round(ask1, 2), tier_volume=20, cumulative_volume=20),
+                    OrderTier(price_cny=round(ask1 + 0.05, 2), tier_volume=35, cumulative_volume=55),
+                    OrderTier(price_cny=round(ask1 + 0.12, 2), tier_volume=60, cumulative_volume=115),
+                ]
+            hist = self._cached_history(h)
+            if (not hist or len(hist) < 2) and fetch_market_metrics:
+                try:
+                    hist = self.client.fetch_history(h, fast_mode=True)
+                except Exception:
+                    hist = []
+            if not hist or len(hist) < 2:
+                hist = self._synthesize_fallback_history(ask1)
+
+            if grp.unit_buy_cost_cny <= 0:
+                grp.unit_buy_cost_cny = float(cat_meta.get("suggestedBuffCost") or round(ask1 * 0.68, 2))
+                cost_source = f"按均价估算 ¥{grp.unit_buy_cost_cny:.2f}"
+                cost_is_est = True
+            else:
+                cost_source = self._cost_source_label(src_note, True)
+                cost_is_est = False
+
+            ext_min = self.client.fetch_external_cash_price(h) if fetch_market_metrics else None
+            val = self.engine.evaluate_item(
+                group=grp,
+                tiers=tiers,
+                bid1=bid1,
+                history=hist,
+                ext_cash=ext_min,
+            )
+            val.cost_source = cost_source
+            val.cost_is_estimated = cost_is_est
+            val.effective_cost_cny = grp.unit_buy_cost_cny
+            new_my_vals[h] = val
+
+        self.my_listing_valuations = new_my_vals
+
+    def sync_my_active_listings(self, fetch_market_metrics: bool = True) -> Dict[str, Any]:
+        """Fetches the user's current active market listings from Steam
+        `/market/mylistings/render/`, reconciles `listed_assets.json` with exact
+        listed prices, and builds valuations/charts for any listed item (even if
+        0 units remain in the user's backpack!).
+        """
+        self.touch_heartbeat()
+        live_error = ""
+        live_fetched = False
+        if self.config.steam_login_secure and self.config.session_id:
+            try:
+                live_listings = self.client.fetch_my_active_listings()
+                self.active_market_listings = list(live_listings)
+                live_fetched = True
+                # Update listed_ledger with real prices & statuses from Steam
+                active_aids = set()
+                for item in live_listings:
+                    aid = str(item.asset_id or "").strip()
+                    if not aid:
+                        continue
+                    active_aids.add(aid)
+                    s_cents, _, b_yuan = SteamFeeCalculator.buyer_yuan_to_seller(item.buyer_pays_cny)
+                    if item.seller_receives_cny > 0:
+                        s_cents = int(round(item.seller_receives_cny * 100))
+                    if item.status == "pending_confirmation":
+                        self.listed_ledger.mark_pending(
+                            aid, item.market_hash_name, s_cents, item.buyer_pays_cny, "Steam待手机确认"
+                        )
+                    else:
+                        self.listed_ledger.mark_listed(
+                            aid, item.market_hash_name, s_cents, item.buyer_pays_cny, f"Steam在售 (#{item.listing_id})"
+                        )
+                if live_listings:
+                    self.listed_ledger.reconcile_active_listings(active_aids)
+            except Exception as exc:
+                live_error = str(exc)
+
+        self._rebuild_my_listing_valuations_from_sources(
+            fetch_market_metrics=fetch_market_metrics
+        )
+        by_hash = self._collect_my_listings_by_hash()
+        total_listings = sum(len(v) for v in by_hash.values())
+        item_count = len(by_hash)
+
+        if live_error and total_listings == 0:
+            msg = f"读取 Steam 在售挂单失败：{live_error}"
+            return {
+                "ok": False,
+                "totalListings": 0,
+                "itemCount": 0,
+                "message": msg,
+            }
+
+        src_tag = "Steam 实时在售接口" if live_fetched else "本地上架台账"
+        msg = (
+            f"✅ 已同步你挂在市场上的饰品（{src_tag}）：共 {item_count} 款、{total_listings} 件在售/待确认，"
+            "右侧图表已标注你挂上去的价格与当前市场卖一对比"
+            if total_listings > 0
+            else "当前没有检测到你挂在 Steam 市场上的在售饰品"
+        )
+        self.last_sync_message = msg
+        return {
+            "ok": True,
+            "totalListings": total_listings,
+            "itemCount": item_count,
+            "message": msg,
+        }
+
+    def reprice_or_cancel_my_listings(
+        self,
+        hash_name: str,
+        listing_ids: Optional[List[str]] = None,
+        action: str = "reprice_to_ask1",
+        target_buyer_cny: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Cancels selected active listings for `hash_name` on Steam Market and
+        optionally re-lists them at `ask1`, `t1`, or `target_buyer_cny`.
+        """
+        self.touch_heartbeat()
+        if not self.config.steam_login_secure or not self.config.session_id:
+            return {
+                "ok": False,
+                "cancelled": 0,
+                "repriced": 0,
+                "message": "请先在「账号连接向导」完成登录或配置 Cookie 后再撤单/改价",
+            }
+        h = (hash_name or "").strip()
+        val = next(
+            (v for v in self.valuations if v.group.market_hash_name == h),
+            self.my_listing_valuations.get(h) or self.market_watch_valuations.get(h),
+        )
+        ask1 = float(val.metrics.ask1_cny if val else 0.0)
+        t1 = float(val.t1_buyer_cny if val else ask1)
+        if action == "reprice_to_ask1":
+            new_buyer = max(0.03, round(ask1, 2)) if ask1 > 0 else target_buyer_cny
+        elif action == "reprice_to_t1":
+            new_buyer = max(0.03, round(t1, 2)) if t1 > 0 else ask1
+        elif action == "reprice_custom" and target_buyer_cny > 0:
+            new_buyer = max(0.03, round(float(target_buyer_cny), 2))
+        else:
+            new_buyer = 0.0
+
+        target_lids = {str(x).strip() for x in (listing_ids or []) if str(x).strip()}
+        candidates = [
+            act
+            for act in list(self.active_market_listings)
+            if act.market_hash_name == h
+            and (not target_lids or str(act.listing_id) in target_lids)
+        ]
+        # Fallback: if self.active_market_listings is empty, fetch live from Steam first
+        if not candidates:
+            try:
+                self.active_market_listings = list(self.client.fetch_my_active_listings())
+                candidates = [
+                    act
+                    for act in list(self.active_market_listings)
+                    if act.market_hash_name == h
+                    and (not target_lids or str(act.listing_id) in target_lids)
+                ]
+            except Exception:
+                candidates = []
+
+        cancelled_cnt = 0
+        repriced_cnt = 0
+        remaining_active = list(self.active_market_listings)
+        for act in candidates:
+            lid = str(act.listing_id or "").strip()
+            aid = str(act.asset_id or "").strip()
+            if lid and not lid.startswith("confirm_"):
+                ok_c, _ = self.client.cancel_market_listing(lid)
+            else:
+                ok_c = True
+            if not ok_c:
+                continue
+            cancelled_cnt += 1
+            remaining_active = [x for x in remaining_active if str(x.listing_id) != lid]
+            if aid:
+                self.listed_ledger.mark_cancelled(aid, h, "用户手动撤回偏高挂单")
+            if action != "cancel_only" and new_buyer > 0 and aid:
+                s_cents, _s_yuan, b_yuan = SteamFeeCalculator.buyer_yuan_to_seller(new_buyer)
+                sell_res = self.client.sell_item_structured(
+                    asset_id=aid,
+                    seller_cents=s_cents,
+                    market_hash_name=h,
+                    buyer_cny=b_yuan,
+                )
+                if sell_res.success:
+                    repriced_cnt += 1
+                    status_str = "pending_confirmation" if sell_res.requires_confirmation else "listed"
+                    if sell_res.requires_confirmation:
+                        self.listed_ledger.mark_pending(aid, h, s_cents, b_yuan, sell_res.message)
+                    else:
+                        self.listed_ledger.mark_listed(aid, h, s_cents, b_yuan, sell_res.message)
+                    remaining_active.append(
+                        type(act)(
+                            listing_id=f"relisted_{aid}",
+                            asset_id=aid,
+                            market_hash_name=h,
+                            buyer_pays_cny=b_yuan,
+                            listed_at=dt.datetime.utcnow(),
+                            market_name_cn=getattr(act, "market_name_cn", h),
+                            seller_receives_cny=round(s_cents / 100.0, 2),
+                            status=status_str,
+                        )
+                    )
+
+        self.active_market_listings = remaining_active
+        self._rebuild_my_listing_valuations_from_sources(fetch_market_metrics=False)
+        if action == "cancel_only":
+            msg = f"✅ 已撤回 {cancelled_cnt} 笔「{h}」挂单，饰品已退回你的 Steam 库存"
+        else:
+            msg = f"✅ 已撤回 {cancelled_cnt} 笔偏高挂单，并按 ¥{new_buyer:.2f} 重新上架 {repriced_cnt} 笔"
+        return {
+            "ok": cancelled_cnt > 0,
+            "cancelled": cancelled_cnt,
+            "repriced": repriced_cnt,
+            "newBuyerCny": new_buyer,
+            "message": msg,
+        }
+
+    def _synthesize_fallback_history(self, base_ask_cny: float) -> List[PricePoint]:
+        """Builds a 30-day market transaction curve when offline or rate-limited."""
+        base = max(0.50, float(base_ask_cny or 5.0))
+        now = dt.datetime.now().replace(hour=20, minute=0, second=0, microsecond=0)
+        pts: List[PricePoint] = []
+        for d in range(30, -1, -1):
+            ts = now - dt.timedelta(days=d)
+            t = 30 - d
+            wave = 0.022 * ((t % 7) - 3) / 3.0
+            drift = -0.015 if (16 <= t <= 20) else (0.0025 * (t - 15))
+            price = round(max(0.05, base * (1.0 + wave + drift)), 2)
+            vol = max(25, int(240 + 45 * ((t % 5) - 2)))
+            pts.append(PricePoint(timestamp=ts, price_cny=price, volume=vol))
+        return pts
+
+    def search_market_catalog(
+        self, query: str = "", live_network: bool = True
+    ) -> List[Dict[str, Any]]:
+        """Searches current Steam market items and enriches with local inventory/watch status."""
+        self.touch_heartbeat()
+        raw_results = (
+            self.client.search_market_items(query=query, count=12)
+            if live_network
+            else self.client.get_default_market_catalog()
+        )
+        inv_by_hash = {v.group.market_hash_name: v for v in self.valuations}
+        _, saved_costs = PersistenceManager.load_user_item_prefs(self.config.exclusion_file)
+        enriched: List[Dict[str, Any]] = []
+        for item in raw_results:
+            h = str(item.get("hashName") or "").strip()
+            if not h:
+                continue
+            v = inv_by_hash.get(h) or self.market_watch_valuations.get(h)
+            ask1 = round(
+                float(v.metrics.ask1_cny)
+                if v and v.metrics.ask1_cny > 0
+                else float(item.get("ask1Cny") or 0.0),
+                2,
+            )
+            cost = float(saved_costs.get(h) or 0.0)
+            if cost <= 0 and v:
+                cost = float(getattr(v, "effective_cost_cny", 0.0) or v.group.unit_buy_cost_cny or 0.0)
+            if cost <= 0:
+                cost = float(item.get("suggestedBuffCost") or 0.0)
+            enriched.append(
+                {
+                    "hashName": h,
+                    "cnName": str(item.get("cnName") or (v.group.market_name_cn if v else h)),
+                    "itemType": str(item.get("itemType") or (v.group.item_type if v else "市场饰品")),
+                    "isCommodity": bool(item.get("isCommodity", True)),
+                    "ask1Cny": ask1,
+                    "t1Buyer": round(float(v.t1_buyer_cny), 2) if v else ask1,
+                    "t14Buyer": round(float(v.t14_buyer_cny), 2) if v else round(ask1 * 1.05, 2),
+                    "unitBuyCost": round(cost, 2),
+                    "sellListings": int(item.get("sellListings") or 0),
+                    "inInventory": h in inv_by_hash,
+                    "isWatched": h in self.market_watch_valuations,
+                    "source": str(item.get("source") or "catalog"),
+                }
+            )
+        return enriched
+
+    def inspect_market_item(
+        self,
+        market_hash_name: str,
+        cn_name: str = "",
+        assumed_buy_cost_cny: float = 0.0,
+    ) -> Dict[str, Any]:
+        """
+        Fetches live Steam market orderbook (卖一~卖五) + 30-day transaction history
+        for any market item, evaluates T+1 / T+14 / Deadline selling prices,
+        stores it in self.market_watch_valuations, and returns its serialized state item.
+        """
+        self.touch_heartbeat()
+        h = (market_hash_name or "").strip()
+        if not h:
+            return {}
+
+        cat_meta: Dict[str, Any] = {}
+        for entry in HOT_MARKET_CATALOG:
+            if str(entry["hashName"]).lower() == h.lower() or str(entry["cnName"]) == h:
+                cat_meta = dict(entry)
+                h = str(entry["hashName"])
+                break
+
+        display_cn = (cn_name or str(cat_meta.get("cnName") or h)).strip()
+        item_type = str(cat_meta.get("itemType") or "市场看盘饰品")
+        is_commodity = bool(cat_meta.get("isCommodity", True))
+
+        # 1. Fetch live orderbook (tiers, bid1) -> fallback priceoverview -> catalog default
+        tiers: List[OrderTier] = []
+        bid1 = 0.0
+        ask1 = 0.0
+        try:
+            ob_res = self.client.fetch_orderbook(h, fast_mode=True)
+            if isinstance(ob_res, tuple) and len(ob_res) == 2:
+                tiers, bid1 = ob_res
+                if tiers:
+                    ask1 = float(tiers[0].price_cny or 0.0)
+            elif isinstance(ob_res, tuple) and len(ob_res) == 3:
+                ask1, bid1, tiers = ob_res
+        except Exception:
+            tiers, bid1, ask1 = [], 0.0, 0.0
+        if ask1 <= 0:
+            try:
+                po_res = self.client.fetch_price_overview(h, fast_mode=True)
+                if isinstance(po_res, tuple):
+                    ask1 = float(po_res[0] or po_res[1] or 0.0)
+                else:
+                    ask1 = float(po_res or 0.0)
+            except Exception:
+                ask1 = 0.0
+            if ask1 > 0 and bid1 <= 0:
+                bid1 = round(ask1 * 0.94, 2)
+        if ask1 <= 0:
+            ask1 = float(cat_meta.get("defaultAskCny") or 6.50)
+            bid1 = round(ask1 * 0.95, 2)
+        if not tiers and ask1 > 0:
+            tiers = [
+                OrderTier(price_cny=round(ask1, 2), tier_volume=18, cumulative_volume=18),
+                OrderTier(price_cny=round(ask1 + 0.05, 2), tier_volume=28, cumulative_volume=46),
+                OrderTier(price_cny=round(ask1 + 0.12, 2), tier_volume=49, cumulative_volume=95),
+                OrderTier(price_cny=round(ask1 + 0.25, 2), tier_volume=85, cumulative_volume=180),
+                OrderTier(price_cny=round(ask1 + 0.45, 2), tier_volume=130, cumulative_volume=310),
+            ]
+
+        # 2. Fetch 30-day market price trend history
+        history = self._cached_history(h)
+        if not history or len(history) < 2:
+            try:
+                history = self.client.fetch_history(h, fast_mode=True)
+            except Exception:
+                history = []
+        if not history or len(history) < 2:
+            history = self._synthesize_fallback_history(ask1)
+
+        # 3. Resolve BUFF / manual / estimated purchase cost for discount ratio comparison
+        _, saved_costs = PersistenceManager.load_user_item_prefs(self.config.exclusion_file)
+        saved_deadlines = PersistenceManager.load_sell_by_dates(self.config.exclusion_file)
+        ledger_cost, ledger_src = self.purchase_ledger.compute_weighted_unit_cost(h, display_cn, 1)
+        if assumed_buy_cost_cny and assumed_buy_cost_cny > 0:
+            unit_cost = round(float(assumed_buy_cost_cny), 2)
+            cost_source = f"模拟/手动买价 ¥{unit_cost:.2f}"
+            cost_is_est = False
+        elif h in saved_costs and saved_costs[h] > 0:
+            unit_cost = round(float(saved_costs[h]), 2)
+            cost_source = f"手动设置成本 ¥{unit_cost:.2f}"
+            cost_is_est = False
+        elif ledger_cost and ledger_cost > 0:
+            unit_cost = round(float(ledger_cost), 2)
+            cost_source = ledger_src
+            cost_is_est = False
+        elif float(cat_meta.get("suggestedBuffCost") or 0.0) > 0:
+            unit_cost = round(float(cat_meta["suggestedBuffCost"]), 2)
+            cost_source = f"BUFF参考买价 ¥{unit_cost:.2f}"
+            cost_is_est = True
+        else:
+            unit_cost = round(ask1 * 0.65, 2)
+            cost_source = f"参考65%估算买价 ¥{unit_cost:.2f}"
+            cost_is_est = True
+
+        ext_min = self.client.fetch_external_cash_price(h)
+
+        # If already in user's inventory, refresh its live market metrics in-place too
+        existing_inv = next((v for v in self.valuations if v.group.market_hash_name == h), None)
+        if existing_inv is not None:
+            grp = existing_inv.group
+            if assumed_buy_cost_cny and assumed_buy_cost_cny > 0:
+                grp.unit_buy_cost_cny = unit_cost
+            updated_val = self.engine.evaluate_item(
+                group=grp,
+                tiers=tiers,
+                bid1=bid1,
+                history=history,
+                ext_cash=ext_min,
+            )
+            updated_val.cost_source = cost_source if (assumed_buy_cost_cny and assumed_buy_cost_cny > 0) else existing_inv.cost_source
+            updated_val.cost_is_estimated = cost_is_est if (assumed_buy_cost_cny and assumed_buy_cost_cny > 0) else existing_inv.cost_is_estimated
+            updated_val.effective_cost_cny = grp.unit_buy_cost_cny
+            updated_val.override_buyer_cny = existing_inv.override_buyer_cny
+            idx = self.valuations.index(existing_inv)
+            self.valuations[idx] = updated_val
+            state_payload = self.get_state_payload()
+            matched = next((it for it in state_payload["items"] if it["hashName"] == h), {})
+            return matched
+
+        # Otherwise build a dedicated market-watch valuation (holding quantity=0, simulated 1 unit for curve & pricing)
+        watch_group = InventoryGroup(
+            market_hash_name=h,
+            market_name_cn=display_cn,
+            app_id=self.config.app_id,
+            context_id=self.config.context_id,
+            is_commodity=is_commodity,
+            item_type=item_type,
+            asset_ids=[],
+            cooldown_asset_ids=[],
+            unit_buy_cost_cny=unit_cost,
+            excluded_self_use=False,
+            target_sell_by_date=saved_deadlines.get(h, ""),
+        )
+        val = self.engine.evaluate_item(
+            group=watch_group,
+            tiers=tiers,
+            bid1=bid1,
+            history=history,
+            ext_cash=ext_min,
+        )
+        val.cost_source = cost_source
+        val.cost_is_estimated = cost_is_est
+        val.effective_cost_cny = unit_cost
+        self.market_watch_valuations[h] = val
+        state_payload = self.get_state_payload()
+        matched = next((it for it in state_payload["items"] if it["hashName"] == h), {})
+        return matched
+
     def get_state_payload(self) -> Dict[str, Any]:
         self.touch_heartbeat()
         strat = self.config.strategy.upper()
@@ -741,7 +1666,27 @@ class AppleDesktopBackend:
         items_out: List[Dict[str, Any]] = []
         sellable_total = 0
         cooldown_total = 0
-        for idx, v in enumerate(self.valuations):
+        by_hash_listings = self._collect_my_listings_by_hash()
+        if any(h not in {v.group.market_hash_name for v in self.valuations} for h in by_hash_listings):
+            self._rebuild_my_listing_valuations_from_sources(fetch_market_metrics=False)
+        inv_hashes = {v.group.market_hash_name for v in self.valuations}
+        my_listed_hashes = set(self.my_listing_valuations.keys())
+        combined_entries: List[Tuple[bool, bool, ItemValuation]] = (
+            [(False, False, v) for v in self.valuations]
+            + [
+                (False, True, lv)
+                for lh, lv in self.my_listing_valuations.items()
+                if lh not in inv_hashes
+            ]
+            + [
+                (True, False, mv)
+                for mh, mv in self.market_watch_valuations.items()
+                if mh not in inv_hashes and mh not in my_listed_hashes
+            ]
+        )
+        my_listed_total = 0
+        my_overpriced_total = 0
+        for idx, (is_market_watch, is_my_listed_only, v) in enumerate(combined_entries):
             g = v.group
             m = v.metrics
             unit_cost = (
@@ -754,8 +1699,9 @@ class AppleDesktopBackend:
                 v, strat, pyr, blocked, reference=False
             )
             quantities = self._item_quantities(g, active_for_sell)
-            sellable_total += quantities["sellableQuantity"]
-            cooldown_total += quantities["cooldownQuantity"]
+            if not is_market_watch:
+                sellable_total += quantities["sellableQuantity"]
+                cooldown_total += quantities["cooldownQuantity"]
             matrix = self._batches_matrix(v, blocked, unit_cost)
             current_batches = [] if (
                 g.excluded_self_use or v.halted_by_circuit_breaker
@@ -794,13 +1740,44 @@ class AppleDesktopBackend:
             elif quantities["listedQuantity"] > 0 or quantities["pendingQuantity"] > 0:
                 not_sellable_reason = "ledger_blocked"
                 not_sellable_text = "⏳ 已在售或等待手机 Steam App 确认中"
+            elif is_market_watch:
+                not_sellable_reason = "market_watch"
+                not_sellable_text = "🌐 市场看盘饰品（未持有或仅查看市场价走势与建议卖价）"
             else:
                 not_sellable_reason = "no_assets"
                 not_sellable_text = "暂无可售库存"
 
+            order_tiers = self._serialize_order_tiers(m)
+            my_summary = self._build_my_listing_summary(
+                g.market_hash_name,
+                current_ask1_cny=float(m.ask1_cny or 0.0),
+                t1_buyer_cny=float(v.t1_buyer_cny or 0.0),
+                vwap_7d_cny=float(m.vwap_7d or 0.0),
+                by_hash_cache=by_hash_listings,
+            )
+            my_listed_cnt = int(my_summary["myListedCount"])
+            if not is_market_watch:
+                my_listed_total += my_listed_cnt
+                my_overpriced_total += int(my_summary["myOverpricedCount"])
+            if is_my_listed_only or (my_listed_cnt > 0 and quantities["sellableQuantity"] == 0 and cooldown_qty == 0):
+                not_sellable_reason = "on_market_sale"
+                not_sellable_text = (
+                    f"🏷️ 已挂在 Steam 市场在售 {my_listed_cnt} 件"
+                    f"（我挂均价 ¥{my_summary['myAvgListedBuyerCny']:.2f} vs 当前市场卖一 ¥{m.ask1_cny:.2f}）"
+                )
+
             items_out.append(
                 {
-                    "id": f"item_{idx}",
+                    "id": f"market_{idx}" if is_market_watch else (f"mylisted_{idx}" if is_my_listed_only else f"item_{idx}"),
+                    "isMarketWatch": bool(is_market_watch),
+                    "isMyListedOnly": bool(is_my_listed_only),
+                    "orderTiers": order_tiers,
+                    "myListedCount": my_listed_cnt,
+                    "myListedPrices": my_summary["myListedPrices"],
+                    "myAvgListedBuyerCny": my_summary["myAvgListedBuyerCny"],
+                    "myAvgListedSellerCny": my_summary["myAvgListedSellerCny"],
+                    "myOverpricedCount": my_summary["myOverpricedCount"],
+                    "myListingTiers": my_summary["myListingTiers"],
                     "hashName": g.market_hash_name,
                     "cnName": g.market_name_cn,
                     "itemType": g.item_type,
@@ -847,6 +1824,13 @@ class AppleDesktopBackend:
                     "t1Reason": v.t1_reason,
                     "t14Buyer": v.t14_buyer_cny,
                     "t14Reason": v.t14_reason,
+                    "itemSellByDate": getattr(g, "target_sell_by_date", "") or "",
+                    "deadlineDate": getattr(v, "deadline_date", "") or "",
+                    "deadlineEffectiveDays": float(getattr(v, "deadline_effective_days", 0.0) or 0.0),
+                    "deadlineMissedByCooldown": bool(getattr(v, "deadline_missed_by_cooldown", False)),
+                    "deadlineBuyer": float(getattr(v, "deadline_buyer_cny", 0.0) or v.t1_buyer_cny),
+                    "deadlineSeller": float(getattr(v, "deadline_seller_cny", 0.0) or v.t1_seller_cny),
+                    "deadlineReason": getattr(v, "deadline_reason", "") or "",
                     "overrideBuyer": v.override_buyer_cny,
                     "batches": current_batches,
                     "batchesMatrix": matrix,
@@ -877,6 +1861,9 @@ class AppleDesktopBackend:
         )
         return {
             "strategy": strat,
+            "targetSellByDate": getattr(self.config, "target_sell_by_date", "") or "",
+            "deadlineUrgentHours": float(getattr(self.config, "deadline_urgent_hours", 36.0) or 36.0),
+            "lastPatrolReport": copy.deepcopy(self.last_patrol_report),
             "enablePyramid": pyr,
             "patrolEnabled": self.config.patrol_enabled,
             "dataSource": self.data_source,
@@ -900,6 +1887,8 @@ class AppleDesktopBackend:
             "ledgerOrderCount": len(self.purchase_ledger.orders),
             "sellableTotal": sellable_total,
             "cooldownTotal": cooldown_total,
+            "myListedTotal": my_listed_total,
+            "myOverpricedTotal": my_overpriced_total,
             "connectionStatus": connection_status,
             "configSummary": {
                 "steam_id": self.config.steam_id,
@@ -914,12 +1903,17 @@ class AppleDesktopBackend:
                 "min_price_cny": self.config.min_price_cny,
                 "min_acceptable_price_cny": self.config.min_acceptable_price_cny,
             },
+            "marketCatalog": self.search_market_catalog("", live_network=False),
             "items": items_out,
         }
 
     def toggle_self_use(self, hash_name: str, excluded: bool) -> bool:
         self.touch_heartbeat()
-        for v in self.valuations:
+        all_vals = list(self.valuations) + [
+            mv for mh, mv in self.market_watch_valuations.items()
+            if all(iv.group.market_hash_name != mh for iv in self.valuations)
+        ]
+        for v in all_vals:
             if v.group.market_hash_name == hash_name:
                 v.group.excluded_self_use = bool(excluded)
                 # v1.7: only an explicit user toggle writes the self-use memory.
@@ -929,11 +1923,43 @@ class AppleDesktopBackend:
                 return True
         return False
 
+    def batch_toggle_self_use(self, hash_names: List[str], excluded: bool) -> int:
+        self.touch_heartbeat()
+        targets = {str(h).strip() for h in (hash_names or []) if str(h).strip()}
+        if not targets:
+            return 0
+        updated = 0
+        for v in self.valuations:
+            if v.group.market_hash_name in targets:
+                v.group.excluded_self_use = bool(excluded)
+                PersistenceManager.set_item_self_use(
+                    v.group.market_hash_name, bool(excluded), self.config.exclusion_file
+                )
+                updated += 1
+        return updated
+
     def update_item_cost(
-        self, hash_name: str, unit_cost: float, override_buyer: Optional[float] = None
+        self,
+        hash_name: str,
+        unit_cost: float,
+        override_buyer: Optional[float] = None,
+        sell_by_date: Optional[str] = None,
     ) -> bool:
         self.touch_heartbeat()
-        for v in self.valuations:
+        candidates = (
+            list(self.valuations)
+            + [
+                lv
+                for lh, lv in self.my_listing_valuations.items()
+                if all(iv.group.market_hash_name != lh for iv in self.valuations)
+            ]
+            + [
+                mv
+                for mh, mv in self.market_watch_valuations.items()
+                if all(iv.group.market_hash_name != mh for iv in self.valuations)
+            ]
+        )
+        for v in candidates:
             if v.group.market_hash_name == hash_name:
                 if unit_cost >= 0:
                     v.group.unit_buy_cost_cny = round(float(unit_cost), 2)
@@ -947,9 +1973,18 @@ class AppleDesktopBackend:
                 )
                 if v.override_buyer_cny:
                     v.halted_by_circuit_breaker = False
+                if sell_by_date is not None:
+                    v.group.target_sell_by_date = str(sell_by_date).strip()
+                    PersistenceManager.save_item_sell_by_date(
+                        hash_name, v.group.target_sell_by_date, self.config.exclusion_file
+                    )
+                self.engine.recompute_deadline_for_valuation(v)
                 PersistenceManager.save_buy_costs(
                     {hash_name: v.group.unit_buy_cost_cny}, self.config.exclusion_file
                 )
+                if v in self.valuations:
+                    self.snapshot_cache.steam_id = self.config.steam_id
+                    self.snapshot_cache.upsert_valuation(v)
                 return True
         return False
 
@@ -988,6 +2023,25 @@ class AppleDesktopBackend:
         self.touch_heartbeat()
         if "remember_login" in payload:
             self.config.remember_login = bool(payload.get("remember_login"))
+        if "strategy" in payload and payload.get("strategy"):
+            st = str(payload.get("strategy")).strip().upper()
+            if st in ("T1", "T14", "DEADLINE"):
+                self.config.strategy = st
+        if "enable_pyramid" in payload:
+            self.config.enable_pyramid = bool(payload.get("enable_pyramid"))
+        if "patrol_enabled" in payload:
+            self.config.patrol_enabled = bool(payload.get("patrol_enabled"))
+        if "target_sell_by_date" in payload:
+            self.config.target_sell_by_date = str(payload.get("target_sell_by_date") or "").strip()
+            for v in self.valuations:
+                self.engine.recompute_deadline_for_valuation(v)
+        if "deadline_urgent_hours" in payload:
+            try:
+                uh = float(payload.get("deadline_urgent_hours") or 36.0)
+                if uh > 0:
+                    self.config.deadline_urgent_hours = round(uh, 1)
+            except (TypeError, ValueError):
+                pass
 
         raw_smart = str(payload.get("smart_cookie_paste") or payload.get("steam_login_secure") or "").strip()
         if raw_smart:
@@ -1342,6 +2396,9 @@ class AppleDesktopBackend:
             excl_set, incl_set, saved_costs = PersistenceManager.load_tri_state_prefs(
                 self.config.exclusion_file
             )
+            saved_sell_dates = PersistenceManager.load_sell_by_dates(
+                self.config.exclusion_file
+            )
             setattr(self.client, "_included_set", incl_set)
             ledger_latest: Dict[str, float] = {}
             for rec in self.purchase_ledger.orders.values():
@@ -1356,9 +2413,50 @@ class AppleDesktopBackend:
             groups = self.client.fetch_inventory_groups(
                 excl_set, saved_costs, ledger_latest
             )
+            # Guardrail: if contextid=16 (7-day trade-protected cooldown bucket) had a
+            # transient HTTP/429 failure, merge back cached 7-day cooldown assets from
+            # self.snapshot_cache so the user's 7-day CD items never vanish!
+            if getattr(self.client, "last_protected_context_error", "") and self.snapshot_cache.is_valid_for(self.config.steam_id):
+                by_h = {g.market_hash_name: g for g in groups}
+                for cached_v in self.snapshot_cache.snapshot_valuations(excl_set):
+                    cg = cached_v.group
+                    if not cg.cooldown_asset_ids:
+                        continue
+                    if cg.market_hash_name not in by_h:
+                        groups.append(cg)
+                        by_h[cg.market_hash_name] = cg
+                    else:
+                        eg = by_h[cg.market_hash_name]
+                        existing_cd = set(eg.cooldown_asset_ids) | set(eg.asset_ids)
+                        for caid in cg.cooldown_asset_ids:
+                            if caid not in existing_cd:
+                                eg.cooldown_asset_ids.append(caid)
+                                if caid in cg.trade_protected_asset_ids:
+                                    eg.trade_protected_asset_ids.append(caid)
+                        if not eg.cooldown_until and cg.cooldown_until:
+                            eg.cooldown_until = cg.cooldown_until
+                            eg.cooldown_remaining_days = cg.cooldown_remaining_days
+                            eg.cooldown_is_estimated = cg.cooldown_is_estimated
+
             if cancel_event is not None and cancel_event.is_set():
                 return False, "库存同步已取消"
             if not groups:
+                # Even if backpack has 0 items (e.g. all items are listed on the Steam Market),
+                # check active market listings before declaring the account empty!
+                self.sync_my_active_listings(fetch_market_metrics=True)
+                if self.my_listing_valuations:
+                    msg = (
+                        f"✅ 背包库存为 0，但检测到你挂在 Steam 市场上有 "
+                        f"{len(self.my_listing_valuations)} 款在售饰品，已加载挂单价与市场走势"
+                    )
+                    self.data_source = "real"
+                    self.last_sync_message = msg
+                    self.connection_status["steam"] = {
+                        "ok": True,
+                        "configured": True,
+                        "message": msg,
+                    }
+                    return True, msg
                 message = (
                     f"SteamID ({self.config.steam_id}) 库存为空，"
                     "未找到可估值或 7 天冷却中的 CS2 饰品。"
@@ -1390,6 +2488,8 @@ class AppleDesktopBackend:
                     pass
 
             # Sellable items first so the user's real queue is ready first.
+            for g in groups:
+                g.target_sell_by_date = saved_sell_dates.get(g.market_hash_name, "")
             ordered = sorted(
                 groups,
                 key=lambda g: (bool(g.excluded_self_use), g.market_hash_name),
@@ -1443,6 +2543,7 @@ class AppleDesktopBackend:
                 if g.market_hash_name not in fetch_targets and cached_entry:
                     try:
                         val = ItemValuation.from_cache_dict(cached_entry, g)
+                        self.engine.recompute_deadline_for_valuation(val)
                         if g.asset_ids and not val.batches_t1:
                             # e.g. the item was fully on 7-day cooldown when it
                             # was cached and has just unfrozen: rebuild the
@@ -1564,13 +2665,15 @@ class AppleDesktopBackend:
                 },
                 self.config.exclusion_file,
             )
-            # A quick incremental sync should stay ~1s; only reconcile the
-            # ledger when something was actually sold / on an explicit refresh.
-            if diff.get("removedCount") or not incremental:
+            # Always pull / reconcile active market listings when items left the
+            # backpack, on full refresh, or when active listings have not been loaded yet.
+            if diff.get("removedCount") or not incremental or not self.active_market_listings:
                 try:
-                    self.reconcile_listed_assets()
+                    self.sync_my_active_listings(fetch_market_metrics=not incremental)
                 except Exception:
                     pass
+            else:
+                self._rebuild_my_listing_valuations_from_sources(fetch_market_metrics=False)
             self.last_sync_message = self._diff_message(
                 diff,
                 time.time() - started_at,
@@ -1913,13 +3016,62 @@ def create_apple_http_server(
                     str(body.get("hashName", "")), bool(body.get("excluded", False))
                 )
                 self._send_json({"ok": ok, "state": backend.get_state_payload()})
+            elif self.path == "/api/batch_toggle_self_use":
+                raw_names = body.get("hashNames")
+                names = raw_names if isinstance(raw_names, list) else []
+                updated = backend.batch_toggle_self_use(
+                    names, bool(body.get("excluded", True))
+                )
+                self._send_json(
+                    {"ok": True, "updated": updated, "state": backend.get_state_payload()}
+                )
             elif self.path == "/api/update_cost":
                 ok = backend.update_item_cost(
                     str(body.get("hashName", "")),
                     float(body.get("unitCost", 0.0)),
                     float(body["overrideBuyer"]) if body.get("overrideBuyer") else None,
+                    sell_by_date=body.get("sellByDate"),
                 )
-                self._send_json({"ok": ok})
+                self._send_json({"ok": ok, "state": backend.get_state_payload()})
+            elif self.path == "/api/run_patrol":
+                relist = bool(body.get("relist_after_cancel", True))
+                rep = dict(backend.run_deadline_and_pump_patrol(relist_after_cancel=relist))
+                rep["state"] = backend.get_state_payload()
+                self._send_json(rep)
+            elif self.path == "/api/sync_my_listings":
+                fetch_metrics = bool(body.get("fetchMarketMetrics", True))
+                rep = backend.sync_my_active_listings(fetch_market_metrics=fetch_metrics)
+                rep["state"] = backend.get_state_payload()
+                self._send_json(rep)
+            elif self.path == "/api/reprice_my_listing":
+                rep = backend.reprice_or_cancel_my_listings(
+                    hash_name=str(body.get("hashName") or ""),
+                    listing_ids=body.get("listingIds") if isinstance(body.get("listingIds"), list) else None,
+                    action=str(body.get("action") or "reprice_to_ask1"),
+                    target_buyer_cny=float(body.get("targetBuyerCny") or 0.0),
+                )
+                rep["state"] = backend.get_state_payload()
+                self._send_json(rep)
+            elif self.path == "/api/market_search":
+                q = str(body.get("query") or "").strip()
+                results = backend.search_market_catalog(q)
+                self._send_json({"ok": True, "results": results})
+            elif self.path == "/api/market_inspect":
+                h_name = str(body.get("hashName") or "").strip()
+                c_name = str(body.get("cnName") or "").strip()
+                u_cost = float(body.get("unitBuyCost") or 0.0)
+                item_payload = backend.inspect_market_item(
+                    market_hash_name=h_name,
+                    cn_name=c_name,
+                    assumed_buy_cost_cny=u_cost,
+                )
+                self._send_json(
+                    {
+                        "ok": bool(item_payload),
+                        "item": item_payload,
+                        "state": backend.get_state_payload(),
+                    }
+                )
             elif self.path == "/api/save_config":
                 backend.save_config_dict(body)
                 self._send_json({"ok": True, "state": backend.get_state_payload()})

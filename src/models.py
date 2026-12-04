@@ -90,7 +90,9 @@ class AppConfig:
     country: str = "CN"
     language: str = "schinese"
     proxy_url: str = ""
-    strategy: str = "T1"  # "T1" (24h内卖出最大化) or "T14" (1~2周卖出最大化)
+    strategy: str = "T1"  # "T1" | "T14" | "DEADLINE"
+    target_sell_by_date: str = ""  # Global target sell-by date (YYYY-MM-DD)
+    deadline_urgent_hours: float = 36.0  # Hours before deadline to proactively cancel & reprice
     max_listings_per_item: int = 25
     enable_pyramid: bool = True
     pyramid_min_qty: int = 4
@@ -163,6 +165,7 @@ class InventoryGroup:
     cooldown_until: str = ""
     cooldown_remaining_days: float = 0.0
     cooldown_is_estimated: bool = False
+    target_sell_by_date: str = ""
 
     @property
     def marketable_quantity(self) -> int:
@@ -321,6 +324,13 @@ class ItemValuation:
     cost_source: str = ""  # BUFF账单加权 / 自填成本 / 估算成本
     below_reservation_price: bool = False
     reservation_reason: str = ""
+    deadline_date: str = ""
+    deadline_effective_days: float = 0.0
+    deadline_missed_by_cooldown: bool = False
+    deadline_buyer_cny: float = 0.0
+    deadline_seller_cny: float = 0.0
+    deadline_reason: str = ""
+    batches_deadline: List[PyramidBatch] = field(default_factory=list)
 
     def _raw_active_batches(
         self, strategy: str, enable_pyramid: bool
@@ -339,9 +349,13 @@ class ItemValuation:
                     tier_note="手动指定挂单价",
                 )
             ]
-        raw_batches = (
-            self.batches_t14 if strategy.upper() == "T14" else self.batches_t1
-        )
+        st = strategy.upper()
+        if st == "DEADLINE" and self.batches_deadline:
+            raw_batches = self.batches_deadline
+        elif st == "T14":
+            raw_batches = self.batches_t14
+        else:
+            raw_batches = self.batches_t1
         if not enable_pyramid and raw_batches:
             b0 = raw_batches[0]
             all_ids = [aid for b in raw_batches for aid in b.asset_ids]
@@ -375,19 +389,19 @@ class ItemValuation:
     def get_unit_buyer_price(self, strategy: str) -> float:
         if self.override_buyer_cny and self.override_buyer_cny > 0:
             return self.override_buyer_cny
-        return (
-            self.t14_buyer_cny if strategy.upper() == "T14" else self.t1_buyer_cny
-        )
+        st = strategy.upper()
+        if st == "DEADLINE" and self.deadline_buyer_cny > 0:
+            return self.deadline_buyer_cny
+        return self.t14_buyer_cny if st == "T14" else self.t1_buyer_cny
 
     def get_unit_seller_net(self, strategy: str, enable_pyramid: bool) -> float:
         batches = self.get_active_batches(strategy, enable_pyramid)
         total_q = sum(len(b.asset_ids) for b in batches)
         if total_q <= 0:
-            return (
-                self.t14_seller_cny
-                if strategy.upper() == "T14"
-                else self.t1_seller_cny
-            )
+            st = strategy.upper()
+            if st == "DEADLINE" and self.deadline_seller_cny > 0:
+                return self.deadline_seller_cny
+            return self.t14_seller_cny if st == "T14" else self.t1_seller_cny
         total_net = sum(b.seller_receives_cny * len(b.asset_ids) for b in batches)
         return total_net / total_q
 
@@ -442,6 +456,14 @@ class ItemValuation:
             "reservation_reason": self.reservation_reason,
             "batches_t1": self._batch_specs(self.batches_t1),
             "batches_t14": self._batch_specs(self.batches_t14),
+            "target_sell_by_date": self.group.target_sell_by_date,
+            "deadline_date": self.deadline_date,
+            "deadline_effective_days": self.deadline_effective_days,
+            "deadline_missed_by_cooldown": bool(self.deadline_missed_by_cooldown),
+            "deadline_buyer_cny": self.deadline_buyer_cny,
+            "deadline_seller_cny": self.deadline_seller_cny,
+            "deadline_reason": self.deadline_reason,
+            "batches_deadline": self._batch_specs(self.batches_deadline),
         }
 
     @staticmethod
@@ -540,6 +562,15 @@ class ItemValuation:
             cost_source=str(data.get("cost_source") or ""),
             below_reservation_price=bool(data.get("below_reservation_price")),
             reservation_reason=str(data.get("reservation_reason") or ""),
+            deadline_date=str(data.get("deadline_date") or ""),
+            deadline_effective_days=float(data.get("deadline_effective_days") or 0.0),
+            deadline_missed_by_cooldown=bool(data.get("deadline_missed_by_cooldown")),
+            deadline_buyer_cny=float(data.get("deadline_buyer_cny") or data.get("t1_buyer_cny") or 0.0),
+            deadline_seller_cny=float(data.get("deadline_seller_cny") or data.get("t1_seller_cny") or 0.0),
+            deadline_reason=str(data.get("deadline_reason") or ""),
+            batches_deadline=cls._reslice_batches(
+                data.get("batches_deadline") or data.get("batches_t1") or [], assets
+            ),
         )
 
     def get_forecast_summary(self) -> Dict[str, float]:
@@ -562,15 +593,20 @@ class ItemValuation:
                 return 0.0
             return round((cost / unit_net) * 10.0, 2)
 
+        unit_dl = round(float(self.deadline_seller_cny or unit_t1 or 0.0), 2)
         return {
             "forecastUnitT1Net": unit_t1,
             "forecastUnitT14Net": unit_t14,
+            "forecastUnitDeadlineNet": unit_dl,
             "forecastCooldownT1Net": round(unit_t1 * cooldown_qty, 2),
             "forecastCooldownT14Net": round(unit_t14 * cooldown_qty, 2),
+            "forecastCooldownDeadlineNet": round(unit_dl * cooldown_qty, 2),
             "forecastTotalT1Net": round(unit_t1 * total_qty, 2),
             "forecastTotalT14Net": round(unit_t14 * total_qty, 2),
+            "forecastTotalDeadlineNet": round(unit_dl * total_qty, 2),
             "forecastT1Discount": _discount(unit_t1),
             "forecastT14Discount": _discount(unit_t14),
+            "forecastDeadlineDiscount": _discount(unit_dl),
         }
 
 
