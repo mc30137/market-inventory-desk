@@ -223,7 +223,7 @@ class TestIncrementalSync(_TempConfigMixin, unittest.TestCase):
         self.assertTrue(ok, message)
         self.assertEqual(backend.valuations[0].group.asset_ids, ["a2"])
         self.assertEqual(backend.last_diff["removedCount"], 1)
-        self.assertIn("已售出/减少 1 件", message)
+        self.assertIn("背包减少 1 件", message)
 
         reloaded = InventorySnapshotCache(
             backend.config.inventory_cache_file, backend.config.steam_id

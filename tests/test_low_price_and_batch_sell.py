@@ -257,21 +257,32 @@ class TestLedgerStateMachine(TempLedgerMixin, unittest.TestCase):
         )
         self.assertTrue(ledger.is_listed("legacy_asset"))
 
-    def test_ledger_pending_expiry_and_reconcile(self):
+    def test_ledger_pending_never_auto_expires_and_is_not_promoted_by_active_only(self):
         self.ledger.mark_pending("pending_asset", "Skin A", 50, 0.57)
         self.assertIn("pending_asset", self.ledger.get_blocked_asset_ids())
-        # Expire it manually, then reconciliation must release it to cancelled.
+        # v2.7: local TTL is a UI reminder only; it must never release the asset.
         self.ledger.listed["pending_asset"]["updated_at"] = time.time() - 3600
-        self.assertNotIn(
+        self.assertTrue(self.ledger.is_pending_stale("pending_asset", pending_ttl_sec=60))
+        self.assertIn(
             "pending_asset", self.ledger.get_blocked_asset_ids(pending_ttl_sec=60)
         )
         self.assertEqual(
             self.ledger.get_status("pending_asset"),
-            ListedAssetLedger.STATUS_CANCELLED,
+            ListedAssetLedger.STATUS_PENDING_CONFIRMATION,
         )
 
         self.ledger.mark_pending("pending_2", "Skin B", 50, 0.57)
+        # Legacy call without a classified pending set: never promote.
         self.ledger.reconcile_active_listings({"pending_2"}, pending_expire_sec=1800)
+        self.assertEqual(
+            self.ledger.get_status("pending_2"),
+            ListedAssetLedger.STATUS_PENDING_CONFIRMATION,
+        )
+        # A classified full response (pending set is empty, active has it)
+        # may promote after Steam stops returning it in pendingconfirmation.
+        self.ledger.reconcile_active_listings(
+            {"pending_2"}, pending_asset_ids=set(), complete=True
+        )
         self.assertEqual(
             self.ledger.get_status("pending_2"), ListedAssetLedger.STATUS_LISTED
         )

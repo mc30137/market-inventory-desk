@@ -1,6 +1,23 @@
-# Steam AutoFlip 当前版本状态 (v2.6 — 2026-12-08)
+# Steam AutoFlip 当前版本状态 (v2.7 — 2026-12-08)
 
-## 版本号：`v2.6`（30 日成交曲线永久冻结在 12-04 修复：独立抓取时间戳 + 30 日日线 + UTC 口径统一）
+## 版本号：`v2.7`（挂单状态机 + 三集合完整对账 + 不完整零删除；详见 `docs/V2_7_IMPLEMENTATION_NOTES.md`）
+
+### 本次 v2.7 核心修复
+1. **pending 不再本地超时自动取消**：`is_blocked/get_blocked_asset_ids` 改为纯读，30 分钟 TTL 只作 UI 提醒；新增 `on_hold` / `unverified` 状态，三者永久阻塞重复上架。
+2. **三集合完整对账**：`active → listed`、`onhold → on_hold`、`pendingconfirmation → pending_confirmation`；`complete=False` 零删除，只有完整三分类查询才允许处理远端缺失；`reconcile_listed_assets()` 改为复用安全同步路径。
+3. **QueryMyListings 完整性 + 币种**：`currencyid=2023` 归一为 CNY 23；未查次分类/解析失败/429 一律标记不完整并中止后续分类；原始行全无有效人民币价格时不得冒充成功空列表。
+4. **空结果防呆 + 增量落盘**：不完整空结果保留上次挂单快照与台账；不完整非空结果增量合并；仅完整结果整体落盘；库存同步后按最新背包分流 2026-12-08 的误取消记录（17 件回背包保持 cancelled，10 件缺失转 unverified）。
+5. **T+1 定价口径**：以 `max(T+1, ask1)` 为锚，只有超过锚点 5% 且高于卖一 `max(0.05 元, 5%)` 才判 overpriced；正常策略溢价不再误报“定价偏高”。
+6. **数量与 UI 拆分**：ledger 补齐 listed/onHold/pending/unverified 数量与 `backpackQuantity`，同一 asset 不再双算；冷却判定增加 `ledgerOpenCnt === 0`；行/详情/横幅拆分四种状态，待确认/待核对隐藏改挂按钮。
+7. **批量上架回调**：成功上架立即重建挂单估值，4 秒后增量刷新库存。
+
+### v2.7 验收
+- 新增 `tests/test_v27_listing_state_safety.py` 13 项；**全量 166 项单测通过**。
+- `--headless-self-test` 通过；`dist\SteamAutoLister.exe` 重新打包并通过自检。
+
+---
+
+## 历史版本状态 (v2.6 — 2026-12-08)
 
 ### 本次 v2.6 核心修复
 1. **曲线复用窗口自指续命（主因）**（`src/models.py`、`src/storage.py`）：

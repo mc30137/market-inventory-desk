@@ -13,7 +13,7 @@ from __future__ import annotations
 import copy
 import inspect
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from src.models import (
     AppConfig,
@@ -72,6 +72,7 @@ class BatchSellCoordinator:
         self._thread: Optional[threading.Thread] = None
         self._job_id = 0
         self._snapshot: Dict[str, Any] = self._empty_snapshot()
+        self.on_batch_complete: Optional[Callable[[Dict[str, Any]], None]] = None
 
     @staticmethod
     def _empty_snapshot() -> Dict[str, Any]:
@@ -316,6 +317,13 @@ class BatchSellCoordinator:
                         f"{summary['failed']} 件失败"
                     )
             self._snapshot["aborted"] = bool(self._abort_event.is_set())
+
+        callback = self.on_batch_complete
+        if callback is not None:
+            try:
+                callback(self.status())
+            except Exception:
+                pass
 
     def _sell_one(
         self,

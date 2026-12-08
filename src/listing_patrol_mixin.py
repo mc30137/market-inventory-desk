@@ -393,7 +393,11 @@ class ListingPatrolMixin:
                         cur_int = int(raw_cur)
                     except (TypeError, ValueError):
                         cur_int = -1
-                    is_cny = cur_int == 23
+                    # Steam may return either the bare ECurrencyCode (23) or
+                    # the 2000-offset form (2023 = 2000 + CNY).  Treat both as
+                    # CNY instead of silently zeroing every real listing price.
+                    norm_cur = cur_int - 2000 if 2000 < cur_int < 3000 else cur_int
+                    is_cny = norm_cur == 23
                 else:
                     is_cny = int(getattr(self.config, "currency", 23) or 23) == 23
                 if not is_cny:
@@ -451,6 +455,17 @@ class ListingPatrolMixin:
                     market_low_cny=market_low_cny,
                     app_id=item_app_id,
                 )
+            )
+        raw_rows = inner.get("rgListings") or []
+        if raw_rows and (
+            not out or all(float(getattr(x, "buyer_pays_cny", 0.0) or 0.0) <= 0 for x in out)
+        ):
+            # Steam returned rows but none had a usable CNY price (schema/
+            # currency drift).  Never let this masquerade as a verified empty
+            # market or a valid 0-price listing.
+            self.last_listings_fetch_complete = False
+            self.last_listings_error = (
+                "QueryMyListings 返回结构或币种异常，已跳过对账"
             )
         return out, bool(inner.get("bMore"))
 
@@ -628,6 +643,16 @@ class ListingPatrolMixin:
 
         # First probe: Steam 2026 QueryMyListings (active)
         self.last_listings_fetch_complete = True
+        self.last_listings_categories_ok = {
+            "active": False,
+            "pendingconfirmation": False,
+            "onhold": False,
+        }
+        self.last_listings_error = ""
+        if not include_secondary_categories:
+            # Not querying pending/onhold means the result is never "complete";
+            # callers must not use it to delete/cancel local ledger rows.
+            self.last_listings_fetch_complete = False
         legacy_first_page: Any = None
         use_legacy = False
         try:
@@ -644,6 +669,7 @@ class ListingPatrolMixin:
                 legacy_first_page = first_data
                 use_legacy = True
             else:
+                self.last_listings_categories_ok["active"] = True
                 if hasattr(self, "_listings_available"):
                     self._listings_available = True  # type: ignore[attr-defined]
                     self._listings_breaker_until = 0.0  # type: ignore[attr-defined]
@@ -664,6 +690,13 @@ class ListingPatrolMixin:
                     p_items, b_more = self._parse_query_action_listings_response(
                         p_data, "active"
                     )
+                    if p_items is None:
+                        self.last_listings_fetch_complete = False
+                        self.last_listings_categories_ok["active"] = False
+                        self.last_listings_error = (
+                            "QueryMyListings 分页结构异常，已跳过对账"
+                        )
+                        break
                     for item in p_items:
                         if item.listing_id not in seen:
                             seen.add(item.listing_id)
@@ -677,6 +710,7 @@ class ListingPatrolMixin:
 
                 # Fetch pendingconfirmation and onhold categories
                 if include_secondary_categories:
+                    secondary_abort = False
                     for cat in ("pendingconfirmation", "onhold"):
                         cat_cursor = 0
                         cat_page = 0
@@ -697,10 +731,21 @@ class ListingPatrolMixin:
                                 )
                             except Exception as cat_exc:
                                 self.last_listings_fetch_complete = False
+                                self.last_listings_categories_ok[cat] = False
+                                self.last_listings_error = str(cat_exc)
                                 cat_msg = str(cat_exc)
                                 if "429" in cat_msg or "最大重试" in cat_msg:
                                     if hasattr(self, "_trip_listings_breaker"):
                                         self._trip_listings_breaker(cat_msg)  # type: ignore[attr-defined]
+                                secondary_abort = True
+                                break
+                            if c_items is None:
+                                self.last_listings_fetch_complete = False
+                                self.last_listings_categories_ok[cat] = False
+                                self.last_listings_error = (
+                                    f"QueryMyListings {cat} 分类结构异常，已跳过对账"
+                                )
+                                secondary_abort = True
                                 break
                             for item in c_items:
                                 if item.listing_id not in seen:
@@ -710,8 +755,17 @@ class ListingPatrolMixin:
                                 break
                             cat_cursor += c_sz
                             cat_page += 1
+                        if secondary_abort:
+                            # A 429 / parse failure on one category must stop the
+                            # whole secondary pass instead of hammering the next
+                            # category into the same rate limit.
+                            break
                         if cat_more:
                             self.last_listings_fetch_complete = False
+                        else:
+                            self.last_listings_categories_ok[cat] = True
+                    if secondary_abort:
+                        return out
                 return out
         except Exception as exc:
             msg = str(exc)
@@ -733,6 +787,12 @@ class ListingPatrolMixin:
             use_legacy = True
 
         if use_legacy:
+            # Legacy `/market/mylistings/render/` only returns active listings
+            # and cannot prove pending/onhold absence, so never mark it complete.
+            self.last_listings_fetch_complete = False
+            self.last_listings_categories_ok.update(
+                {"active": True, "pendingconfirmation": False, "onhold": False}
+            )
             page = 0
             cursor = int(start or 0)
             legacy_complete = False

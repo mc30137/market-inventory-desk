@@ -583,6 +583,7 @@ class AppleDesktopBackend:
         self.batch_coordinator = BatchSellCoordinator(
             self.client, self.listed_ledger, config
         )
+        self.batch_coordinator.on_batch_complete = self._on_batch_sell_complete
         self.buff_client = BuffOrderSyncClient(
             ledger=self.purchase_ledger,
             steam_session_id=config.session_id,
@@ -795,24 +796,108 @@ class AppleDesktopBackend:
     def _item_quantities(
         self, group: Any, active_batches: List[Any]
     ) -> Dict[str, int]:
-        listed = 0
-        pending = 0
-        for asset_id in group.asset_ids:
-            status = self.listed_ledger.get_status(asset_id)
-            if status == ListedAssetLedger.STATUS_LISTED:
-                listed += 1
-            elif status == ListedAssetLedger.STATUS_PENDING_CONFIRMATION:
-                if self.listed_ledger.is_blocked(asset_id):
-                    pending += 1
+        hash_name = str(getattr(group, "market_hash_name", "") or "")
+        inventory_ids = {
+            str(aid)
+            for aid in list(getattr(group, "asset_ids", []) or [])
+        } | {
+            str(aid)
+            for aid in list(getattr(group, "cooldown_asset_ids", []) or [])
+        }
+        ledger_status: Dict[str, str] = {}
+        for aid, rec in (getattr(self.listed_ledger, "listed", {}) or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("market_hash_name") or rec.get("hash_name") or "") != hash_name:
+                continue
+            status = str(rec.get("status") or "")
+            if status in ListedAssetLedger.BLOCKED_STATUSES:
+                ledger_status[str(aid)] = status
+        listed_ids = {a for a, s in ledger_status.items() if s == ListedAssetLedger.STATUS_LISTED}
+        on_hold_ids = {a for a, s in ledger_status.items() if s == ListedAssetLedger.STATUS_ON_HOLD}
+        pending_ids = {
+            a for a, s in ledger_status.items()
+            if s == ListedAssetLedger.STATUS_PENDING_CONFIRMATION
+        }
+        unverified_ids = {
+            a for a, s in ledger_status.items()
+            if s == ListedAssetLedger.STATUS_UNVERIFIED
+        }
+        locked_ids = set(ledger_status)
+        # Same asset must not be counted both as backpack stock and as listed.
+        backpack_available = {
+            str(aid)
+            for aid in list(getattr(group, "asset_ids", []) or [])
+            if str(aid) not in locked_ids
+        }
         sellable = sum(len(b.asset_ids) for b in active_batches)
         return {
-            "totalQuantity": int(getattr(group, "quantity", len(group.asset_ids))),
+            "totalQuantity": int(
+                max(
+                    len(inventory_ids | locked_ids),
+                    int(getattr(group, "quantity", 0) or 0),
+                )
+            ),
+            "backpackQuantity": len(backpack_available),
             "marketableQuantity": len(group.asset_ids),
-            "cooldownQuantity": int(getattr(group, "cooldown_quantity", 0)),
-            "listedQuantity": listed,
-            "pendingQuantity": pending,
+            "cooldownQuantity": int(getattr(group, "cooldown_quantity", 0) or 0),
+            "listedQuantity": len(listed_ids),
+            "onHoldQuantity": len(on_hold_ids),
+            "pendingQuantity": len(pending_ids),
+            "unverifiedQuantity": len(unverified_ids),
             "sellableQuantity": sellable,
         }
+
+    def _on_batch_sell_complete(self, snapshot: Dict[str, Any]) -> None:
+        """Refresh ledger-derived valuations immediately, inventory after 4s."""
+        try:
+            accepted = int((snapshot or {}).get("summary", {}).get("accepted", 0) or 0)
+        except (TypeError, ValueError):
+            accepted = 0
+        if accepted <= 0:
+            return
+        if not (self.config.steam_login_secure and self.config.session_id):
+            return
+        try:
+            self._rebuild_my_listing_valuations_from_sources(
+                fetch_market_metrics=False
+            )
+        except Exception:
+            pass
+
+        def _delayed_inventory_refresh() -> None:
+            try:
+                if self.inventory_sync.is_running():
+                    return
+                self.inventory_sync.start(
+                    async_mode=True, sync_buff=False, incremental=True
+                )
+            except Exception:
+                pass
+
+        timer = threading.Timer(4.0, _delayed_inventory_refresh)
+        timer.daemon = True
+        timer.start()
+
+    def _current_inventory_asset_ids(self) -> set:
+        """Best-known backpack asset ids for ledger reconciliation."""
+        ids: set = set()
+        with self._valuations_lock:
+            vals = list(self.valuations)
+        for v in vals:
+            g = getattr(v, "group", None)
+            if g is None:
+                continue
+            ids.update(str(a) for a in list(getattr(g, "asset_ids", []) or []))
+            ids.update(
+                str(a) for a in list(getattr(g, "cooldown_asset_ids", []) or [])
+            )
+        if not ids:
+            ids.update(
+                str(a)
+                for a in list(getattr(self.snapshot_cache, "asset_index", {}) or {})
+            )
+        return ids
 
     def _reset_auth_and_channel_state(self) -> None:
         self._wallet_fee_synced = False
@@ -1007,13 +1092,16 @@ class AppleDesktopBackend:
         return report
 
     def reconcile_listed_assets(self) -> Dict[str, int]:
-        """Best-effort reconciliation against `/market/mylistings`."""
+        """Best-effort reconciliation; delegates to the v2.7 safe sync path."""
         try:
-            listings = self.client.fetch_my_active_listings()
-            active = {str(x.asset_id) for x in listings if x.asset_id}
-            return self.listed_ledger.reconcile_active_listings(active)
+            self.sync_my_active_listings(
+                fetch_market_metrics=False,
+                fast_mode=True,
+                force_probe=True,
+            )
         except Exception:
-            return self.listed_ledger.get_status_counts()
+            pass
+        return self.listed_ledger.get_status_counts()
 
     def _app_id_kwargs(self, app_id: Optional[int]) -> Dict[str, Any]:
         if app_id:
@@ -1034,7 +1122,9 @@ class AppleDesktopBackend:
             return prefix + "7 天冷却中（具体解冻时间以 Steam 为准）"
         days = float(getattr(group, "cooldown_remaining_days", 0.0) or 0.0)
         if days <= 0:
-            return prefix + f"冷却即将结束（{until}）"
+            return prefix + (
+                f"冷却时间已到但 Steam 尚未解冻，以背包实际可售为准（{until}）"
+            )
         if days < 1:
             return prefix + f"冷却中 · 约 {max(1, int(round(days * 24)))} 小时后可售"
         return prefix + f"冷却中 · 约 {days:.1f} 天后可售（{until}）"
@@ -1128,7 +1218,12 @@ class AppleDesktopBackend:
             if aid and aid in seen_asset_ids:
                 continue
             r_status = str(rec.get("status") or "")
-            if r_status not in ("listed", "pending_confirmation", "on_hold"):
+            if r_status not in (
+                ListedAssetLedger.STATUS_LISTED,
+                ListedAssetLedger.STATUS_PENDING_CONFIRMATION,
+                ListedAssetLedger.STATUS_ON_HOLD,
+                ListedAssetLedger.STATUS_UNVERIFIED,
+            ):
                 continue
             if r_status == "pending_confirmation" and not self.listed_ledger.is_blocked(aid):
                 continue
@@ -1168,9 +1263,14 @@ class AppleDesktopBackend:
         if not entries:
             return {
                 "myListedCount": 0,
+                "myActiveListedCount": 0,
+                "myOnHoldCount": 0,
+                "myPendingCount": 0,
+                "myUnverifiedCount": 0,
                 "myListedPrices": [],
                 "myAvgListedBuyerCny": 0.0,
                 "myAvgListedSellerCny": 0.0,
+                "myAvgActiveListedBuyerCny": 0.0,
                 "myOverpricedCount": 0,
                 "myListingTiers": [],
             }
@@ -1180,6 +1280,27 @@ class AppleDesktopBackend:
         unique_sorted = sorted({round(p, 2) for p in prices})
         avg_buyer = round(sum(prices) / len(prices), 2) if prices else 0.0
         avg_seller = round(sum(nets) / len(nets), 2) if nets else 0.0
+        status_counts = {
+            ListedAssetLedger.STATUS_LISTED: 0,
+            ListedAssetLedger.STATUS_ON_HOLD: 0,
+            ListedAssetLedger.STATUS_PENDING_CONFIRMATION: 0,
+            ListedAssetLedger.STATUS_UNVERIFIED: 0,
+        }
+        for e in entries:
+            st = str(e.get("status") or "listed")
+            if st in status_counts:
+                status_counts[st] += 1
+        active_prices = [
+            float(e["buyerCny"])
+            for e in entries
+            if str(e.get("status") or "") == ListedAssetLedger.STATUS_LISTED
+            and float(e["buyerCny"]) > 0
+        ]
+        avg_active_buyer = (
+            round(sum(active_prices) / len(active_prices), 2)
+            if active_prices
+            else 0.0
+        )
 
         # Group by (buyerCny, status)
         tier_groups: Dict[Tuple[float, str], Dict[str, Any]] = {}
@@ -1207,35 +1328,59 @@ class AppleDesktopBackend:
         ask1 = float(current_ask1_cny or 0.0)
         t1 = float(t1_buyer_cny or ask1 or 0.0)
         vwap = float(vwap_7d_cny or ask1 or 0.0)
+        anchor = max(t1, ask1)
+        premium_cap = round(anchor * 1.05, 2)
+        high_gap = max(0.05, round(ask1 * 0.05, 2))
         for (b_cny, st), tg in sorted(tier_groups.items(), key=lambda x: x[0][0]):
             diff_ask = round(b_cny - ask1, 2) if ask1 > 0 else 0.0
             diff_ask_pct = round((diff_ask / ask1) * 100.0, 1) if ask1 > 0 else 0.0
             diff_t1 = round(b_cny - t1, 2) if t1 > 0 else 0.0
             diff_vwap = round(b_cny - vwap, 2) if vwap > 0 else 0.0
-            is_overpriced = bool(ask1 > 0 and b_cny > round(ask1 + 0.02, 2))
-            if is_overpriced:
-                overpriced_cnt += int(tg["count"])
-            if ask1 <= 0:
+            is_overpriced = False
+            if st == ListedAssetLedger.STATUS_PENDING_CONFIRMATION:
+                diag = (
+                    "📱 待手机 Steam App 确认，确认前不会出现在在售列表；"
+                    "请先确认或点击「刷新挂单」核对"
+                )
+                level = "pending"
+            elif st == ListedAssetLedger.STATUS_UNVERIFIED:
+                diag = (
+                    "⚠️ 待核对：上次状态中断，既未见在售也未回背包；"
+                    "刷新挂单接口后再定性，暂不重复上架"
+                )
+                level = "unverified"
+            elif ask1 <= 0:
                 diag = "等待读取当前市场卖一价"
                 level = "neutral"
-            elif diff_ask > max(0.05, round(ask1 * 0.03, 2)):
+            elif b_cny <= round(ask1 + 0.02, 2):
+                if diff_ask >= -0.02:
+                    diag = f"✅ 贴近当前市场卖一(¥{ask1:.2f})，处于前排极易成交"
+                    level = "optimal"
+                else:
+                    diag = f"🔥 低于当前市场卖一(¥{ask1:.2f}) ¥{abs(diff_ask):.2f}，将优先秒出"
+                    level = "low"
+            elif b_cny <= premium_cap:
                 diag = (
-                    f"⚠️ 定价偏高：比当前市场卖一(¥{ask1:.2f})高 +¥{diff_ask:.2f} (+{diff_ask_pct:.1f}%)，"
-                    "排队靠后可能难卖，可一键改挂卖一价"
+                    f"📈 策略溢价：比当前卖一(¥{ask1:.2f})高 +¥{diff_ask:.2f} "
+                    f"(+{diff_ask_pct:.1f}%)，仍在 T+1/卖一锚点 ¥{anchor:.2f} 的 5% 阶梯内，"
+                    "等晚间波峰消化，不算定价过高"
+                )
+                level = "strategy_premium"
+            elif diff_ask > high_gap:
+                is_overpriced = True
+                overpriced_cnt += int(tg["count"])
+                diag = (
+                    f"⚠️ 定价偏高（明显高于卖一）：比当前卖一(¥{ask1:.2f})高 +¥{diff_ask:.2f} "
+                    f"(+{diff_ask_pct:.1f}%)，也超过策略锚点 ¥{anchor:.2f} 的 5%；"
+                    "市场可能已回落，想快出可一键改挂卖一"
                 )
                 level = "high"
-            elif diff_ask > 0.01:
-                diag = (
-                    f"📈 略高于卖一：比当前卖一(¥{ask1:.2f})高 +¥{diff_ask:.2f} (+{diff_ask_pct:.1f}%)，"
-                    "等待晚间波峰消化"
-                )
-                level = "slight_high"
-            elif diff_ask >= -0.02:
-                diag = f"✅ 贴近当前市场卖一(¥{ask1:.2f})，处于前排极易成交"
-                level = "optimal"
             else:
-                diag = f"🔥 低于当前市场卖一(¥{ask1:.2f}) ¥{abs(diff_ask):.2f}，将优先秒出"
-                level = "low"
+                diag = (
+                    f"📈 策略阶梯价：比当前卖一高 +¥{diff_ask:.2f}，"
+                    f"仍在锚点 ¥{anchor:.2f} 附近，等待波峰消化"
+                )
+                level = "strategy_premium"
             tiers_out.append(
                 {
                     **tg,
@@ -1251,9 +1396,14 @@ class AppleDesktopBackend:
 
         return {
             "myListedCount": len(entries),
+            "myActiveListedCount": status_counts[ListedAssetLedger.STATUS_LISTED],
+            "myOnHoldCount": status_counts[ListedAssetLedger.STATUS_ON_HOLD],
+            "myPendingCount": status_counts[ListedAssetLedger.STATUS_PENDING_CONFIRMATION],
+            "myUnverifiedCount": status_counts[ListedAssetLedger.STATUS_UNVERIFIED],
             "myListedPrices": unique_sorted,
             "myAvgListedBuyerCny": avg_buyer,
             "myAvgListedSellerCny": avg_seller,
+            "myAvgActiveListedBuyerCny": avg_active_buyer,
             "myOverpricedCount": overpriced_cnt,
             "myListingTiers": tiers_out,
         }
@@ -1642,9 +1792,18 @@ class AppleDesktopBackend:
         live_error = ""
         live_fetched = False
         rate_limited = False
+        partial_protected = False
+        fetch_complete = False
+        local_open_cnt = sum(
+            1
+            for rec in (getattr(self.listed_ledger, "listed", {}) or {}).values()
+            if isinstance(rec, dict)
+            and str(rec.get("status") or "") in ListedAssetLedger.BLOCKED_STATUSES
+        )
 
         has_pending_in_ledger = any(
-            isinstance(rec, dict) and rec.get("status") == "pending_confirmation"
+            isinstance(rec, dict)
+            and str(rec.get("status") or "") == "pending_confirmation"
             for rec in (getattr(self.listed_ledger, "listed", {}) or {}).values()
         )
         include_secondary = bool(
@@ -1711,53 +1870,109 @@ class AppleDesktopBackend:
                     live_error = err_txt
 
             if live_fetched:
-                self.active_market_listings = list(live_listings)
-                try:
-                    self.snapshot_cache.steam_id = self.config.steam_id
-                    self.snapshot_cache.save_active_listings(
-                        self.active_market_listings
-                    )
-                except Exception:
-                    pass
-                # Update listed_ledger with real prices & statuses from Steam
-                active_aids = set()
-                for item in live_listings:
-                    aid = str(item.asset_id or "").strip()
-                    if not aid:
-                        continue
-                    active_aids.add(aid)
-                    s_cents, _, b_yuan = SteamFeeCalculator.buyer_yuan_to_seller(
-                        item.buyer_pays_cny
-                    )
-                    if item.seller_receives_cny > 0:
-                        s_cents = int(round(item.seller_receives_cny * 100))
-                    if item.status == "pending_confirmation":
-                        self.listed_ledger.mark_pending(
-                            aid,
-                            item.market_hash_name,
-                            s_cents,
-                            item.buyer_pays_cny,
-                            "Steam待手机确认",
-                        )
-                    else:
-                        status_note = (
-                            f"Steam暂挂中 (#{item.listing_id})"
-                            if item.status == "on_hold"
-                            else f"Steam在售 (#{item.listing_id})"
-                        )
-                        self.listed_ledger.mark_listed(
-                            aid,
-                            item.market_hash_name,
-                            s_cents,
-                            item.buyer_pays_cny,
-                            status_note,
-                        )
                 fetch_complete = bool(
                     getattr(self.client, "last_listings_fetch_complete", True)
-                )
-                self.listed_ledger.reconcile_active_listings(
-                    active_aids, complete=fetch_complete
-                )
+                ) and not rate_limited and not live_error
+
+                if (
+                    not live_listings
+                    and local_open_cnt > 0
+                    and not fetch_complete
+                ):
+                    # A partial/limited/empty response is not proof that the
+                    # user's market listings vanished. Keep the last-known
+                    # snapshot and the ledger untouched.
+                    partial_protected = True
+                else:
+                    if fetch_complete:
+                        merged_listings = list(live_listings)
+                    else:
+                        # Incremental merge: never drop previously seen listings
+                        # just because this partial pass did not return them.
+                        merged_listings = list(live_listings)
+                        seen_keys = {
+                            (
+                                str(getattr(x, "listing_id", "") or ""),
+                                str(getattr(x, "asset_id", "") or ""),
+                            )
+                            for x in merged_listings
+                        }
+                        for old in list(getattr(self, "active_market_listings", []) or []):
+                            key = (
+                                str(getattr(old, "listing_id", "") or ""),
+                                str(getattr(old, "asset_id", "") or ""),
+                            )
+                            if key not in seen_keys:
+                                merged_listings.append(old)
+                    self.active_market_listings = merged_listings
+                    if fetch_complete:
+                        try:
+                            self.snapshot_cache.steam_id = self.config.steam_id
+                            self.snapshot_cache.save_active_listings(
+                                self.active_market_listings
+                            )
+                        except Exception:
+                            pass
+
+                    # Update listed_ledger with classified Steam statuses.
+                    active_aids: set = set()
+                    pending_aids: set = set()
+                    on_hold_aids: set = set()
+                    for item in live_listings:
+                        aid = str(item.asset_id or "").strip()
+                        if not aid:
+                            continue
+                        s_cents, _, b_yuan = SteamFeeCalculator.buyer_yuan_to_seller(
+                            item.buyer_pays_cny
+                        )
+                        if item.seller_receives_cny > 0:
+                            s_cents = int(round(item.seller_receives_cny * 100))
+                        lid = str(getattr(item, "listing_id", "") or "")
+                        verified_at = time.time()
+                        if item.status == "pending_confirmation":
+                            pending_aids.add(aid)
+                            self.listed_ledger.mark_pending(
+                                aid,
+                                item.market_hash_name,
+                                s_cents,
+                                item.buyer_pays_cny,
+                                "Steam待手机确认",
+                                listing_id=lid,
+                                source="steam_live",
+                                last_verified_at=verified_at,
+                            )
+                        elif item.status == "on_hold":
+                            on_hold_aids.add(aid)
+                            self.listed_ledger.mark_on_hold(
+                                aid,
+                                item.market_hash_name,
+                                s_cents,
+                                item.buyer_pays_cny,
+                                f"Steam暂挂中 (#{lid})" if lid else "Steam暂挂中",
+                                listing_id=lid,
+                                source="steam_live",
+                                last_verified_at=verified_at,
+                            )
+                        else:
+                            active_aids.add(aid)
+                            self.listed_ledger.mark_listed(
+                                aid,
+                                item.market_hash_name,
+                                s_cents,
+                                item.buyer_pays_cny,
+                                f"Steam在售 (#{lid})" if lid else "Steam在售",
+                                listing_id=lid,
+                                source="steam_live",
+                                last_verified_at=verified_at,
+                            )
+
+                    self.listed_ledger.reconcile_active_listings(
+                        active_aids,
+                        pending_asset_ids=pending_aids,
+                        on_hold_asset_ids=on_hold_aids,
+                        inventory_asset_ids=self._current_inventory_asset_ids(),
+                        complete=fetch_complete,
+                    )
 
         self._rebuild_my_listing_valuations_from_sources(
             fetch_market_metrics=fetch_market_metrics
@@ -1765,6 +1980,58 @@ class AppleDesktopBackend:
         by_hash = self._collect_my_listings_by_hash()
         total_listings = sum(len(v) for v in by_hash.values())
         item_count = len(by_hash)
+        active_total = sum(
+            1
+            for entries in by_hash.values()
+            for e in entries
+            if str(e.get("status") or "") == ListedAssetLedger.STATUS_LISTED
+        )
+        on_hold_total = sum(
+            1
+            for entries in by_hash.values()
+            for e in entries
+            if str(e.get("status") or "") == ListedAssetLedger.STATUS_ON_HOLD
+        )
+        pending_total = sum(
+            1
+            for entries in by_hash.values()
+            for e in entries
+            if str(e.get("status") or "")
+            == ListedAssetLedger.STATUS_PENDING_CONFIRMATION
+        )
+        unverified_total = sum(
+            1
+            for entries in by_hash.values()
+            for e in entries
+            if str(e.get("status") or "") == ListedAssetLedger.STATUS_UNVERIFIED
+        )
+
+        if partial_protected:
+            msg = (
+                "⚠️ Steam 挂单接口未完整返回（限流/次分类失败/解析异常），"
+                f"已保留上次挂单快照；本地仍有 {local_open_cnt} 件待核对，"
+                "暂不做任何删除或取消"
+            )
+            self._set_listing_sync_state(
+                state="partial_or_unverified",
+                inProgress=False,
+                rateLimited=False,
+                usingCachedSnapshot=True,
+                phaseText=msg,
+                lastError=live_error,
+                updatedAt=time.time(),
+            )
+            return {
+                "ok": True,
+                "partial": True,
+                "rateLimited": False,
+                "totalListings": total_listings,
+                "itemCount": item_count,
+                "activeListings": active_total,
+                "pendingListings": pending_total,
+                "unverifiedListings": unverified_total,
+                "message": msg,
+            }
 
         if rate_limited:
             cached_note = (
@@ -1812,10 +2079,15 @@ class AppleDesktopBackend:
                 "message": msg,
             }
 
-        src_tag = "Steam 实时在售接口" if live_fetched else "本地缓存/上架台账"
+        src_tag = "Steam 实时挂单接口" if live_fetched else "本地缓存/上架台账"
+        split = (
+            f"在售 {active_total} · 暂挂 {on_hold_total} · 待确认 {pending_total} · 待核对 {unverified_total}"
+            if total_listings > 0
+            else "0 件"
+        )
         msg = (
             f"✅ 已同步你挂在市场上的饰品（{src_tag}）：共 {item_count} 款、"
-            f"{total_listings} 件在售/待确认，右侧图表已标注你挂上去的价格与当前市场卖一对比"
+            f"{total_listings} 件（{split}），右侧图表已标注你挂上去的价格与当前市场卖一对比"
             if total_listings > 0
             else "当前没有检测到你挂在 Steam 市场上的在售饰品"
         )
@@ -1835,6 +2107,9 @@ class AppleDesktopBackend:
             "rateLimited": False,
             "totalListings": total_listings,
             "itemCount": item_count,
+            "activeListings": active_total,
+            "pendingListings": pending_total,
+            "unverifiedListings": unverified_total,
             "message": msg,
         }
 
@@ -2228,6 +2503,9 @@ class AppleDesktopBackend:
             ]
         )
         my_listed_total = 0
+        my_active_listed_total = 0
+        my_pending_total = 0
+        my_unverified_total = 0
         my_overpriced_total = 0
         for idx, (is_market_watch, is_my_listed_only, v) in enumerate(combined_entries):
             g = v.group
@@ -2258,12 +2536,44 @@ class AppleDesktopBackend:
             forecast = v.get_forecast_summary()
             cooldown_qty = quantities["cooldownQuantity"]
             marketable_qty = quantities["marketableQuantity"]
+            order_tiers = self._serialize_order_tiers(m)
+            my_summary = self._build_my_listing_summary(
+                g.market_hash_name,
+                current_ask1_cny=float(m.ask1_cny or 0.0),
+                t1_buyer_cny=float(v.t1_buyer_cny or 0.0),
+                vwap_7d_cny=float(m.vwap_7d or 0.0),
+                by_hash_cache=by_hash_listings,
+            )
+            my_listed_cnt = int(my_summary["myListedCount"])
+            ledger_open_qty = (
+                int(quantities["listedQuantity"])
+                + int(quantities["onHoldQuantity"])
+                + int(quantities["pendingQuantity"])
+                + int(quantities["unverifiedQuantity"])
+            )
             if quantities["sellableQuantity"] > 0:
                 not_sellable_reason = "sellable"
                 not_sellable_text = ""
             elif g.excluded_self_use:
                 not_sellable_reason = "self_use"
                 not_sellable_text = "已设为自用保留（打开右侧开关即可查看出售估值）"
+            elif ledger_open_qty > 0:
+                not_sellable_reason = "ledger_blocked"
+                parts = []
+                if int(quantities["listedQuantity"]) > 0:
+                    parts.append(
+                        f"🏷️ 在售 {int(quantities['listedQuantity'])} 件"
+                        f"（均价 ¥{my_summary['myAvgActiveListedBuyerCny']:.2f}）"
+                    )
+                if int(quantities["onHoldQuantity"]) > 0:
+                    parts.append(f"⏸️ 暂挂 {int(quantities['onHoldQuantity'])} 件")
+                if int(quantities["pendingQuantity"]) > 0:
+                    parts.append(f"📱 待确认 {int(quantities['pendingQuantity'])} 件")
+                if int(quantities["unverifiedQuantity"]) > 0:
+                    parts.append(f"⚠️ 待核对 {int(quantities['unverifiedQuantity'])} 件")
+                not_sellable_text = " · ".join(parts)
+                if cooldown_qty > 0:
+                    not_sellable_text += f" · ❄️ 冷却 {cooldown_qty} 件"
             elif cooldown_qty > 0:
                 not_sellable_reason = "trade_cooldown"
                 if int(getattr(g, "trade_protected_quantity", 0) or 0) > 0:
@@ -2280,9 +2590,6 @@ class AppleDesktopBackend:
             elif below_reservation:
                 not_sellable_reason = "below_reservation"
                 not_sellable_text = "⚠️ 市场最低价低于你的设定底价，已自动跳过"
-            elif quantities["listedQuantity"] > 0 or quantities["pendingQuantity"] > 0:
-                not_sellable_reason = "ledger_blocked"
-                not_sellable_text = "⏳ 已在售或等待手机 Steam App 确认中"
             elif is_market_watch:
                 not_sellable_reason = "market_watch"
                 not_sellable_text = "🌐 市场看盘饰品（未持有或仅查看市场价走势与建议卖价）"
@@ -2290,24 +2597,21 @@ class AppleDesktopBackend:
                 not_sellable_reason = "no_assets"
                 not_sellable_text = "暂无可售库存"
 
-            order_tiers = self._serialize_order_tiers(m)
-            my_summary = self._build_my_listing_summary(
-                g.market_hash_name,
-                current_ask1_cny=float(m.ask1_cny or 0.0),
-                t1_buyer_cny=float(v.t1_buyer_cny or 0.0),
-                vwap_7d_cny=float(m.vwap_7d or 0.0),
-                by_hash_cache=by_hash_listings,
-            )
-            my_listed_cnt = int(my_summary["myListedCount"])
             if not is_market_watch:
-                my_listed_total += my_listed_cnt
-                my_overpriced_total += int(my_summary["myOverpricedCount"])
-            if is_my_listed_only or (my_listed_cnt > 0 and quantities["sellableQuantity"] == 0 and cooldown_qty == 0):
-                not_sellable_reason = "on_market_sale"
-                not_sellable_text = (
-                    f"🏷️ 已挂在 Steam 市场在售 {my_listed_cnt} 件"
-                    f"（我挂均价 ¥{my_summary['myAvgListedBuyerCny']:.2f} vs 当前市场卖一 ¥{m.ask1_cny:.2f}）"
+                my_listed_total += max(ledger_open_qty, my_listed_cnt)
+                my_active_listed_total += max(
+                    int(quantities["listedQuantity"]),
+                    int(my_summary["myActiveListedCount"]),
                 )
+                my_pending_total += max(
+                    int(quantities["pendingQuantity"]),
+                    int(my_summary["myPendingCount"]),
+                )
+                my_unverified_total += max(
+                    int(quantities["unverifiedQuantity"]),
+                    int(my_summary["myUnverifiedCount"]),
+                )
+                my_overpriced_total += int(my_summary["myOverpricedCount"])
 
             items_out.append(
                 {
@@ -2316,8 +2620,13 @@ class AppleDesktopBackend:
                     "isMyListedOnly": bool(is_my_listed_only),
                     "orderTiers": order_tiers,
                     "myListedCount": my_listed_cnt,
+                    "myActiveListedCount": int(my_summary["myActiveListedCount"]),
+                    "myOnHoldCount": int(my_summary["myOnHoldCount"]),
+                    "myPendingCount": int(my_summary["myPendingCount"]),
+                    "myUnverifiedCount": int(my_summary["myUnverifiedCount"]),
                     "myListedPrices": my_summary["myListedPrices"],
                     "myAvgListedBuyerCny": my_summary["myAvgListedBuyerCny"],
+                    "myAvgActiveListedBuyerCny": my_summary["myAvgActiveListedBuyerCny"],
                     "myAvgListedSellerCny": my_summary["myAvgListedSellerCny"],
                     "myOverpricedCount": my_summary["myOverpricedCount"],
                     "myListingTiers": my_summary["myListingTiers"],
@@ -2327,15 +2636,18 @@ class AppleDesktopBackend:
                     "gameName": "Dota 2" if int(getattr(g, "app_id", 730) or 730) == 570 else "CS2",
                     "itemType": g.item_type,
                     "isCommodity": g.is_commodity,
-                    "quantity": g.quantity,
+                    "quantity": int(quantities["backpackQuantity"]),
                     "totalQuantity": quantities["totalQuantity"],
+                    "backpackQuantity": int(quantities["backpackQuantity"]),
                     "marketableQuantity": marketable_qty,
                     "cooldownQuantity": cooldown_qty,
                     "tradeProtectedQuantity": int(
                         getattr(g, "trade_protected_quantity", 0) or 0
                     ),
                     "listedQuantity": quantities["listedQuantity"],
+                    "onHoldQuantity": quantities["onHoldQuantity"],
                     "pendingQuantity": quantities["pendingQuantity"],
+                    "unverifiedQuantity": quantities["unverifiedQuantity"],
                     "sellableQuantity": quantities["sellableQuantity"],
                     "tradeLocked": bool(cooldown_qty > 0 and marketable_qty == 0),
                     "cooldownUntil": str(getattr(g, "cooldown_until", "") or ""),
@@ -2427,6 +2739,9 @@ class AppleDesktopBackend:
             "sellableTotal": sellable_total,
             "cooldownTotal": cooldown_total,
             "myListedTotal": my_listed_total,
+            "myActiveListedTotal": my_active_listed_total,
+            "myPendingTotal": my_pending_total,
+            "myUnverifiedTotal": my_unverified_total,
             "myOverpricedTotal": my_overpriced_total,
             "sessionExpired": bool(
                 is_steam_cookie_expired(self.config.steam_login_secure)
@@ -3044,14 +3359,14 @@ class AppleDesktopBackend:
         elif incremental:
             text = (
                 f"✅ 库存已同步 ({elapsed:.1f}s)：新增 {diff.get('addedCount', 0)} 件"
-                f" · 已售出/减少 {diff.get('removedCount', 0)} 件"
+                f" · 背包减少 {diff.get('removedCount', 0)} 件（含上架/退回/售出）"
                 f" · 复用缓存 {diff.get('reusedHashCount', 0)} 款"
             )
         else:
             text = (
                 f"✅ 全量行情已刷新 ({elapsed:.1f}s)：{diff.get('totalHashCount', total_groups)} 款"
                 f" · 新增 {diff.get('addedCount', 0)} 件"
-                f" · 已售出/减少 {diff.get('removedCount', 0)} 件"
+                f" · 背包减少 {diff.get('removedCount', 0)} 件（含上架/退回/售出）"
             )
         frozen = int(diff.get("unfrozenCount") or 0)
         if frozen > 0:
@@ -3113,6 +3428,18 @@ class AppleDesktopBackend:
             groups = self.client.fetch_inventory_groups(
                 excl_set, saved_costs, ledger_latest
             )
+            try:
+                inventory_ids = {
+                    str(aid)
+                    for g in groups
+                    for aid in (
+                        list(getattr(g, "asset_ids", []) or [])
+                        + list(getattr(g, "cooldown_asset_ids", []) or [])
+                    )
+                }
+                self.listed_ledger.migrate_false_timeout_cancellations(inventory_ids)
+            except Exception:
+                pass
             if (
                 _allow_cookie_refresh
                 and getattr(self.client, "last_inventory_auth_suspected_expired", False)

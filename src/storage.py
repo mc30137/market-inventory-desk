@@ -882,13 +882,23 @@ class ListedAssetLedger:
 
     STATUS_PENDING_CONFIRMATION = "pending_confirmation"
     STATUS_LISTED = "listed"
+    STATUS_ON_HOLD = "on_hold"
+    STATUS_UNVERIFIED = "unverified"
     STATUS_FAILED = "failed"
     STATUS_CANCELLED = "cancelled"
     STATUSES = (
         STATUS_PENDING_CONFIRMATION,
         STATUS_LISTED,
+        STATUS_ON_HOLD,
+        STATUS_UNVERIFIED,
         STATUS_FAILED,
         STATUS_CANCELLED,
+    )
+    BLOCKED_STATUSES = (
+        STATUS_LISTED,
+        STATUS_PENDING_CONFIRMATION,
+        STATUS_ON_HOLD,
+        STATUS_UNVERIFIED,
     )
 
     def __init__(self, path: str = "listed_assets.json"):
@@ -911,6 +921,9 @@ class ListedAssetLedger:
                 "seller_cents": 0,
                 "buyer_cny": 0.0,
                 "status": ListedAssetLedger.STATUS_LISTED,
+                "listing_id": "",
+                "source": "",
+                "last_verified_at": 0.0,
                 "listed_at": now,
                 "updated_at": now,
                 "message": "",
@@ -921,6 +934,9 @@ class ListedAssetLedger:
         entry.setdefault("seller_cents", 0)
         entry.setdefault("buyer_cny", 0.0)
         entry.setdefault("message", "")
+        entry.setdefault("listing_id", "")
+        entry.setdefault("source", "")
+        entry.setdefault("last_verified_at", 0.0)
         status = str(entry.get("status") or "").strip()
         if status not in ListedAssetLedger.STATUSES:
             status = ListedAssetLedger.STATUS_LISTED
@@ -964,17 +980,29 @@ class ListedAssetLedger:
         buyer_cny: float,
         status: str,
         message: str = "",
+        listing_id: Optional[str] = None,
+        source: Optional[str] = None,
+        last_verified_at: Optional[float] = None,
     ) -> None:
         with self._lock:
             now = self._now()
             aid = str(asset_id)
             old = self.listed.get(aid) or {}
+            old_listing_id = str(old.get("listing_id") or "")
+            new_listing_id = str(listing_id or "")
             self.listed[aid] = {
                 "asset_id": aid,
                 "market_hash_name": market_hash_name or old.get("market_hash_name", ""),
                 "seller_cents": int(seller_cents or old.get("seller_cents", 0)),
                 "buyer_cny": round(float(buyer_cny or old.get("buyer_cny", 0.0)), 2),
                 "status": status,
+                "listing_id": new_listing_id or old_listing_id,
+                "source": str(source or old.get("source") or ""),
+                "last_verified_at": float(
+                    last_verified_at
+                    if last_verified_at is not None
+                    else (old.get("last_verified_at") or 0.0)
+                ),
                 "listed_at": float(old.get("listed_at") or now),
                 "updated_at": now,
                 "message": message or "",
@@ -988,6 +1016,9 @@ class ListedAssetLedger:
         seller_cents: int,
         buyer_cny: float,
         message: str = "待手机 Steam App 确认",
+        listing_id: Optional[str] = None,
+        source: Optional[str] = None,
+        last_verified_at: Optional[float] = None,
     ) -> None:
         self._write(
             asset_id,
@@ -996,6 +1027,9 @@ class ListedAssetLedger:
             buyer_cny,
             self.STATUS_PENDING_CONFIRMATION,
             message,
+            listing_id=listing_id,
+            source=source,
+            last_verified_at=last_verified_at,
         )
 
     def mark_listed(
@@ -1005,6 +1039,9 @@ class ListedAssetLedger:
         seller_cents: int,
         buyer_cny: float,
         message: str = "已上架",
+        listing_id: Optional[str] = None,
+        source: Optional[str] = None,
+        last_verified_at: Optional[float] = None,
     ) -> None:
         self._write(
             asset_id,
@@ -1013,6 +1050,55 @@ class ListedAssetLedger:
             buyer_cny,
             self.STATUS_LISTED,
             message,
+            listing_id=listing_id,
+            source=source,
+            last_verified_at=last_verified_at,
+        )
+
+    def mark_on_hold(
+        self,
+        asset_id: str,
+        market_hash_name: str,
+        seller_cents: int,
+        buyer_cny: float,
+        message: str = "Steam 暂挂中",
+        listing_id: Optional[str] = None,
+        source: Optional[str] = None,
+        last_verified_at: Optional[float] = None,
+    ) -> None:
+        self._write(
+            asset_id,
+            market_hash_name,
+            seller_cents,
+            buyer_cny,
+            self.STATUS_ON_HOLD,
+            message,
+            listing_id=listing_id,
+            source=source,
+            last_verified_at=last_verified_at,
+        )
+
+    def mark_unverified(
+        self,
+        asset_id: str,
+        market_hash_name: str,
+        seller_cents: int,
+        buyer_cny: float,
+        message: str = "待核对 Steam 挂单状态",
+        listing_id: Optional[str] = None,
+        source: Optional[str] = None,
+        last_verified_at: Optional[float] = None,
+    ) -> None:
+        self._write(
+            asset_id,
+            market_hash_name,
+            seller_cents,
+            buyer_cny,
+            self.STATUS_UNVERIFIED,
+            message,
+            listing_id=listing_id,
+            source=source,
+            last_verified_at=last_verified_at,
         )
 
     def mark_failed(
@@ -1056,39 +1142,39 @@ class ListedAssetLedger:
         return self.get_status(asset_id) == self.STATUS_LISTED
 
     def is_blocked(self, asset_id: str, pending_ttl_sec: float = 1800.0) -> bool:
+        """Pure read: never mutates or persists a terminal state.
+
+        `pending_ttl_sec` is kept for backward-compatible call signatures only;
+        stale pending items are surfaced via :meth:`is_pending_stale` instead.
+        """
         entry = self.listed.get(str(asset_id))
         if not entry:
             return False
-        status = str(entry.get("status", ""))
-        if status == self.STATUS_LISTED:
-            return True
-        if status == self.STATUS_PENDING_CONFIRMATION:
-            updated = float(entry.get("updated_at", 0.0) or 0.0)
-            return (self._now() - updated) <= float(pending_ttl_sec)
-        return False
+        return str(entry.get("status", "")) in self.BLOCKED_STATUSES
+
+    def is_pending_stale(
+        self, asset_id: str, pending_ttl_sec: float = 1800.0
+    ) -> bool:
+        """True when a pending item has waited longer than the reminder TTL."""
+        entry = self.listed.get(str(asset_id))
+        if not entry or str(entry.get("status", "")) != self.STATUS_PENDING_CONFIRMATION:
+            return False
+        updated = float(entry.get("updated_at", 0.0) or 0.0)
+        return (self._now() - updated) > float(pending_ttl_sec)
 
     def get_blocked_asset_ids(self, pending_ttl_sec: float = 1800.0) -> set:
-        """Assets that must not be pushed again (listed or fresh pending)."""
+        """Assets that must not be pushed again.  Pure read-only.
+
+        v2.7: pending_confirmation / unverified are always blocked; local TTL
+        never rewrites them to `cancelled`.  Only a verified Steam response (or
+        an explicit user action) may move them to a terminal state.
+        """
         with self._lock:
-            blocked = set()
-            changed = False
-            now = self._now()
-            for aid, entry in list(self.listed.items()):
-                status = str(entry.get("status", ""))
-                if status == self.STATUS_LISTED:
-                    blocked.add(aid)
-                elif status == self.STATUS_PENDING_CONFIRMATION:
-                    updated = float(entry.get("updated_at", 0.0) or 0.0)
-                    if (now - updated) <= float(pending_ttl_sec):
-                        blocked.add(aid)
-                    else:
-                        entry["status"] = self.STATUS_CANCELLED
-                        entry["updated_at"] = now
-                        entry["message"] = "待手机确认超时，已释放回可售池"
-                        changed = True
-            if changed:
-                self.save()
-            return blocked
+            return {
+                str(aid)
+                for aid, entry in self.listed.items()
+                if str(entry.get("status", "")) in self.BLOCKED_STATUSES
+            }
 
     def get_status_counts(self) -> Dict[str, int]:
         with self._lock:
@@ -1105,62 +1191,152 @@ class ListedAssetLedger:
         active_asset_ids: set,
         pending_expire_sec: float = 1800.0,
         complete: bool = True,
+        pending_asset_ids: Optional[set] = None,
+        on_hold_asset_ids: Optional[set] = None,
+        inventory_asset_ids: Optional[set] = None,
     ) -> Dict[str, int]:
-        """Reconcile local ledger with `/market/mylistings`.
+        """Reconcile the local ledger with a *classified* Steam response.
 
-        - pending + visible remotely -> listed
-        - failed / cancelled + visible remotely -> listed (repair stale local status)
-        - pending + expired + not visible (when `complete=True`) -> cancelled (released)
-        - listed + not visible (when `complete=True`) -> cancelled
-        - active remote asset missing locally -> recorded as listed
+        v2.7 rules:
+        - active -> listed; on-hold -> on_hold; pending -> pending_confirmation
+        - pending is never promoted to listed by being in `active`
+        - `complete=False` performs zero deletions/cancellations
+        - only a fully-verified response may release a local listing
         """
         with self._lock:
             active = {str(a) for a in (active_asset_ids or set())}
+            pending_classified = pending_asset_ids is not None
+            pending = {str(a) for a in (pending_asset_ids or set())}
+            on_hold = {str(a) for a in (on_hold_asset_ids or set())}
+            inventory = (
+                {str(a) for a in (inventory_asset_ids or set())}
+                if inventory_asset_ids is not None
+                else None
+            )
             now = self._now()
             changed = 0
-            for aid, entry in list(self.listed.items()):
-                status = str(entry.get("status", ""))
-                if status == self.STATUS_PENDING_CONFIRMATION:
-                    if aid in active:
-                        entry["status"] = self.STATUS_LISTED
-                        entry["updated_at"] = now
-                        entry["message"] = "对账确认已在售"
-                        changed += 1
-                    elif complete:
-                        updated = float(entry.get("updated_at", 0.0) or 0.0)
-                        if (now - updated) > float(pending_expire_sec):
-                            entry["status"] = self.STATUS_CANCELLED
-                            entry["updated_at"] = now
-                            entry["message"] = "待确认超时且远端无记录，已释放"
-                            changed += 1
-                elif status in (self.STATUS_FAILED, self.STATUS_CANCELLED) and aid in active:
-                    entry["status"] = self.STATUS_LISTED
-                    entry["updated_at"] = now
-                    entry["message"] = "对账发现在售（已修复本地状态）"
-                    changed += 1
-                elif complete and status == self.STATUS_LISTED and aid not in active:
-                    entry["status"] = self.STATUS_CANCELLED
-                    entry["updated_at"] = now
-                    entry["message"] = "远端已下架/撤单"
-                    changed += 1
 
-            for aid in active:
-                if aid not in self.listed:
-                    self.listed[aid] = {
+            def _touch(
+                aid: str,
+                status: str,
+                message: str,
+                listing_id: Optional[str] = None,
+                source: str = "steam_live",
+            ) -> None:
+                nonlocal changed
+                entry = self.listed.get(aid)
+                if entry is None:
+                    entry = {
                         "asset_id": aid,
                         "market_hash_name": "",
                         "seller_cents": 0,
                         "buyer_cny": 0.0,
-                        "status": self.STATUS_LISTED,
                         "listed_at": now,
-                        "updated_at": now,
-                        "message": "对账发现在售",
                     }
-                    changed += 1
+                    self.listed[aid] = entry
+                old_listing_id = str(entry.get("listing_id") or "")
+                new_listing_id = str(listing_id or "").strip()
+                entry["listing_id"] = new_listing_id or old_listing_id
+                entry["source"] = source
+                entry["last_verified_at"] = now
+                entry["status"] = status
+                entry["updated_at"] = now
+                entry["message"] = message
+                changed += 1
+
+            for aid, entry in list(self.listed.items()):
+                status = str(entry.get("status", ""))
+                if aid in pending:
+                    _touch(aid, self.STATUS_PENDING_CONFIRMATION, "Steam待手机确认")
+                    continue
+                if aid in on_hold:
+                    _touch(aid, self.STATUS_ON_HOLD, "Steam暂挂中")
+                    continue
+                if aid in active:
+                    if (
+                        status == self.STATUS_PENDING_CONFIRMATION
+                        and not pending_classified
+                    ):
+                        # Backward-compatible callers that do not pass a
+                        # classified pending set must not promote pending to
+                        # listed based on `active` alone.
+                        continue
+                    _touch(aid, self.STATUS_LISTED, "对账确认已在售")
+                    continue
+                if not complete:
+                    # A partial response proves nothing about absence.
+                    continue
+
+                if status == self.STATUS_PENDING_CONFIRMATION:
+                    if inventory is not None and aid in inventory:
+                        _touch(aid, self.STATUS_CANCELLED, "已退回背包，可重新上架")
+                    else:
+                        _touch(
+                            aid,
+                            self.STATUS_UNVERIFIED,
+                            "完整查询未返回该挂单且背包无此资产，待核对",
+                        )
+                elif status in (self.STATUS_LISTED, self.STATUS_ON_HOLD):
+                    if inventory is not None and aid in inventory:
+                        _touch(aid, self.STATUS_CANCELLED, "已退回背包，可重新上架")
+                    else:
+                        _touch(
+                            aid,
+                            self.STATUS_CANCELLED,
+                            "完整查询无记录，远端已下架/撤单（或已售出）",
+                        )
+                elif status == self.STATUS_UNVERIFIED:
+                    if inventory is not None and aid in inventory:
+                        _touch(aid, self.STATUS_CANCELLED, "已退回背包，可重新上架")
+                    # Otherwise keep it unverified: absence is not proof of sale.
+
+            for aid in active:
+                if aid not in self.listed:
+                    _touch(aid, self.STATUS_LISTED, "对账发现在售")
+            for aid in on_hold:
+                if aid not in self.listed:
+                    _touch(aid, self.STATUS_ON_HOLD, "对账发现暂挂中")
+            for aid in pending:
+                if aid not in self.listed:
+                    _touch(aid, self.STATUS_PENDING_CONFIRMATION, "对账发现待手机确认")
 
             if changed:
                 self.save()
             return self.get_status_counts()
+
+    def migrate_false_timeout_cancellations(self, inventory_asset_ids: set) -> int:
+        """One-off v2.7 repair for the 2026-12-08 false 30-minute timeout.
+
+        Records cancelled with the legacy timeout message are split by the
+        latest real backpack snapshot: present -> stay cancelled; absent ->
+        unverified (locked from re-listing until Steam confirms).
+        Returns the number of records migrated.
+        """
+        inventory = {str(a) for a in (inventory_asset_ids or set())}
+        legacy_message = "待手机确认超时，已释放回可售池"
+        migrated = 0
+        with self._lock:
+            now = self._now()
+            for aid, entry in list(self.listed.items()):
+                if str(entry.get("status", "")) != self.STATUS_CANCELLED:
+                    continue
+                if str(entry.get("message") or "") != legacy_message:
+                    continue
+                if aid in inventory:
+                    entry["message"] = "已确认回到背包，可重新上架"
+                    entry["last_verified_at"] = now
+                else:
+                    entry["status"] = self.STATUS_UNVERIFIED
+                    entry["source"] = "migration"
+                    entry["message"] = (
+                        "上次确认超时但不在背包中，等待 Steam 挂单接口核对"
+                    )
+                    entry["updated_at"] = now
+                    entry["last_verified_at"] = now
+                migrated += 1
+            if migrated:
+                self.save()
+        return migrated
 
     def unmark_listed(self, asset_id: str) -> None:
         with self._lock:

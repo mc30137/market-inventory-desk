@@ -1075,6 +1075,9 @@
       sellableTotal: 0,
       cooldownTotal: 0,
       myListedTotal: 0,
+      myActiveListedTotal: 0,
+      myPendingTotal: 0,
+      myUnverifiedTotal: 0,
       sessionExpired: false,
       protectedContextError: "",
       feeConfig: {
@@ -1572,8 +1575,12 @@
       const hasMyListings = (item) =>
         !item.isMarketWatch && (
           (Number(item.myListedCount) || 0) > 0 ||
+          (Number(item.myActiveListedCount) || 0) > 0 ||
+          (Number(item.myPendingCount) || 0) > 0 ||
+          (Number(item.myUnverifiedCount) || 0) > 0 ||
           (Number(item.listedQuantity) || 0) > 0 ||
           (Number(item.pendingQuantity) || 0) > 0 ||
+          (Number(item.unverifiedQuantity) || 0) > 0 ||
           (Array.isArray(item.myListedPrices) && item.myListedPrices.length > 0) ||
           Boolean(item.isMyListedOnly)
         );
@@ -1599,7 +1606,9 @@
         myBanner.classList.toggle("hidden", state.filterMode !== "mylisted");
         if (state.filterMode === "mylisted") {
           const myItems = invItems.filter(hasMyListings);
-          const totalListedUnits = myItems.reduce((a, x) => a + (Number(x.myListedCount) || Number(x.listedQuantity) || 0), 0);
+          const totalListedUnits = myItems.reduce((a, x) => a + (Number(x.myActiveListedCount) || 0), 0);
+          const totalPendingUnits = myItems.reduce((a, x) => a + (Number(x.myPendingCount) || 0), 0);
+          const totalUnverifiedUnits = myItems.reduce((a, x) => a + (Number(x.myUnverifiedCount) || 0), 0);
           const overpricedUnits = myItems.reduce((a, x) => a + (Number(x.myOverpricedCount) || 0), 0);
           const titleEl = document.getElementById("myListingsBannerTitle");
           if (titleEl) {
@@ -1607,7 +1616,7 @@
             const rateTag = lSync.rateLimited
               ? " · ⚠️ Steam挂单接口临时限流(展示缓存快照)"
               : (lSync.inProgress ? " · 🔄 正在后台核对挂单..." : "");
-            titleEl.textContent = `🏷️ 我挂在市场上的饰品：共 ${myItems.length} 款 (${totalListedUnits} 件在售)${overpricedUnits > 0 ? ` · ⚠️ 其中 ${overpricedUnits} 件高于当前卖一` : ""}${rateTag}`;
+            titleEl.textContent = `🏷️ 我挂在市场上的饰品：共 ${myItems.length} 款 (在售 ${totalListedUnits} 件 · 待确认 ${totalPendingUnits} 件 · 待核对 ${totalUnverifiedUnits} 件)${overpricedUnits > 0 ? ` · ⚠️ 其中 ${overpricedUnits} 件明显高于建议价` : ""}${rateTag}`;
           }
         }
       }
@@ -1742,11 +1751,19 @@
         const refV = getItemValuationSummary(item, true);
         const isSelected = item.id === state.selectedId;
         const cooldownQty = Number(item.cooldownQuantity) || 0;
-        const cooldownOnly = cooldownQty > 0 && !(Number(item.sellableQuantity) > 0);
         const stratTag = v.cooldown.stratTag; // "T+1" | "T+14" | "截止日"
         const myListedPrices = Array.isArray(item.myListedPrices) ? item.myListedPrices : [];
         const myListedCnt = Number(item.myListedCount) || Number(item.listedQuantity) || myListedPrices.length || 0;
+        const myActiveCnt = Number(item.myActiveListedCount) || 0;
+        const myOnHoldCnt = Number(item.myOnHoldCount) || 0;
+        const myPendingCnt = Number(item.myPendingCount) || 0;
+        const myUnverifiedCnt = Number(item.myUnverifiedCount) || 0;
+        const ledgerOpenCnt = myActiveCnt + myOnHoldCnt + myPendingCnt + myUnverifiedCnt;
+        const cooldownOnly = cooldownQty > 0
+          && !(Number(item.sellableQuantity) > 0)
+          && ledgerOpenCnt === 0;
         const myAvgBuyer = Number(item.myAvgListedBuyerCny || (myListedPrices[0] || 0));
+        const myActiveAvgBuyer = Number(item.myAvgActiveListedBuyerCny || myAvgBuyer || 0);
         const myAvgSeller = Number(item.myAvgListedSellerCny || (myAvgBuyer > 0 ? buyerYuanToSeller(myAvgBuyer).sellerYuan : 0));
         const listedOnlyMode = !item.excludedSelfUse && !cooldownOnly && v.sellableQty === 0 && myListedCnt > 0;
         const listedOnlyNet = myAvgSeller > 0 ? myAvgSeller : refV.unitNet;
@@ -1757,9 +1774,11 @@
         const displayRatio = item.excludedSelfUse
           ? refV.ratio10
           : (cooldownOnly ? v.cooldown.activeDiscount : (listedOnlyMode ? listedOnlyRatio : v.ratio10));
-        const activeHoldQty = cooldownOnly ? cooldownQty : (v.sellableQty || item.quantity);
+        const activeHoldQty = cooldownOnly ? cooldownQty : (listedOnlyMode ? myActiveCnt : (v.sellableQty || item.quantity));
         const totalBuyCost = item.unitBuyCost * activeHoldQty;
-        const activeTotalNet = cooldownOnly ? v.cooldown.activeTotal : v.totalNet;
+        const activeTotalNet = cooldownOnly
+          ? v.cooldown.activeTotal
+          : (listedOnlyMode ? listedOnlyNet * myActiveCnt : v.totalNet);
 
         const row = document.createElement("div");
         row.className = `item-row px-3.5 py-3 cursor-pointer flex items-center justify-between gap-2 ${isSelected ? "selected" : ""}`;
@@ -1793,14 +1812,23 @@
         const myPriceRangeTxt = myListedPrices.length > 1
           ? `¥${Number(myListedPrices[0]).toFixed(2)}~¥${Number(myListedPrices[myListedPrices.length - 1]).toFixed(2)}`
           : (myAvgBuyer > 0 ? `¥${myAvgBuyer.toFixed(2)}` : "");
-        const diffAsk = (myAvgBuyer > 0 && item.ask1 > 0) ? (myAvgBuyer - item.ask1) : 0;
-        const myListedTag = (myListedCnt > 0 && myPriceRangeTxt)
-          ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${diffAsk > 0.02 ? "bg-[#FF3B30] text-white" : "bg-[#34C759]/15 text-[#248A3D]"}">🏷️ 我挂 ${myPriceRangeTxt} (${myListedCnt}件${diffAsk > 0.02 ? ` · 高于卖一+¥${diffAsk.toFixed(2)}` : " · 贴近卖一"})</span>`
+        const diffAsk = (myActiveAvgBuyer > 0 && item.ask1 > 0) ? (myActiveAvgBuyer - item.ask1) : 0;
+        const myListedTag = (myActiveCnt > 0 && myPriceRangeTxt)
+          ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${diffAsk > 0.02 ? "bg-[#FF3B30] text-white" : "bg-[#34C759]/15 text-[#248A3D]"}">🏷️ 在售 ${myPriceRangeTxt} (${myActiveCnt}件${diffAsk > 0.02 ? ` · 高于卖一+¥${diffAsk.toFixed(2)}` : " · 贴近卖一"})</span>`
+          : "";
+        const myPendingTag = myPendingCnt > 0
+          ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#FF9500]/15 text-[#C93400]">📱 待确认 ${myPendingCnt}件</span>`
+          : "";
+        const myUnverifiedTag = myUnverifiedCnt > 0
+          ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#86868B]/15 text-[#515154]">⚠️ 待核对 ${myUnverifiedCnt}件</span>`
+          : "";
+        const myOnHoldTag = myOnHoldCnt > 0
+          ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#007AFF]/15 text-[#0051D5]">⏸️ 暂挂 ${myOnHoldCnt}件</span>`
           : "";
         const gameTag = Number(item.appId) === 570
           ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#B91C1C]/12 text-[#B91C1C]">Dota 2</span>`
           : "";
-        const statusTag = gameTag + marketWatchTag + myListedTag + cooldownTag + protectedTag + dlTag + (item.haltedByPump
+        const statusTag = gameTag + marketWatchTag + myListedTag + myPendingTag + myUnverifiedTag + myOnHoldTag + cooldownTag + protectedTag + dlTag + (item.haltedByPump
           ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#FF3B30] text-white">防卖飞锁仓</span>`
           : (item.belowReservation
             ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#FF9500] text-white">低于底价跳过</span>`
@@ -1813,10 +1841,13 @@
               ${statusTag}
             </div>
             <div class="text-xs text-[#86868B] mt-0.5 flex items-center gap-1.5 flex-wrap">
-              <span>${item.isMyListedOnly ? `市场在售 ${myListedCnt} 件` : `背包 ${item.quantity} 件`}</span>
+              <span>${item.isMyListedOnly ? `市场挂单 ${ledgerOpenCnt} 件` : `背包可用 ${item.quantity} 件`}</span>
               ${!item.isMyListedOnly && v.sellableQty !== item.quantity ? `<span>· 可售 ${v.sellableQty}</span>` : ""}
               ${cooldownQty ? `<span class="text-[#0051D5] font-semibold">· ❄️ 冷却 ${cooldownQty}</span>` : ""}
-              ${myListedCnt > 0 ? `<span class="text-[#D70015] font-semibold">· 🏷️ 已挂市场 ${myListedCnt} 件(我挂均价 ¥${myAvgBuyer.toFixed(2)} vs 卖一 ¥${item.ask1.toFixed(2)})</span>` : (item.pendingQuantity ? `<span>· 待确认 ${item.pendingQuantity}</span>` : "")}
+              ${myActiveCnt > 0 ? `<span class="text-[#D70015] font-semibold">· 🏷️ 在售 ${myActiveCnt} 件(均价 ¥${myActiveAvgBuyer.toFixed(2)} vs 卖一 ¥${item.ask1.toFixed(2)})</span>` : ""}
+              ${myOnHoldCnt > 0 ? `<span class="text-[#0051D5] font-semibold">· ⏸️ 暂挂 ${myOnHoldCnt}</span>` : ""}
+              ${myPendingCnt > 0 ? `<span class="text-[#C93400] font-semibold">· 📱 待确认 ${myPendingCnt}</span>` : ""}
+              ${myUnverifiedCnt > 0 ? `<span class="text-[#515154] font-semibold">· ⚠️ 待核对 ${myUnverifiedCnt}</span>` : ""}
               <span>·</span>
               <span>买单价 ¥${item.unitBuyCost.toFixed(2)}/件</span>
               ${item.excludedSelfUse
@@ -2122,6 +2153,10 @@
       if (!card) return;
       const tiers = Array.isArray(item.myListingTiers) ? item.myListingTiers : [];
       const totalCnt = Number(item.myListedCount) || tiers.reduce((a, t) => a + (Number(t.count) || 0), 0);
+      const activeCnt = Number(item.myActiveListedCount) || 0;
+      const onHoldCnt = Number(item.myOnHoldCount) || 0;
+      const pendingCnt = Number(item.myPendingCount) || 0;
+      const unverifiedCnt = Number(item.myUnverifiedCount) || 0;
       if (!totalCnt && state.filterMode !== "mylisted") {
         card.classList.add("hidden");
         return;
@@ -2133,14 +2168,15 @@
       const btnRepriceAll = document.getElementById("btnRepriceAllOverpricedToAsk1");
 
       const avgBuyer = Number(item.myAvgListedBuyerCny || 0);
-      const avgSeller = Number(item.myAvgListedSellerCny || (avgBuyer > 0 ? buyerYuanToSeller(avgBuyer).sellerYuan : 0));
+      const avgActiveBuyer = Number(item.myAvgActiveListedBuyerCny || 0);
+      const avgSeller = Number(item.myAvgListedSellerCny || (avgActiveBuyer > 0 ? buyerYuanToSeller(avgActiveBuyer).sellerYuan : 0));
       const ask1 = Number(item.ask1 || 0);
       const ask1Net = ask1 > 0 ? buyerYuanToSeller(ask1).sellerYuan : 0;
       const overpricedCnt = Number(item.myOverpricedCount) || 0;
 
       if (badge) {
         badge.textContent = totalCnt > 0
-          ? `已挂市场 ${totalCnt} 件 · 我挂均价 ¥${avgBuyer.toFixed(2)}`
+          ? `在售 ${activeCnt} · 待确认 ${pendingCnt} · 待核对 ${unverifiedCnt}${onHoldCnt ? ` · 暂挂 ${onHoldCnt}` : ""}`
           : "当前未在市场挂单";
       }
 
@@ -2153,22 +2189,28 @@
         return;
       }
 
-      const diffVsAsk1 = avgBuyer - ask1;
+      const diffVsAsk1 = avgActiveBuyer - ask1;
       const diffPct = ask1 > 0 ? (diffVsAsk1 / ask1) * 100 : 0;
       const myDiscount = (item.unitBuyCost > 0 && avgSeller > 0) ? ((item.unitBuyCost / avgSeller) * 10).toFixed(2) : "--";
       const ask1Discount = (item.unitBuyCost > 0 && ask1Net > 0) ? ((item.unitBuyCost / ask1Net) * 10).toFixed(2) : "--";
 
       if (headline) {
-        if (diffVsAsk1 > 0.02) {
+        if (activeCnt <= 0) {
           headline.innerHTML = `
-            你当前挂在市场上的平均卖价为 <strong class="text-[#D70015]">¥${avgBuyer.toFixed(2)}</strong>（税后到手 <strong>¥${avgSeller.toFixed(2)}</strong> · <strong>${myDiscount}折</strong>），
+            当前没有已确认的在售挂单：<strong class="text-[#C93400]">📱 待手机确认 ${pendingCnt} 件</strong> · <strong class="text-[#515154]">⚠️ 待核对 ${unverifiedCnt} 件</strong>。
+            待确认件在手机 Steam App 确认前不会进入在售列表；待核对件暂不重复上架，点「刷新挂单」重新核对。
+          `;
+        } else if (diffVsAsk1 > 0.02) {
+          const highLevel = diffVsAsk1 > Math.max(0.05, ask1 * 0.05);
+          headline.innerHTML = `
+            你当前挂在市场上的平均卖价为 <strong class="text-[#D70015]">¥${avgActiveBuyer.toFixed(2)}</strong>（税后到手 <strong>¥${avgSeller.toFixed(2)}</strong> · <strong>${myDiscount}折</strong>），
             比当前市场卖一价 <strong class="text-[#1D1D1F]">¥${ask1.toFixed(2)}</strong>（税后 ¥${ask1Net.toFixed(2)} · ${ask1Discount}折）
             <strong class="text-[#D70015]">高出 +¥${diffVsAsk1.toFixed(2)} (+${diffPct.toFixed(1)}%)</strong>。
-            ${diffPct >= 4.0 ? "👉 <strong>诊断：当前挂单价明显高于市场卖一，属于算法阶梯摸高或挂单后市场下跌，若想快速成交可一键改挂卖一价。</strong>" : "👉 <strong>诊断：挂单价略高于当前卖一，若不急出可等晚间波峰，若想快出可一键下调至卖一。</strong>"}
+            ${highLevel ? "👉 <strong>诊断：已超过 T+1 锚点的 5% 溢价上限，属于挂单后市场回落，若想快速成交可一键改挂卖一价。</strong>" : "👉 <strong>诊断：仍在 T+1 策略溢价区间内，不算定价过高；不急出可等晚间波峰，想快出可改挂卖一。</strong>"}
           `;
         } else {
           headline.innerHTML = `
-            你当前挂在市场上的平均卖价为 <strong class="text-[#248A3D]">¥${avgBuyer.toFixed(2)}</strong>（税后到手 <strong>¥${avgSeller.toFixed(2)}</strong> · <strong>${myDiscount}折</strong>），
+            你当前挂在市场上的平均卖价为 <strong class="text-[#248A3D]">¥${avgActiveBuyer.toFixed(2)}</strong>（税后到手 <strong>¥${avgSeller.toFixed(2)}</strong> · <strong>${myDiscount}折</strong>），
             与当前市场卖一价 <strong class="text-[#1D1D1F]">¥${ask1.toFixed(2)}</strong> 持平或更低，<strong>算法定价未偏高，处于市场最前排极易成交</strong>。
           `;
         }
@@ -2196,17 +2238,28 @@
         const bCny = Number(t.buyerCny || 0);
         const sCny = Number(t.sellerNetCny || buyerYuanToSeller(bCny).sellerYuan);
         const tRatio = (item.unitBuyCost > 0 && sCny > 0) ? ((item.unitBuyCost / sCny) * 10).toFixed(2) : "--";
+        const status = String(t.status || "listed");
         const isHigh = Boolean(t.isOverpriced);
+        const actionable = status === "listed" || status === "on_hold";
+        const statusBadge = status === "pending_confirmation"
+          ? '<span class="px-1.5 py-0.5 rounded bg-[#FF9500]/15 text-[#C93400] text-[10px]">📱 待手机确认</span>'
+          : (status === "unverified"
+            ? '<span class="px-1.5 py-0.5 rounded bg-[#86868B]/15 text-[#515154] text-[10px]">⚠️ 待核对</span>'
+            : (status === "on_hold"
+              ? '<span class="px-1.5 py-0.5 rounded bg-[#007AFF]/15 text-[#0051D5] text-[10px]">⏸️ 暂挂中</span>'
+              : '<span class="px-1.5 py-0.5 rounded bg-[#FF3B30]/12 text-[#D70015] text-[10px]">🏷️ 市场在售中</span>'));
         const lids = Array.isArray(t.listingIds) ? t.listingIds : [];
         const cardEl = document.createElement("div");
         cardEl.className = `p-3 rounded-xl bg-white border flex flex-col justify-between gap-2 ${
-          isHigh ? "border-[#FF3B30]/40 ring-1 ring-[#FF3B30]/15" : "border-[#34C759]/40"
+          isHigh ? "border-[#FF3B30]/40 ring-1 ring-[#FF3B30]/15"
+            : (status === "pending_confirmation" ? "border-[#FF9500]/40"
+              : (status === "unverified" ? "border-[#86868B]/30" : "border-[#34C759]/40"))
         }`;
         cardEl.innerHTML = `
           <div>
             <div class="flex items-center justify-between gap-2">
               <span class="text-xs font-bold text-[#1D1D1F]">
-                我的挂单档位 #${idx + 1} ${t.status === "pending_confirmation" ? '<span class="px-1.5 py-0.5 rounded bg-[#FF9500]/15 text-[#C93400] text-[10px]">待手机确认</span>' : (t.status === "on_hold" ? '<span class="px-1.5 py-0.5 rounded bg-[#007AFF]/15 text-[#0051D5] text-[10px]">暂挂中</span>' : '<span class="px-1.5 py-0.5 rounded bg-[#FF3B30]/12 text-[#D70015] text-[10px]">市场在售中</span>')}
+                挂单档位 #${idx + 1} ${statusBadge}
               </span>
               <span class="px-2 py-0.5 rounded-full bg-[#F5F5F7] text-xs font-bold text-[#1D1D1F]">${t.count} 件</span>
             </div>
@@ -2219,19 +2272,19 @@
                 税后到手 <strong>¥${sCny.toFixed(2)}</strong>${tRatio !== "--" ? ` · <strong>${tRatio}折</strong>` : ""}
               </div>
             </div>
-            <div class="mt-1 text-[11px] ${isHigh ? "text-[#D70015]" : "text-[#248A3D]"} font-medium">
+            <div class="mt-1 text-[11px] ${isHigh ? "text-[#D70015]" : (status === "pending_confirmation" ? "text-[#C93400]" : (status === "unverified" ? "text-[#515154]" : "text-[#248A3D]"))} font-medium">
               ${t.diagnosisText || ""}
             </div>
           </div>
           <div class="flex items-center justify-end gap-1.5 pt-1.5 border-t border-black/5">
-            ${lids.length > 0 ? `
+            ${actionable && lids.length > 0 ? `
               <button type="button" class="btn-tier-reprice px-2.5 py-1 rounded-lg bg-[#007AFF] hover:bg-[#0062CC] text-[11px] font-semibold text-white transition">
                 ⚡ 改挂卖一 (¥${ask1.toFixed(2)})
               </button>
               <button type="button" class="btn-tier-cancel px-2.5 py-1 rounded-lg bg-[#F5F5F7] hover:bg-[#E5E5EA] text-[11px] font-medium text-[#515154] transition">
                 ❌ 撤回回库存
               </button>
-            ` : `<span class="text-[10px] text-[#86868B]">点击右上角「刷新挂单」获取撤单ID</span>`}
+            ` : `<span class="text-[10px] text-[#86868B]">${status === "pending_confirmation" ? "手机 Steam App 确认后会随刷新自动转为在售" : (status === "unverified" ? "先刷新挂单核对状态，确认后再操作" : "点击右上角「刷新挂单」获取撤单ID")}</span>`}
           </div>
         `;
         const btnRep = cardEl.querySelector(".btn-tier-reprice");
@@ -2281,25 +2334,48 @@
       const refV = getItemValuationSummary(item, true);
       const refBatches = buildPyramidBatches(item, true);
       const cooldownQty = Number(item.cooldownQuantity) || 0;
-      const cooldownOnly = cooldownQty > 0 && !(Number(item.sellableQuantity) > 0);
+      const myActiveCnt = Number(item.myActiveListedCount) || 0;
+      const myOnHoldCnt = Number(item.myOnHoldCount) || 0;
+      const myPendingCnt = Number(item.myPendingCount) || 0;
+      const myUnverifiedCnt = Number(item.myUnverifiedCount) || 0;
+      const ledgerOpenCnt = myActiveCnt + myOnHoldCnt + myPendingCnt + myUnverifiedCnt;
+      const cooldownOnly = cooldownQty > 0
+        && !(Number(item.sellableQuantity) > 0)
+        && ledgerOpenCnt === 0;
 
       const myListedCnt = Number(item.myListedCount) || Number(item.listedQuantity) || 0;
+      const ledgerSplit = [
+        myActiveCnt ? `🏷️ 在售 ${myActiveCnt} 件` : "",
+        myOnHoldCnt ? `⏸️ 暂挂 ${myOnHoldCnt} 件` : "",
+        myPendingCnt ? `📱 待确认 ${myPendingCnt} 件` : "",
+        myUnverifiedCnt ? `⚠️ 待核对 ${myUnverifiedCnt} 件` : ""
+      ].filter(Boolean).join(" · ");
       document.getElementById("detailTitle").textContent = item.cnName;
       document.getElementById("detailEnName").textContent = item.isMarketWatch
         ? `${item.hashName} · 🌐 市场看盘饰品（当前未持有，可点下方修改模拟购入价测算折数） · ${item.itemType}`
         : (item.isMyListedOnly
-          ? `${item.hashName} · 🏷️ 已全部挂在 Steam 市场在售 (${myListedCnt} 件) · 我挂均价 ¥${Number(item.myAvgListedBuyerCny || 0).toFixed(2)} vs 当前市场卖一 ¥${item.ask1.toFixed(2)}`
-          : `${item.hashName} · 背包持有 ${item.quantity} 件${v.sellableQty !== item.quantity ? ` · 可售 ${v.sellableQty} 件` : ""}${cooldownQty ? ` · ❄️ 7天冷却 ${cooldownQty} 件` : ""}${myListedCnt ? ` · 🏷️ 已挂市场 ${myListedCnt} 件 (均价 ¥${Number(item.myAvgListedBuyerCny || 0).toFixed(2)})` : ""} · ${item.itemType}`);
+          ? `${item.hashName} · ${ledgerSplit || "市场挂单 0 件"} · 在售均价 ¥${Number(item.myAvgActiveListedBuyerCny || item.myAvgListedBuyerCny || 0).toFixed(2)} vs 当前市场卖一 ¥${item.ask1.toFixed(2)}`
+          : `${item.hashName} · 背包可用 ${item.quantity} 件${v.sellableQty !== item.quantity ? ` · 可售 ${v.sellableQty} 件` : ""}${cooldownQty ? ` · ❄️ 7天冷却 ${cooldownQty} 件` : ""}${ledgerSplit ? ` · ${ledgerSplit}` : ""} · ${item.itemType}`);
       document.getElementById("detailCostBadge").textContent = `${item.costSource} ¥${item.unitBuyCost.toFixed(2)}`;
 
       const regBadge = document.getElementById("detailRegimeBadge");
       regBadge.textContent = item.haltedByPump
         ? "🚨 防卖飞自动锁仓"
-        : (cooldownOnly ? "❄️ 7天冷却中" : item.regimeCn);
+        : (cooldownOnly
+          ? "❄️ 7天冷却中"
+          : (myPendingCnt > 0
+            ? "📱 等待手机确认"
+            : (myUnverifiedCnt > 0
+              ? "⚠️ 待核对挂单"
+              : (ledgerOpenCnt > 0 ? "🏷️ 已挂市场" : item.regimeCn))));
       if (item.haltedByPump) {
         regBadge.className = "whitespace-nowrap px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#FF3B30]/15 text-[#D70015]";
       } else if (cooldownOnly) {
         regBadge.className = "whitespace-nowrap px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#007AFF]/15 text-[#0051D5]";
+      } else if (myPendingCnt > 0) {
+        regBadge.className = "whitespace-nowrap px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#FF9500]/15 text-[#C93400]";
+      } else if (myUnverifiedCnt > 0) {
+        regBadge.className = "whitespace-nowrap px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#86868B]/15 text-[#515154]";
       } else if (item.regime === "BLEED") {
         regBadge.className = "whitespace-nowrap px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#FF9500]/15 text-[#C93400]";
       } else {
@@ -2337,7 +2413,7 @@
             : (cooldownOnly
               ? `<span class="text-[#0051D5]">❄️ ${item.cooldownRemainingText || "7 天冷却中"} · 单件买 ¥${item.unitBuyCost.toFixed(2)} → ${stratTag}单件到手 <strong>¥${v.cooldown.activeUnit.toFixed(2)}</strong>/件 (总买价 ¥${(item.unitBuyCost * cooldownQty).toFixed(2)} → ${stratTag}总到手 <strong>¥${v.cooldown.activeTotal.toFixed(2)}</strong>)</span>`
               : (v.sellableQty <= 0
-                ? `<span class="text-[#86868B]">暂无可售数量（可能已被台账标记为待确认/已上架，或防卖飞锁仓） · 当前市场卖一 ¥${item.ask1.toFixed(2)}</span>`
+                ? `<span class="text-[#86868B]">${item.notSellableText || "当前没有可售数量；请刷新挂单接口核对状态"} · 当前市场卖一 ¥${item.ask1.toFixed(2)}</span>`
                 : `单件买 ¥${item.unitBuyCost.toFixed(2)} → 扣 15% 税后单件到手 <strong class="text-[#1D1D1F]">¥${v.unitNet.toFixed(2)}</strong> · 本项合计可换 <strong class="text-[#007AFF]">¥${v.totalNet.toFixed(2)}</strong> · 当前市场卖一 ¥${item.ask1.toFixed(2)}`))));
 
       const cdCard = document.getElementById("cooldownForecastCard");
