@@ -15,12 +15,14 @@ import json
 import os
 import random
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.cdp_auto_auth import is_steam_cookie_expired, parse_steam_jwt_expiry
 from src.listing_patrol_mixin import ListingPatrolMixin
 from src.models import (
     BUILTIN_ITEM_NAMEIDS,
@@ -29,6 +31,7 @@ from src.models import (
     OrderTier,
     PricePoint,
     SellResult,
+    SteamFeeCalculator,
 )
 
 
@@ -136,6 +139,8 @@ class SteamClient(ListingPatrolMixin):
     def __init__(self, config: AppConfig):
         self.config = config
         self._last_req_ts: float = 0.0
+        self._throttle_lock = threading.Lock()
+        self._next_steam_slot: float = 0.0
         # v1.7: session-level breaker for the heavy `/market/orderbook` channel.
         # `None` = not probed yet, `False` = fast-fallback to priceoverview.
         self._query_action_available: Optional[bool] = None
@@ -144,9 +149,20 @@ class SteamClient(ListingPatrolMixin):
         # some accelerators while the legacy `/market/pricehistory/` works.
         self._history_available: Optional[bool] = None
         self._history_breaker_until: float = 0.0
+        # v2.5: dedicated session breaker for `/market/actions?q=QueryMyListings`.
+        # A 429 there used to burn 4 retries x 32/64/90s backoff (~297s startup).
+        self._listings_available: Optional[bool] = None
+        self._listings_breaker_until: float = 0.0
+        self.last_listings_rate_limited: bool = False
+        self.last_listings_error: str = ""
         # v1.8: adaptive read burst window (burst first, then sustained).
         self._read_req_count: int = 0
         self.last_protected_context_error: str = ""
+        self.last_inventory_auth_suspected_expired: bool = False
+        self.last_session_auth_failed: bool = False
+        self._usd_to_cny_rate: float = 0.0
+        self.last_ctx2_total_count: int = 0
+        self._last_ctx2_asset_count: int = 0
         self.nameid_cache: Dict[str, int] = dict(BUILTIN_ITEM_NAMEIDS)
         if os.path.exists(config.cache_file):
             try:
@@ -156,8 +172,31 @@ class SteamClient(ListingPatrolMixin):
             except Exception:
                 pass
 
+    @classmethod
+    def _is_steam_host(cls, url: str) -> bool:
+        try:
+            host = (urllib.parse.urlparse(str(url)).hostname or "").lower()
+        except Exception:
+            return False
+        return any(host == s or host.endswith("." + s) for s in cls.STEAM_HOST_SUFFIXES)
+
     def _build_opener(self) -> urllib.request.OpenerDirector:
-        handlers = []
+        class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                if new_req is None:
+                    return None
+                if not SteamClient._is_steam_host(newurl):
+                    new_req.remove_header("Cookie")
+                    new_req.remove_header("cookie")
+                old_host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
+                new_host = (urllib.parse.urlparse(newurl).hostname or "").lower()
+                if old_host != new_host:
+                    new_req.remove_header("Authorization")
+                    new_req.remove_header("ApiToken")
+                return new_req
+
+        handlers: List[Any] = [_SafeRedirectHandler()]
         if self.config.proxy_url:
             handlers.append(
                 urllib.request.ProxyHandler(
@@ -171,47 +210,41 @@ class SteamClient(ListingPatrolMixin):
 
     STEAM_HOST_SUFFIXES = ("steamcommunity.com", "steampowered.com")
 
-    @classmethod
-    def _is_steam_host(cls, url: str) -> bool:
-        try:
-            host = (urllib.parse.urlparse(str(url)).hostname or "").lower()
-        except Exception:
-            return False
-        return any(host == s or host.endswith("." + s) for s in cls.STEAM_HOST_SUFFIXES)
-
     def _throttle(self, write: bool = False, url: str = "") -> None:
-        """Steam-only rate limiter with an adaptive read burst window.
+        """Thread-safe Steam-only rate limiter with an adaptive read burst window.
 
-        * write (`POST /market/sellitem/`)  -> configured 1.5~2.2s, never faster;
+        * write (`POST /market/sellitem/` or mutating POST) -> configured 1.5~2.2s, never faster;
         * Steam read                        -> 0.35~0.50s for the first
           `read_burst_count` calls, then 0.65~0.95s;
         * external open-platform APIs (SteamDT / CSQAQ) -> no Steam throttle.
         """
         if not write and url and not self._is_steam_host(url):
             return
-        now = time.time()
-        elapsed = now - self._last_req_ts
-        if write:
-            lo = float(self.config.delay_min_sec)
-            hi = max(lo, float(self.config.delay_max_sec))
-        else:
-            self._read_req_count += 1
-            burst = self._read_req_count <= max(
-                1, int(getattr(self.config, "read_burst_count", 8))
-            )
-            if burst:
-                lo = float(self.config.read_burst_delay_min_sec)
-                hi = float(self.config.read_burst_delay_max_sec)
+        with self._throttle_lock:
+            now = time.monotonic()
+            if write:
+                lo = float(self.config.delay_min_sec)
+                hi = max(lo, float(self.config.delay_max_sec))
             else:
-                lo = float(self.config.read_sustain_delay_min_sec)
-                hi = float(self.config.read_sustain_delay_max_sec)
-            # Never exceed the user's own (potentially stricter) write spacing.
-            lo = min(lo, float(self.config.delay_min_sec))
-            hi = min(max(hi, lo + 0.05), float(self.config.delay_max_sec))
-        delay = random.uniform(lo, hi)
-        if self._last_req_ts > 0 and elapsed < delay:
-            time.sleep(delay - elapsed)
-        self._last_req_ts = time.time()
+                self._read_req_count += 1
+                burst = self._read_req_count <= max(
+                    1, int(getattr(self.config, "read_burst_count", 8))
+                )
+                if burst:
+                    lo = float(self.config.read_burst_delay_min_sec)
+                    hi = float(self.config.read_burst_delay_max_sec)
+                else:
+                    lo = float(self.config.read_sustain_delay_min_sec)
+                    hi = float(self.config.read_sustain_delay_max_sec)
+                lo = min(lo, float(self.config.delay_min_sec))
+                hi = min(max(hi, lo + 0.05), float(self.config.delay_max_sec))
+            delay = random.uniform(lo, hi)
+            send_at = max(now, self._next_steam_slot)
+            self._next_steam_slot = send_at + delay
+            self._last_req_ts = time.time()
+        wait_sec = send_at - now
+        if wait_sec > 0:
+            time.sleep(wait_sec)
 
     def request_text(
         self,
@@ -233,7 +266,7 @@ class SteamClient(ListingPatrolMixin):
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             "Connection": "keep-alive",
         }
-        if use_cookies:
+        if use_cookies and self._is_steam_host(url):
             c_parts = ["Steam_Language=schinese"]
             if self.config.session_id:
                 c_parts.append(f"sessionid={self.config.session_id}")
@@ -255,8 +288,9 @@ class SteamClient(ListingPatrolMixin):
         opener = self._build_opener()
         retries = max(1, int(max_retries_override or self.config.max_retries))
         timeout_sec = float(timeout_override or 20.0)
+        is_write = str(method or "GET").strip().upper() != "GET"
         for attempt in range(1, retries + 1):
-            self._throttle(url=url)
+            self._throttle(write=is_write, url=url)
             req = urllib.request.Request(
                 url, data=body, headers=headers, method=method
             )
@@ -265,17 +299,19 @@ class SteamClient(ListingPatrolMixin):
                     return resp.read().decode("utf-8", errors="replace")
             except urllib.error.HTTPError as e:
                 if e.code == 429:
-                    base_backoff = (
-                        float(backoff_429_override)
-                        if backoff_429_override is not None
-                        else float(self.config.backoff_429_sec)
-                    )
-                    wait_s = min(90.0, base_backoff * attempt)
-                    time.sleep(wait_s)
-                    continue
+                    if attempt < retries:
+                        base_backoff = (
+                            float(backoff_429_override)
+                            if backoff_429_override is not None
+                            else float(self.config.backoff_429_sec)
+                        )
+                        wait_s = min(90.0, base_backoff * attempt)
+                        time.sleep(wait_s)
+                        continue
+                    raise RuntimeError(f"HTTP 429 ({url})") from e
                 raise RuntimeError(f"HTTP {e.code} ({url})") from e
             except Exception as e:
-                if attempt < retries:
+                if attempt < retries and not is_write:
                     time.sleep(2.0 * attempt)
                     continue
                 raise RuntimeError(f"网络错误: {e}") from e
@@ -323,7 +359,36 @@ class SteamClient(ListingPatrolMixin):
         self._orderbook_breaker_until = 0.0
         self._history_available = None
         self._history_breaker_until = 0.0
+        self.reset_listings_channel_state()
         self._read_req_count = 0
+
+    def reset_listings_channel_state(self) -> None:
+        self._listings_available = None
+        self._listings_breaker_until = 0.0
+        self.last_listings_rate_limited = False
+        self.last_listings_error = ""
+
+    def _listings_channel_open(self, force_probe: bool = False) -> bool:
+        if force_probe:
+            return True
+        if self._listings_available is False:
+            return time.time() >= self._listings_breaker_until
+        return True
+
+    def _trip_listings_breaker(self, reason: str = "") -> None:
+        self._listings_available = False
+        cooldown = float(
+            getattr(self.config, "listings_breaker_cooldown_sec", 600.0) or 600.0
+        )
+        self._listings_breaker_until = time.time() + cooldown
+        self.last_listings_rate_limited = True
+        if reason:
+            self.last_listings_error = str(reason)
+
+    def listings_breaker_remaining_sec(self) -> int:
+        if self._listings_available is False:
+            return max(0, int(round(self._listings_breaker_until - time.time())))
+        return 0
 
     def _orderbook_channel_open(self) -> bool:
         if self._query_action_available is False:
@@ -374,7 +439,7 @@ class SteamClient(ListingPatrolMixin):
                         hour, minute, second,
                     )
                     if "GMT" in text.upper():
-                        parsed = parsed - dt.timedelta(hours=8)
+                        parsed = parsed + dt.timedelta(hours=8)
                     return parsed
                 except ValueError:
                     pass
@@ -454,6 +519,7 @@ class SteamClient(ListingPatrolMixin):
         cls,
         desc: Dict[str, Any],
         ledger_latest_ts: Optional[float] = None,
+        ignore_marketable_flag: bool = False,
     ) -> Tuple[bool, str, float, bool]:
         """Return (is_cooldown, cooldown_until, remaining_days, estimated).
 
@@ -468,10 +534,13 @@ class SteamClient(ListingPatrolMixin):
             return False, "", 0.0, False
         try:
             marketable = int(desc.get("marketable", 0) or 0)
-            restriction = int(desc.get("market_tradable_restriction", 0) or 0)
+            restriction = max(
+                int(desc.get("market_tradable_restriction", 0) or 0),
+                int(desc.get("market_marketable_restriction", 0) or 0),
+            )
         except (TypeError, ValueError):
             marketable, restriction = 0, 0
-        if marketable == 1:
+        if not ignore_marketable_flag and marketable == 1:
             return False, "", 0.0, False
         if cls.is_permanent_non_marketable(desc):
             return False, "", 0.0, False
@@ -482,8 +551,9 @@ class SteamClient(ListingPatrolMixin):
         has_marker = any(
             marker in marker_text
             for marker in (
-                "后可交易", "后可在市场出售", "tradable after",
-                "marketable after", "tradable/marketable after",
+                "后可交易", "后可在市场出售", "开放交易时间", "可交易时间", "可出售时间",
+                "tradable after", "marketable after", "tradable/marketable after",
+                "tradable & marketable after", "tradable and marketable after",
             )
         )
 
@@ -498,6 +568,11 @@ class SteamClient(ListingPatrolMixin):
             estimated = True
 
         if until_dt is None:
+            if not has_marker and any(
+                perm in marker_text
+                for perm in ("不可交易", "不可出售", "not marketable")
+            ):
+                return False, "", 0.0, False
             # A restriction without a date is still a cooldown, but we must
             # not invent a precise unlock time.  Keep it visible as "unknown".
             if restriction > 0 or has_marker:
@@ -522,7 +597,7 @@ class SteamClient(ListingPatrolMixin):
         }
 
     def _fetch_context_assets(
-        self, context_id: int, strict: bool = True
+        self, context_id: int, strict: bool = True, app_id: Optional[int] = None
     ) -> Tuple[List[Dict[str, Any]], Dict[Tuple[str, str], Dict[str, Any]]]:
         """Fetch one inventory context (2 = normal, 16 = trade protected).
 
@@ -531,11 +606,13 @@ class SteamClient(ListingPatrolMixin):
         the whole sync, hence `strict=False`, while recording
         `self.last_protected_context_error` so cached 7-day CD items are preserved.
         """
+        target_app_id = int(app_id or self.config.app_id)
+        is_primary_app = target_app_id == int(self.config.app_id)
         assets_all: List[Dict[str, Any]] = []
         desc_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
         start_assetid: Optional[str] = None
         is_secondary = int(context_id) != int(self.config.context_id)
-        if is_secondary:
+        if is_secondary and is_primary_app:
             self.last_protected_context_error = ""
         headers = self._inventory_referer()
         headers["X-Requested-With"] = "XMLHttpRequest"
@@ -557,7 +634,7 @@ class SteamClient(ListingPatrolMixin):
                 params["start_assetid"] = start_assetid
             url = (
                 f"https://steamcommunity.com/inventory/"
-                f"{self.config.steam_id}/{self.config.app_id}/{int(context_id)}?"
+                f"{self.config.steam_id}/{target_app_id}/{int(context_id)}?"
                 + urllib.parse.urlencode(params)
             )
             try:
@@ -565,20 +642,39 @@ class SteamClient(ListingPatrolMixin):
             except Exception as exc:
                 if strict:
                     raise
-                if is_secondary:
+                if is_secondary and is_primary_app:
                     self.last_protected_context_error = str(exc)
                 return [], {}
             if not data or not data.get("success"):
                 if strict:
                     raise RuntimeError("读取 Steam 库存失败，请检查 Cookie 或加速器状态")
-                if is_secondary:
+                if is_secondary and is_primary_app:
                     self.last_protected_context_error = f"success={data.get('success') if isinstance(data, dict) else 'null'}"
                 return [], {}
+
+            if not is_secondary and is_primary_app and isinstance(data, dict):
+                try:
+                    t_cnt = int(data.get("total_inventory_count") or 0)
+                    if t_cnt > self.last_ctx2_total_count:
+                        self.last_ctx2_total_count = t_cnt
+                except (TypeError, ValueError):
+                    pass
 
             for d in data.get("descriptions", []):
                 desc_map[(str(d.get("classid", "")), str(d.get("instanceid", "0")))] = d
             for a in data.get("assets", []):
                 assets_all.append(a)
+
+            if is_secondary and is_primary_app and not assets_all:
+                if (
+                    is_steam_cookie_expired(self.config.steam_login_secure)
+                    or getattr(self, "last_session_auth_failed", False)
+                    or (self.last_ctx2_total_count > self._last_ctx2_asset_count)
+                ):
+                    self.last_protected_context_error = (
+                        "Steam 登录态已过期，contextid=16 仅返回空结果，7天冷却/交易保护饰品被隐藏"
+                    )
+                    self.last_inventory_auth_suspected_expired = True
 
             if data.get("more_items") and data.get("last_assetid"):
                 start_assetid = str(data["last_assetid"])
@@ -595,32 +691,85 @@ class SteamClient(ListingPatrolMixin):
         if not self.config.steam_id:
             raise ValueError("请先在【账号与接口设置】中填写 SteamID 或 Cookie")
 
-        # 1) normal context (contextid=2)
-        assets_all, desc_map = self._fetch_context_assets(
-            int(self.config.context_id), strict=True
-        )
-        tagged: List[Tuple[Dict[str, Any], int]] = [
-            (a, int(self.config.context_id)) for a in assets_all
-        ]
-        seen = {str(a.get("assetid")) for a in assets_all}
+        self.last_inventory_auth_suspected_expired = False
+        self.last_protected_context_error = ""
+        self.last_ctx2_total_count = 0
+        self._last_ctx2_asset_count = 0
 
-        # 2) trade-protected context (contextid=16) — the 7-day hold bucket
+        enabled_apps = (
+            self.config.get_enabled_app_ids()
+            if hasattr(self.config, "get_enabled_app_ids")
+            else [int(self.config.app_id)]
+        )
+        desc_by_ctx: Dict[Tuple[int, int, str, str], Dict[str, Any]] = {}
+        tagged: List[Tuple[Dict[str, Any], int, int]] = []
+        seen: Set[str] = set()
+        any_app_succeeded = False
+        primary_error: Optional[Exception] = None
         protected_ctx = int(getattr(self.config, "trade_protected_context_id", 16) or 16)
-        if protected_ctx and protected_ctx != int(self.config.context_id):
-            tp_assets, tp_desc = self._fetch_context_assets(protected_ctx, strict=False)
-            desc_map.update(tp_desc)
-            for a in tp_assets:
-                aid = str(a.get("assetid"))
-                if aid in seen:
+
+        for aid in enabled_apps:
+            aid_int = int(aid)
+            is_primary = aid_int == int(self.config.app_id)
+            if is_primary:
+                try:
+                    assets_all, desc_map = self._fetch_context_assets(
+                        int(self.config.context_id), strict=True
+                    )
+                    any_app_succeeded = True
+                    self._last_ctx2_asset_count = len(assets_all)
+                    if self.last_ctx2_total_count > len(assets_all):
+                        self.last_inventory_auth_suspected_expired = True
+                        self.last_protected_context_error = (
+                            f"Steam 登录态可能已过期（库存总数 {self.last_ctx2_total_count} 件，"
+                            f"仅返回 {len(assets_all)} 件公开饰品，7天冷却/交易保护饰品被隐藏）"
+                        )
+                except Exception as exc:
+                    primary_error = exc
+                    assets_all, desc_map = [], {}
+            else:
+                try:
+                    assets_all, desc_map = self._fetch_context_assets(
+                        int(self.config.context_id), strict=False, app_id=aid_int
+                    )
+                    any_app_succeeded = True
+                except Exception:
+                    assets_all, desc_map = [], {}
+
+            for k, v in desc_map.items():
+                desc_by_ctx[(aid_int, int(self.config.context_id), k[0], k[1])] = v
+            for a in assets_all:
+                asset_id_str = str(a.get("assetid"))
+                if asset_id_str in seen:
                     continue
-                seen.add(aid)
-                tagged.append((a, protected_ctx))
+                seen.add(asset_id_str)
+                tagged.append((a, aid_int, int(self.config.context_id)))
+
+            # Trade-protected context (contextid=16) applies to CS2 (730) only.
+            if aid_int == 730 and protected_ctx and protected_ctx != int(self.config.context_id):
+                try:
+                    tp_assets, tp_desc = self._fetch_context_assets(
+                        protected_ctx, strict=False, app_id=730
+                    )
+                except Exception:
+                    tp_assets, tp_desc = [], {}
+                for k, v in tp_desc.items():
+                    desc_by_ctx[(aid_int, protected_ctx, k[0], k[1])] = v
+                for a in tp_assets:
+                    asset_id_str = str(a.get("assetid"))
+                    if asset_id_str in seen:
+                        continue
+                    seen.add(asset_id_str)
+                    tagged.append((a, aid_int, protected_ctx))
+
+        if not any_app_succeeded and primary_error is not None:
+            raise primary_error
 
         groups: Dict[str, InventoryGroup] = {}
         ledger_latest_ts_by_hash = ledger_latest_ts_by_hash or {}
-        for a, src_context in tagged:
-            desc = desc_map.get(
-                (str(a.get("classid", "")), str(a.get("instanceid", "0")))
+        for a, src_app_id, src_context in tagged:
+            desc = desc_by_ctx.get(
+                (int(src_app_id), int(src_context), str(a.get("classid", "")), str(a.get("instanceid", "0")))
             )
             if not desc:
                 continue
@@ -652,6 +801,7 @@ class SteamClient(ListingPatrolMixin):
                     self.parse_cooldown_info(
                         desc,
                         ledger_latest_ts_by_hash.get(m_hash.lower()),
+                        ignore_marketable_flag=True,
                     )
                 )
                 if not is_cooldown:
@@ -701,10 +851,10 @@ class SteamClient(ListingPatrolMixin):
                 groups[m_hash] = InventoryGroup(
                     market_hash_name=m_hash,
                     market_name_cn=m_cn,
-                    app_id=self.config.app_id,
+                    app_id=int(src_app_id),
                     context_id=self.config.context_id,
                     is_commodity=is_box_or_sticker,
-                    item_type=i_type or ("同质商品" if is_box_or_sticker else "武器皮肤"),
+                    item_type=i_type or ("同质商品" if is_box_or_sticker else ("Dota 2 饰品" if int(src_app_id) == 570 else "武器皮肤")),
                     excluded_self_use=default_excluded,
                     unit_buy_cost_cny=saved_costs.get(m_hash, 0.0),
                 )
@@ -731,11 +881,12 @@ class SteamClient(ListingPatrolMixin):
             reverse=True,
         )
 
-    def resolve_item_nameid(self, market_hash_name: str) -> int:
+    def resolve_item_nameid(self, market_hash_name: str, app_id: Optional[int] = None) -> int:
         if market_hash_name in self.nameid_cache:
             return self.nameid_cache[market_hash_name]
+        target_app_id = int(app_id or self.config.app_id)
         enc = urllib.parse.quote(market_hash_name, safe="")
-        url = f"https://steamcommunity.com/market/listings/{self.config.app_id}/{enc}"
+        url = f"https://steamcommunity.com/market/listings/{target_app_id}/{enc}"
         html = self.request_text(url)
         m = re.search(r"Market_LoadOrderSpread\(\s*(\d+)\s*\)", html)
         if not m:
@@ -759,6 +910,46 @@ class SteamClient(ListingPatrolMixin):
     # Both require the `x-valve-request-type: queryAction` header.
     # ------------------------------------------------------------------
     QUERY_ACTION_HEADER = "x-valve-request-type"
+
+    def _mutation_action(self, path: str, action: str, *args: Any) -> Any:
+        """Call Steam 2026 SSR `mutationAction` endpoint (`POST /market/actions`)."""
+        url = f"https://steamcommunity.com{path}"
+        body = json.dumps(
+            {"m": action, "mp": list(args)},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Content-Type": "application/json; charset=utf-8",
+            self.QUERY_ACTION_HEADER: "mutationAction",
+            "Origin": "https://steamcommunity.com",
+            "Referer": "https://steamcommunity.com/market/",
+            "Connection": "keep-alive",
+        }
+        c_parts = ["Steam_Language=schinese"]
+        if self.config.session_id:
+            c_parts.append(f"sessionid={self.config.session_id}")
+        if self.config.steam_login_secure:
+            c_parts.append(f"steamLoginSecure={self.config.steam_login_secure}")
+        headers["Cookie"] = "; ".join(c_parts)
+
+        self._throttle(write=True, url=url)
+        opener = self._build_opener()
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with opener.open(req, timeout=20.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"HTTP {e.code} ({url})") from e
+        if isinstance(payload, dict) and "data" in payload:
+            return payload["data"]
+        return payload
 
     def _query_action(
         self, path: str, action: str, *args: Any, fast_mode: bool = False
@@ -785,6 +976,58 @@ class SteamClient(ListingPatrolMixin):
             return payload["data"]
         return payload if isinstance(payload, dict) else {}
 
+    def fetch_wallet_fee_info(self) -> Optional[Dict[str, Any]]:
+        """Query Steam's live `wallet_info` (`wallet_fee_minimum`, rates) and apply it."""
+        if not getattr(self.config, "steam_login_secure", ""):
+            return None
+        try:
+            payload = self._query_action(
+                "/market/actions", "QueryUserBillingInfo", fast_mode=True
+            )
+            wallet_info = (
+                payload.get("wallet_info") if isinstance(payload, dict) else None
+            )
+            if isinstance(wallet_info, dict) and wallet_info:
+                self.last_session_auth_failed = False
+                SteamFeeCalculator.configure_from_wallet_info(wallet_info)
+                return wallet_info
+        except Exception as exc:
+            msg = str(exc)
+            if parse_steam_jwt_expiry(self.config.steam_login_secure) is not None and any(
+                tok in msg
+                for tok in ("HTTP 401", "HTTP 403", "eResult=15", "eResult=21", "eResult=24")
+            ):
+                self.last_session_auth_failed = True
+        return None
+
+    def _resolve_usd_to_cny_rate(
+        self,
+        market_hash_name: str,
+        usd_ref_price: float,
+        app_id: Optional[int] = None,
+    ) -> float:
+        """Infer live USD->CNY FX rate when an unauthenticated Steam endpoint returns USD."""
+        if 5.5 <= self._usd_to_cny_rate <= 9.0:
+            return self._usd_to_cny_rate
+        if usd_ref_price <= 0:
+            return 0.0
+        try:
+            cny_price = float(
+                self.fetch_price_overview(
+                    market_hash_name, fast_mode=True, app_id=app_id
+                )
+                or 0.0
+            )
+        except Exception:
+            return 0.0
+        if cny_price <= 0:
+            return 0.0
+        rate = cny_price / float(usd_ref_price)
+        if 5.5 <= rate <= 9.0:
+            self._usd_to_cny_rate = round(rate, 4)
+            return self._usd_to_cny_rate
+        return 0.0
+
     @staticmethod
     def _parse_compact_order_rows(flat: List[Any]) -> List[Tuple[float, int]]:
         """Parse Steam's [price_cents, qty, price_cents, qty, ...] compact arrays."""
@@ -800,7 +1043,7 @@ class SteamClient(ListingPatrolMixin):
         return rows
 
     def fetch_orderbook(
-        self, market_hash_name: str, fast_mode: bool = False
+        self, market_hash_name: str, fast_mode: bool = False, app_id: Optional[int] = None
     ) -> Tuple[List[OrderTier], float]:
         """Fetch sell/buy ladders from the new Steam market orderbook API.
 
@@ -811,24 +1054,22 @@ class SteamClient(ListingPatrolMixin):
         """
         if not self._orderbook_channel_open():
             raise RuntimeError("订单簿通道已熔断（本会话快速降级为最低挂单价）")
+        target_app_id = int(app_id or self.config.app_id)
         try:
             payload = self._query_action(
                 "/market/orderbook",
                 "Load",
-                self.config.app_id,
+                target_app_id,
                 market_hash_name,
                 fast_mode=fast_mode,
             )
         except Exception:
             self._trip_orderbook_breaker()
             raise
-        if payload.get("success") is False:
-            # HTTP 200 + explicit `{"success": false}` means this channel is
-            # unusable in the current network; trip the breaker so the next
-            # item does not repeat the whole round-trip.
+        raw_ok = payload.get("success")
+        ok_flag = raw_ok is True or raw_ok == 1 or str(raw_ok).strip().lower() in ("true", "1")
+        if not ok_flag:
             self._trip_orderbook_breaker()
-            raise RuntimeError(f"订单簿查询失败: {market_hash_name}")
-        if not payload.get("success", False):
             raise RuntimeError(f"订单簿查询失败: {market_hash_name}")
         self._query_action_available = True
         self._orderbook_breaker_until = 0.0
@@ -840,6 +1081,20 @@ class SteamClient(ListingPatrolMixin):
         ):
             self._trip_orderbook_breaker()
             raise RuntimeError(f"订单簿返回结构异常: {market_hash_name}")
+
+        raw_cur = book.get("eCurrency")
+        if raw_cur is not None:
+            try:
+                e_cur = int(raw_cur)
+            except (TypeError, ValueError):
+                e_cur = 0
+            if e_cur > 0 and e_cur != int(self.config.currency):
+                if e_cur == 1 and int(self.config.currency) == 23:
+                    self.last_session_auth_failed = True
+                self._trip_orderbook_breaker()
+                raise RuntimeError(
+                    f"订单簿返回非人民币币种 (eCurrency={e_cur})，已降级为人民币最低挂单价"
+                )
 
         tiers: List[OrderTier] = []
         cumulative = 0
@@ -887,12 +1142,13 @@ class SteamClient(ListingPatrolMixin):
         return tiers, bid1
 
     def fetch_price_overview(
-        self, market_hash_name: str, fast_mode: bool = False
+        self, market_hash_name: str, fast_mode: bool = False, app_id: Optional[int] = None
     ) -> float:
         """Lightweight real ask1 fallback (lowest listing price) from Steam."""
+        target_app_id = int(app_id or self.config.app_id)
         qs = urllib.parse.urlencode(
             {
-                "appid": self.config.app_id,
+                "appid": target_app_id,
                 "currency": self.config.currency,
                 "market_hash_name": market_hash_name,
             }
@@ -964,7 +1220,7 @@ class SteamClient(ListingPatrolMixin):
         )
 
     def fetch_history(
-        self, market_hash_name: str, fast_mode: bool = False
+        self, market_hash_name: str, fast_mode: bool = False, app_id: Optional[int] = None
     ) -> List[PricePoint]:
         """Fetch daily/hourly median price history.
 
@@ -976,13 +1232,14 @@ class SteamClient(ListingPatrolMixin):
         proves it unreachable, the remaining items jump straight to the legacy
         endpoint instead of each paying a 5.5s timeout first.
         """
+        target_app_id = int(app_id or self.config.app_id)
         pts: List[PricePoint] = []
         if self._history_channel_open():
             try:
                 payload = self._query_action(
                     "/market/actions",
                     "QueryPriceHistory",
-                    self.config.app_id,
+                    target_app_id,
                     market_hash_name,
                     fast_mode=fast_mode,
                 )
@@ -992,7 +1249,12 @@ class SteamClient(ListingPatrolMixin):
                 for row in rows or []:
                     try:
                         if isinstance(row, dict):
-                            ts = dt.datetime.fromtimestamp(int(row["time"]))
+                            # v2.6: Steam epoch seconds are UTC.  Keep BOTH
+                            # endpoints on UTC-naive so pricing's Beijing
+                            # evening-peak window `(hour + 8) % 24` is correct.
+                            ts = dt.datetime.fromtimestamp(
+                                int(row["time"]), tz=dt.timezone.utc
+                            ).replace(tzinfo=None)
                             price = float(row.get("price_median", row.get("price", 0)))
                             volume = int(row.get("purchases", row.get("volume", 0)))
                         else:
@@ -1011,11 +1273,37 @@ class SteamClient(ListingPatrolMixin):
                     except Exception:
                         continue
                 if pts:
-                    self._history_available = True
-                    self._history_breaker_until = 0.0
-                    # New API can return several years of sparse points; 1200
-                    # covers well beyond the 30-day window used by the engine.
-                    return pts[-1200:]
+                    raw_hcur = (
+                        payload.get("ecurrency", payload.get("eCurrency"))
+                        if isinstance(payload, dict)
+                        else None
+                    )
+                    if raw_hcur is not None:
+                        try:
+                            h_cur = int(raw_hcur)
+                        except (TypeError, ValueError):
+                            h_cur = 0
+                        if h_cur > 0 and h_cur != int(self.config.currency):
+                            if h_cur == 1 and int(self.config.currency) == 23:
+                                self.last_session_auth_failed = True
+                                fx = self._resolve_usd_to_cny_rate(
+                                    market_hash_name,
+                                    pts[-1].price_cny,
+                                    app_id=target_app_id,
+                                )
+                                if fx > 0:
+                                    for pt in pts:
+                                        pt.price_cny = round(pt.price_cny * fx, 2)
+                                else:
+                                    pts = []
+                            else:
+                                pts = []
+                    if pts:
+                        self._history_available = True
+                        self._history_breaker_until = 0.0
+                        # New API can return several years of sparse points; 1200
+                        # covers well beyond the 30-day window used by the engine.
+                        return pts[-1200:]
                 if rows is None:
                     # Reachable but unusable payload -> don't retry it per item.
                     self._trip_history_breaker()
@@ -1026,7 +1314,7 @@ class SteamClient(ListingPatrolMixin):
         # Legacy endpoint fallback (kept for regions/accounts where the new
         # query-action API is not rolled out yet).
         qs = urllib.parse.urlencode(
-            {"appid": self.config.app_id, "market_hash_name": market_hash_name}
+            {"appid": target_app_id, "market_hash_name": market_hash_name}
         )
         url = f"https://steamcommunity.com/market/pricehistory/?{qs}"
         legacy_kwargs: Dict[str, Any] = {}
@@ -1039,7 +1327,9 @@ class SteamClient(ListingPatrolMixin):
                 }
             )
         data = self.request_json(url, **legacy_kwargs)
-        for row in (data.get("prices") or [])[-400:]:
+        # v2.6: 400 hourly prints only covered ~19 days; 1200 matches the new
+        # endpoint and gives the engine a full 30-day window in memory.
+        for row in (data.get("prices") or [])[-1200:]:
             try:
                 raw_d = str(row[0]).split(":")[0].strip()
                 ts = dt.datetime.strptime(raw_d, "%b %d %Y %H")
@@ -1052,9 +1342,27 @@ class SteamClient(ListingPatrolMixin):
                 )
             except Exception:
                 continue
+        if pts and int(self.config.currency) == 23:
+            prefix = str(data.get("price_prefix") or "").strip()
+            if prefix and "¥" not in prefix and "￥" not in prefix:
+                if "$" in prefix:
+                    fx = self._resolve_usd_to_cny_rate(
+                        market_hash_name, pts[-1].price_cny, app_id=target_app_id
+                    )
+                    if fx > 0:
+                        for pt in pts:
+                            pt.price_cny = round(pt.price_cny * fx, 2)
+                    else:
+                        pts = []
+                else:
+                    pts = []
         return pts
 
-    def fetch_external_cash_price(self, market_hash_name: str) -> Optional[float]:
+    def fetch_external_cash_price(
+        self, market_hash_name: str, app_id: Optional[int] = None
+    ) -> Optional[float]:
+        if int(app_id or self.config.app_id) != 730:
+            return None
         if self.config.steamdt_api_key:
             try:
                 qs = urllib.parse.urlencode({"marketHashName": market_hash_name})
@@ -1102,6 +1410,11 @@ class SteamClient(ListingPatrolMixin):
         decoded = urllib.parse.unquote(secure)
         if "%7C%7C" not in secure and "||" not in decoded:
             return False, "steamLoginSecure 缺失或格式无效，请在账号连接向导重新登录"
+        cookie_prefix = decoded.split("||", 1)[0].strip()
+        if re.match(r"^7656119\d{10}$", cookie_prefix) and cookie_prefix != steam_id:
+            return False, "steamLoginSecure 所属账号与当前 SteamID 不一致，请重新登录"
+        if is_steam_cookie_expired(secure):
+            return False, "Steam 登录凭证 (steamLoginSecure) 已过期，请刷新会话或重新登录"
         return True, ""
 
     def _post_form_with_status(
@@ -1132,9 +1445,8 @@ class SteamClient(ListingPatrolMixin):
             headers.update(extra_headers)
 
         opener = self._build_opener()
-        last_error = ""
         for attempt in range(1, max(1, int(self.config.max_retries)) + 1):
-            self._throttle(write=True)
+            self._throttle(write=True, url=url)
             req = urllib.request.Request(
                 url, data=body, headers=headers, method="POST"
             )
@@ -1150,13 +1462,11 @@ class SteamClient(ListingPatrolMixin):
                     time.sleep(self.config.backoff_429_sec * attempt)
                     continue
                 return status, text
-            except Exception as e:  # network timeout / DNS / proxy
-                last_error = str(e)
-                if attempt < int(self.config.max_retries):
-                    time.sleep(2.5 * attempt)
-                    continue
-                break
-        return 0, last_error or "超过最大重试次数"
+            except Exception as e:
+                # Never blindly replay mutating POST /market/sellitem/ on ambiguous
+                # network/timeout exceptions; surface the error for reconciliation.
+                return 0, f"网络/超时异常（未重放以防重复上架）: {e}"
+        return 0, "超过最大重试次数"
 
     def sell_item_structured(
         self,
@@ -1164,6 +1474,8 @@ class SteamClient(ListingPatrolMixin):
         seller_cents: int,
         market_hash_name: str = "",
         buyer_cny: float = 0.0,
+        app_id: Optional[int] = None,
+        context_id: Optional[int] = None,
     ) -> SellResult:
         """POST `/market/sellitem/` and preserve Steam's confirmation fields."""
         result = SellResult(
@@ -1193,8 +1505,8 @@ class SteamClient(ListingPatrolMixin):
         }
         form = {
             "sessionid": self.config.session_id,
-            "appid": self.config.app_id,
-            "contextid": self.config.context_id,
+            "appid": int(app_id or self.config.app_id),
+            "contextid": int(context_id or self.config.context_id),
             "assetid": str(asset_id),
             "amount": 1,
             "price": int(seller_cents),
@@ -1224,7 +1536,13 @@ class SteamClient(ListingPatrolMixin):
             result.message = f"Steam 返回结构异常 (HTTP {status})"
             return result
 
-        result.success = bool(data.get("success"))
+        raw_ok = data.get("success")
+        is_ok = (200 <= status < 300) and (
+            raw_ok is True
+            or raw_ok == 1
+            or str(raw_ok).strip().lower() in ("true", "1")
+        )
+        result.success = is_ok
         result.requires_confirmation = bool(
             data.get("requires_confirmation")
             or data.get("needs_mobile_confirmation")
@@ -1253,9 +1571,17 @@ class SteamClient(ListingPatrolMixin):
 
         return result
 
-    def sell_item(self, asset_id: str, seller_cents: int) -> Tuple[bool, str]:
+    def sell_item(
+        self,
+        asset_id: str,
+        seller_cents: int,
+        app_id: Optional[int] = None,
+        context_id: Optional[int] = None,
+    ) -> Tuple[bool, str]:
         """Backward-compatible wrapper used by the legacy Tkinter UI."""
-        res = self.sell_item_structured(asset_id, seller_cents)
+        res = self.sell_item_structured(
+            asset_id, seller_cents, app_id=app_id, context_id=context_id
+        )
         return res.success, res.message
 
     def get_default_market_catalog(self) -> List[Dict[str, Any]]:
@@ -1263,30 +1589,34 @@ class SteamClient(ListingPatrolMixin):
         return [dict(item) for item in HOT_MARKET_CATALOG]
 
     def search_market_items(
-        self, query: str = "", count: int = 12
+        self, query: str = "", count: int = 12, app_id: Optional[int] = None
     ) -> List[Dict[str, Any]]:
         """
         Searches current items on the Steam Community Market via
-        GET /market/search/render/?query=...&appid=730&norender=1
-        and merges/falls back to HOT_MARKET_CATALOG so both Chinese and English
-        queries work reliably even when Steam search is rate-limited.
+        GET /market/search/render/?query=...&appid=<app_id>&norender=1
+        and merges/falls back to HOT_MARKET_CATALOG for CS2 (730) so both
+        Chinese and English queries work reliably even when Steam search is rate-limited.
         """
+        target_app_id = int(app_id or self.config.app_id)
         q = (query or "").strip()
         q_lower = q.lower()
-        catalog_by_hash = {
-            str(entry["hashName"]): dict(entry) for entry in HOT_MARKET_CATALOG
-        }
+        catalog_by_hash = (
+            {str(entry["hashName"]): dict(entry) for entry in HOT_MARKET_CATALOG}
+            if target_app_id == 730
+            else {}
+        )
 
-        # Filter built-in catalog by Chinese or English keyword
+        # Filter built-in catalog by Chinese or English keyword (CS2 only)
         matched_catalog: List[Dict[str, Any]] = []
-        for entry in HOT_MARKET_CATALOG:
-            if (
-                not q_lower
-                or q_lower in str(entry["cnName"]).lower()
-                or q_lower in str(entry["hashName"]).lower()
-                or q_lower in str(entry["itemType"]).lower()
-            ):
-                matched_catalog.append(dict(entry))
+        if target_app_id == 730:
+            for entry in HOT_MARKET_CATALOG:
+                if (
+                    not q_lower
+                    or q_lower in str(entry["cnName"]).lower()
+                    or q_lower in str(entry["hashName"]).lower()
+                    or q_lower in str(entry["itemType"]).lower()
+                ):
+                    matched_catalog.append(dict(entry))
 
         results: List[Dict[str, Any]] = []
         seen_hashes = set()
@@ -1299,12 +1629,12 @@ class SteamClient(ListingPatrolMixin):
             "https://steamcommunity.com/market/search/render/"
             f"?query={encoded_q}&start=0&count={lim}"
             f"&search_descriptions=0&sort_column=popular&sort_dir=desc"
-            f"&appid={self.config.app_id}&norender=1"
+            f"&appid={target_app_id}&norender=1"
         )
         try:
             data = self.request_json(
                 url,
-                headers={"Referer": "https://steamcommunity.com/market/search?appid=730"},
+                headers={"Referer": f"https://steamcommunity.com/market/search?appid={target_app_id}"},
             )
         except Exception:
             data = {}
@@ -1344,10 +1674,11 @@ class SteamClient(ListingPatrolMixin):
                     item_type = str(
                         ad.get("type")
                         or cat_meta.get("itemType")
-                        or ("消耗品/箱子" if is_commodity else "武器皮肤")
+                        or ("消耗品/箱子" if is_commodity else ("Dota 2 饰品" if target_app_id == 570 else "武器皮肤"))
                     ).strip()
                     results.append(
                         {
+                            "appId": target_app_id,
                             "hashName": hash_name,
                             "cnName": cn_name,
                             "itemType": item_type,
@@ -1374,6 +1705,7 @@ class SteamClient(ListingPatrolMixin):
                 continue
             results.append(
                 {
+                    "appId": target_app_id,
                     "hashName": h,
                     "cnName": str(cat["cnName"]),
                     "itemType": str(cat["itemType"]),
@@ -1393,6 +1725,7 @@ class SteamClient(ListingPatrolMixin):
         if q and not results:
             results.append(
                 {
+                    "appId": target_app_id,
                     "hashName": q,
                     "cnName": q,
                     "itemType": "市场检索饰品",

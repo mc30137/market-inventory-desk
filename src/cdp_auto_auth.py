@@ -134,8 +134,11 @@ class CdpWebSocket:
         return out
 
     def recv_json(self) -> Dict[str, Any]:
+        fragments: List[bytes] = []
+        frame_opcode: Optional[int] = None
         while True:
             b0, b1 = self._recv_exact(2)
+            fin = (b0 & 0x80) != 0
             opcode = b0 & 0x0F
             masked = (b1 & 0x80) != 0
             length = b1 & 0x7F
@@ -149,10 +152,31 @@ class CdpWebSocket:
                 payload = bytes(payload[i] ^ mask_key[i % 4] for i in range(length))
             if opcode == 0x08:  # Close
                 raise RuntimeError("CDP WebSocket closed by peer")
-            if opcode == 0x09:  # Ping -> send Pong
+            if opcode == 0x09:  # Ping -> send masked Pong
+                pong_hdr = bytearray([0x8A])
+                plen = len(payload)
+                pmask = os.urandom(4)
+                if plen < 126:
+                    pong_hdr.append(0x80 | plen)
+                else:
+                    pong_hdr.append(0x80 | 126)
+                    pong_hdr.extend(struct.pack("!H", plen))
+                pong_hdr.extend(pmask)
+                pmasked = bytearray(payload[i] ^ pmask[i % 4] for i in range(plen))
+                self.sock.sendall(pong_hdr + pmasked)
+                continue
+            if opcode == 0x0A:  # Pong
                 continue
             if opcode in (0x01, 0x02):
-                return json.loads(payload.decode("utf-8", errors="replace"))
+                frame_opcode = opcode
+                fragments = [payload]
+            elif opcode == 0x00 and frame_opcode is not None:
+                fragments.append(payload)
+            else:
+                continue
+            if fin:
+                full = b"".join(fragments)
+                return json.loads(full.decode("utf-8", errors="replace"))
 
     def call_method(
         self, method: str, params: Optional[Dict[str, Any]] = None, call_id: int = 1
@@ -204,6 +228,47 @@ def close_cdp_tab(cdp_port: int, target_id: str) -> None:
         pass
 
 
+def parse_steam_jwt_expiry(cookie_value: str) -> Optional[float]:
+    """Extract the `exp` Unix timestamp from a Steam `steamid||JWT` cookie.
+
+    Returns `None` for empty or synthetic/non-JWT test cookies so existing
+    unit tests using placeholder strings are treated as non-expired.
+    """
+    raw = urllib.parse.unquote(str(cookie_value or "").strip())
+    if "||" not in raw:
+        return None
+    jwt_part = raw.split("||", 1)[1].strip()
+    parts = jwt_part.split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(
+            base64.urlsafe_b64decode(padded.encode("ascii")).decode(
+                "utf-8", errors="replace"
+            )
+        )
+        if not isinstance(payload, dict):
+            return None
+        exp = float(payload.get("exp") or 0.0)
+        return exp if exp > 0 else None
+    except Exception:
+        return None
+
+
+def is_steam_cookie_expired(
+    cookie_value: str,
+    leeway_sec: float = 60.0,
+    now: Optional[float] = None,
+) -> bool:
+    """Return True when `cookie_value` carries a JWT whose `exp` has passed."""
+    exp = parse_steam_jwt_expiry(cookie_value)
+    if exp is None:
+        return False
+    cur = float(now) if now is not None else time.time()
+    return cur >= (exp - float(leeway_sec))
+
+
 def extract_cookies_from_cdp(cdp_port: int) -> Dict[str, str]:
     """
     Connects to the first available CDP page target on `127.0.0.1:cdp_port`,
@@ -213,6 +278,7 @@ def extract_cookies_from_cdp(cdp_port: int) -> Dict[str, str]:
       - `session_id`
       - `buff_session`
       - `buff_device_id`
+      - `has_steam_refresh` ("1" if login.steampowered.com has valid refresh token)
     """
     out: Dict[str, str] = {
         "steam_id": "",
@@ -220,6 +286,7 @@ def extract_cookies_from_cdp(cdp_port: int) -> Dict[str, str]:
         "session_id": "",
         "buff_session": "",
         "buff_device_id": "",
+        "has_steam_refresh": "",
     }
     try:
         targets = list_cdp_targets(cdp_port)
@@ -239,6 +306,7 @@ def extract_cookies_from_cdp(cdp_port: int) -> Dict[str, str]:
         ws = CdpWebSocket(ws_url, timeout=3.0)
         res = ws.call_method("Network.getAllCookies", call_id=1)
         cookies = res.get("cookies") or []
+        best_steam_exp: float = -1.0
         for ck in cookies:
             domain = str(ck.get("domain", "")).lower()
             name = str(ck.get("name", ""))
@@ -247,9 +315,16 @@ def extract_cookies_from_cdp(cdp_port: int) -> Dict[str, str]:
                 continue
             if "steamcommunity.com" in domain:
                 if name == "steamLoginSecure":
-                    out["steam_login_secure"] = val
+                    cand_exp = parse_steam_jwt_expiry(val)
+                    score = cand_exp if cand_exp is not None else 0.0
+                    if not out["steam_login_secure"] or score > best_steam_exp:
+                        out["steam_login_secure"] = val
+                        best_steam_exp = score
                 elif name == "sessionid":
                     out["session_id"] = val
+            elif "steampowered.com" in domain and name == "steamRefresh_steam":
+                if not is_steam_cookie_expired(val):
+                    out["has_steam_refresh"] = "1"
             elif "buff.163.com" in domain:
                 if name == "session":
                     out["buff_session"] = val
@@ -271,6 +346,46 @@ def extract_cookies_from_cdp(cdp_port: int) -> Dict[str, str]:
         if ws is not None:
             ws.close()
     return out
+
+
+def refresh_steam_session_via_cdp(
+    cdp_port: int, timeout_sec: float = 12.0
+) -> Dict[str, str]:
+    """Silently renew an expired 24h `steamLoginSecure` using Edge's `steamRefresh_steam`.
+
+    Opens a temporary tab to Steam's official JWT refresh endpoint, polls
+    `extract_cookies_from_cdp()` until a non-expired `steamLoginSecure` appears
+    on `steamcommunity.com`, and always closes the temporary tab.
+    """
+    current = extract_cookies_from_cdp(cdp_port)
+    if current.get("steam_login_secure") and not is_steam_cookie_expired(
+        current["steam_login_secure"]
+    ):
+        return current
+    if current.get("has_steam_refresh") != "1":
+        return current
+
+    refresh_url = (
+        "https://login.steampowered.com/jwt/refresh"
+        "?redir=https%3A%2F%2Fsteamcommunity.com%2Fmy%2Finventory%2F"
+    )
+    tab_info = open_cdp_tab(cdp_port, refresh_url)
+    tab_id = str((tab_info or {}).get("id") or "")
+    if not tab_id:
+        return current
+
+    try:
+        deadline = time.time() + max(1.0, float(timeout_sec))
+        latest = current
+        while time.time() < deadline:
+            time.sleep(0.5)
+            latest = extract_cookies_from_cdp(cdp_port)
+            sec = latest.get("steam_login_secure") or ""
+            if sec and not is_steam_cookie_expired(sec):
+                return latest
+        return latest
+    finally:
+        close_cdp_tab(cdp_port, tab_id)
 
 
 def build_steam_autofill_js(
@@ -311,8 +426,9 @@ def build_steam_autofill_js(
     // Locate Steam React login inputs (first text input + first password input inside login form)
     var passInput = document.querySelector("input[type='password']");
     if (passInput && uVal && pVal && !window.__steamAutoFilled) {{
-      var textInputs = Array.from(document.querySelectorAll("input[type='text']"));
-      var userInput = textInputs[0];
+      var formScope = passInput.closest("form") || document;
+      var textInputs = Array.from(formScope.querySelectorAll("input[type='text']"));
+      var userInput = textInputs[0] || Array.from(document.querySelectorAll("input[type='text']"))[0];
       if (userInput) {{
         setReactInput(userInput, uVal);
         setReactInput(passInput, pVal);

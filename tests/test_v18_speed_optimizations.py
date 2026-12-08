@@ -87,6 +87,9 @@ class _TempConfigMixin:
     def make_config(self) -> Any:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
+        # v2.5 background workers write inventory_cache.json after returning;
+        # join them before the temp dir cleanup (cleanups run LIFO).
+        self.addCleanup(gui_mod.AppleDesktopBackend.join_background_workers, 3.0)
         return gui_mod.AppConfig(
             steam_id="76561198123456789",
             session_id="abcdef0123456789abcdef01",
@@ -120,7 +123,12 @@ class TestHistoryReuse(_TempConfigMixin, unittest.TestCase):
         hash_name = "AK-47 | Redline (Field-Tested)"
         cfg = self.make_config()
         backend = gui_mod.AppleDesktopBackend(cfg)
-        backend.snapshot_cache.sync_from_valuations([_valuation(_group(hash_name, ["a1"]))])
+        # v2.6: curve freshness is tracked by `history_fetched_at`, NOT by
+        # `cached_at` (which every evaluate_item() rewrites).
+        fetched_at = time.time() - 3600.0
+        seed = _valuation(_group(hash_name, ["a1"]))
+        seed.history_fetched_at = fetched_at
+        backend.snapshot_cache.sync_from_valuations([seed])
 
         tiers = [OrderTier(9.0, 5, 5)]
         # Simulate a forced re-price while the cache still holds fresh history.
@@ -153,6 +161,13 @@ class TestHistoryReuse(_TempConfigMixin, unittest.TestCase):
         self.assertEqual(orderbook.call_count, 1)
         self.assertEqual(history.call_count, 0)
         self.assertTrue(backend.valuations[0].metrics.history)
+        # The re-price must NOT drag the curve's fetch time along with cached_at.
+        self.assertAlmostEqual(
+            backend.valuations[0].history_fetched_at, fetched_at, delta=2.0
+        )
+        self.assertAlmostEqual(
+            backend.snapshot_cache.history_fetched_at(hash_name), fetched_at, delta=2.0
+        )
 
     def test_self_use_items_skip_the_30_day_history_pull(self) -> None:
         cfg = self.make_config()

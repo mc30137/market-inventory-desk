@@ -113,13 +113,15 @@ class TestLowPricePricing(unittest.TestCase):
         self.assertTrue(val.get_reference_batches("T1", True))
 
     def test_fee_at_21_cents(self):
+        # CNY wallet_fee_minimum=7 -> minimum buyer price is 7+7+7 = 21 fen (¥0.21)
         seller_cents = SteamFeeCalculator.buyer_to_seller_cents(21)[0]
-        self.assertEqual(seller_cents, 19)
+        self.assertEqual(seller_cents, 7)
         sc, sy, by = SteamFeeCalculator.buyer_yuan_to_seller(0.21)
-        self.assertEqual(sc, 19)
-        self.assertAlmostEqual(sy, 0.19, places=2)
+        self.assertEqual(sc, 7)
+        self.assertAlmostEqual(sy, 0.07, places=2)
         self.assertAlmostEqual(by, 0.21, places=2)
-        self.assertEqual(SteamFeeCalculator.seller_to_buyer_cents(19), 21)
+        self.assertEqual(SteamFeeCalculator.seller_to_buyer_cents(7), 21)
+        self.assertEqual(SteamFeeCalculator.seller_to_buyer_cents(19), 33)
 
 
 class TestBatchSellQueue(TempLedgerMixin, unittest.TestCase):

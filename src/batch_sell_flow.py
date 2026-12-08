@@ -11,6 +11,7 @@ structured per-asset results.
 from __future__ import annotations
 
 import copy
+import inspect
 import threading
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -113,8 +114,8 @@ class BatchSellCoordinator:
         items: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> Tuple[List[Tuple[ItemValuation, PyramidBatch, str]], int]:
         """Build (valuation, batch, asset_id) entries without trusting client prices."""
-        selected: Optional[Dict[str, Set[int]]] = None
-        if items:
+        selected: Optional[Dict[str, Optional[Set[int]]]] = None
+        if items is not None:
             selected = {}
             for raw in items:
                 if not isinstance(raw, dict):
@@ -122,13 +123,17 @@ class BatchSellCoordinator:
                 name = str(raw.get("hashName") or "").strip()
                 if not name:
                     continue
-                tier = raw.get("tier")
-                bucket = selected.setdefault(name, set())
-                if tier is not None:
-                    try:
-                        bucket.add(int(tier))
-                    except (TypeError, ValueError):
-                        pass
+                if "tier" not in raw:
+                    selected[name] = None
+                    continue
+                if name not in selected:
+                    selected[name] = set()
+                bucket = selected[name]
+                if bucket is None:
+                    continue
+                raw_tier = raw.get("tier")
+                if isinstance(raw_tier, int) and not isinstance(raw_tier, bool) and raw_tier > 0:
+                    bucket.add(raw_tier)
 
         blocked = self.ledger.get_blocked_asset_ids()
         plan: List[Tuple[ItemValuation, PyramidBatch, str]] = []
@@ -137,12 +142,15 @@ class BatchSellCoordinator:
 
         for valuation in valuations:
             group = valuation.group
-            if group.excluded_self_use or valuation.halted_by_circuit_breaker:
+            has_override = bool(
+                valuation.override_buyer_cny and valuation.override_buyer_cny > 0
+            )
+            if group.excluded_self_use:
                 skipped += len(group.asset_ids) + len(
                     getattr(group, "cooldown_asset_ids", [])
                 )
                 continue
-            if valuation.below_reservation_price:
+            if (valuation.halted_by_circuit_breaker or valuation.below_reservation_price) and not has_override:
                 skipped += len(group.asset_ids) + len(
                     getattr(group, "cooldown_asset_ids", [])
                 )
@@ -151,10 +159,10 @@ class BatchSellCoordinator:
             batches = valuation.get_active_batches(strategy, enable_pyramid)
             if selected is not None and group.market_hash_name not in selected:
                 continue
-            tiers = selected.get(group.market_hash_name, set()) if selected else set()
+            tiers = selected.get(group.market_hash_name) if selected is not None else None
 
             for batch in batches:
-                if selected is not None and tiers and batch.tier_index not in tiers:
+                if selected is not None and tiers is not None and batch.tier_index not in tiers:
                     continue
                 for asset_id in batch.asset_ids:
                     aid = str(asset_id)
@@ -318,15 +326,42 @@ class BatchSellCoordinator:
         group = valuation.group
         sell = getattr(self.client, "sell_item_structured", None)
         if callable(sell):
+            extra_kwargs: Dict[str, Any] = {}
+            try:
+                sig = inspect.signature(sell)
+                params = sig.parameters
+                accepts_var = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+                if accepts_var or "app_id" in params:
+                    extra_kwargs["app_id"] = int(getattr(group, "app_id", 730) or 730)
+                if accepts_var or "context_id" in params:
+                    extra_kwargs["context_id"] = int(getattr(group, "context_id", 2) or 2)
+            except (TypeError, ValueError):
+                pass
             result: SellResult = sell(
                 asset_id,
                 batch.seller_receives_cents,
                 group.market_hash_name,
                 batch.buyer_pays_cny,
+                **extra_kwargs,
             )
         else:
+            extra_kwargs = {}
+            try:
+                sig = inspect.signature(self.client.sell_item)
+                params = sig.parameters
+                accepts_var = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+                if accepts_var or "app_id" in params:
+                    extra_kwargs["app_id"] = int(getattr(group, "app_id", 730) or 730)
+                if accepts_var or "context_id" in params:
+                    extra_kwargs["context_id"] = int(getattr(group, "context_id", 2) or 2)
+            except (TypeError, ValueError):
+                pass
             ok, msg = self.client.sell_item(
-                asset_id, batch.seller_receives_cents
+                asset_id, batch.seller_receives_cents, **extra_kwargs
             )
             result = SellResult(
                 asset_id=str(asset_id),

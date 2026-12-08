@@ -11,8 +11,9 @@ Flash-Pump Circuit Breaker, and Pyramid Tiered Listing generation.
 from __future__ import annotations
 
 import datetime as dt
-import math
-from typing import Dict, List, Optional, Tuple
+import time
+from itertools import groupby
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.models import (
     GAP_THRESHOLDS,
@@ -26,8 +27,15 @@ from src.models import (
     SteamFeeCalculator,
 )
 
-# Steam CNY market's absolute minimum buyer price: seller 1¢ + 1¢ + 1¢ fees.
+# Legacy floor for callers using a one-cent fee minimum.
 STEAM_ABS_MIN_BUYER_CNY = 0.03
+
+
+def _to_utc_naive(ts: dt.datetime) -> dt.datetime:
+    if ts.tzinfo is not None:
+        return ts.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    return ts
+
 
 class SmartPricingEngine:
     def __init__(self, config: AppConfig):
@@ -53,30 +61,33 @@ class SmartPricingEngine:
         """
         if not pts or anchor <= 0:
             return pts
-        hi = anchor * 20.0
-        lo = anchor * 0.05
-        kept = [p for p in pts if lo <= p.price_cny <= hi]
-        return kept if kept else pts
+        lo = anchor * 0.25
+        hi = anchor * 3.5
+        return [p for p in pts if lo <= p.price_cny <= hi]
 
     @staticmethod
     def _percentile(pts: List[PricePoint], q: float, trim_top: float = 0.05) -> float:
         if not pts:
             return 0.0
         sp = sorted(pts, key=lambda p: p.price_cny)
-        tot = sum(max(1, p.volume) for p in sp)
-        target = tot * (1.0 - trim_top) * max(0.0, min(1.0, q))
-        acc = 0.0
-        for p in sp:
-            acc += max(1, p.volume)
-            if acc >= target:
-                return p.price_cny
-        return sp[-1].price_cny
+        weighted = [(p.price_cny, p.volume) for p in sp if p.volume > 0]
+        if not weighted:
+            weighted = [(p.price_cny, 1) for p in sp]
+        retained = sum(weight for _, weight in weighted) * (1.0 - max(0.0, min(1.0, trim_top)))
+        target = retained * max(0.0, min(1.0, q))
+        cumulative = 0.0
+        for price, weight in weighted:
+            cumulative += min(weight, retained - cumulative)
+            if cumulative >= target:
+                return price
+        return weighted[-1][0]
 
     @staticmethod
     def _linreg_7d(pts: List[PricePoint], now_ts: dt.datetime) -> Tuple[float, float]:
+        now_ts = _to_utc_naive(now_ts)
         buckets: Dict[int, List[PricePoint]] = {}
         for p in pts:
-            d_ago = int((now_ts - p.timestamp).total_seconds() // 86400)
+            d_ago = int((now_ts - _to_utc_naive(p.timestamp)).total_seconds() // 86400)
             if 0 <= d_ago <= 7:
                 buckets.setdefault(7 - d_ago, []).append(p)
         if len(buckets) < 3:
@@ -112,12 +123,13 @@ class SmartPricingEngine:
         filtered: List[OrderTier] = []
         skipped = 0
         for t in tiers:
-            if not filtered and t.tier_volume <= 3 and skipped + t.tier_volume <= ignore_dust:
+            if ignore_dust > 0 and not filtered and t.tier_volume <= 3 and skipped + t.tier_volume <= ignore_dust:
                 skipped += t.tier_volume
                 continue
             filtered.append(t)
         if not filtered:
             filtered = tiers
+            skipped = 0
 
         wall_t = filtered[-1]
         wall_i = len(filtered) - 1
@@ -143,6 +155,9 @@ class SmartPricingEngine:
                 chosen = round(wall_t.price_cny - 0.01, 2)
                 reason = f"卡位卖单墙(前{wall_vol}件)@¥{chosen:.2f}"
 
+        if filtered[-1].cumulative_volume - skipped < wall_vol:
+            chosen = min(chosen, round(filtered[0].price_cny * 1.08, 2))
+            reason = f"可见深度不足{wall_vol}件，限价¥{chosen:.2f}"
         return max(filtered[0].price_cny, chosen), reason
 
     def evaluate_item(
@@ -153,26 +168,18 @@ class SmartPricingEngine:
         history: List[PricePoint],
         ext_cash: Optional[float] = None,
     ) -> ItemValuation:
-        ask1 = tiers[0].price_cny if tiers else 1.0
+        _min_buyer_cny = SteamFeeCalculator.min_buyer_cny()
+        ask1 = tiers[0].price_cny if tiers and tiers[0].price_cny > 0 else 0.0
         bid1 = bid1 if bid1 > 0 else round(ask1 * 0.85, 2)
-        now_ts = history[-1].timestamp if history else dt.datetime.utcnow()
+        now_ts = _to_utc_naive(history[-1].timestamp) if history else dt.datetime.utcnow()
 
-        p24 = self._filter_price_outliers(
-            [p for p in history if (now_ts - p.timestamp).total_seconds() <= 86400],
-            ask1,
-        )
-        p7 = self._filter_price_outliers(
-            [p for p in history if (now_ts - p.timestamp).total_seconds() <= 7 * 86400],
-            ask1,
-        )
-        p14 = self._filter_price_outliers(
-            [p for p in history if (now_ts - p.timestamp).total_seconds() <= 14 * 86400],
-            ask1,
-        )
-        p30 = self._filter_price_outliers(
-            [p for p in history if (now_ts - p.timestamp).total_seconds() <= 30 * 86400],
-            ask1,
-        )
+        def in_window(p: PricePoint, seconds: int) -> bool:
+            return 0 <= (now_ts - _to_utc_naive(p.timestamp)).total_seconds() <= seconds
+
+        p30 = self._filter_price_outliers([p for p in history if in_window(p, 30 * 86400)], ask1)
+        p14 = [p for p in p30 if in_window(p, 14 * 86400)]
+        p7 = [p for p in p14 if in_window(p, 7 * 86400)]
+        p24 = [p for p in p7 if in_window(p, 86400)]
 
         vwap_24h = self._vwap(p24) or ask1
         vwap_7d = self._vwap(p7) or vwap_24h
@@ -183,23 +190,29 @@ class SmartPricingEngine:
         p85_14d = self._percentile(p14 or p30, 0.85) or ask1
         p90_14d = self._percentile(p14 or p30, 0.90) or ask1
 
-        d_vol = max(10.0, sum(p.volume for p in p7) / 7.0) if p7 else 100.0
-        ev_pts = [p for p in p7 if p.timestamp.hour in (12, 13, 14, 15, 16, 17, 20, 21, 22, 23, 0)]
-        ev_vol = max(5.0, sum(p.volume for p in ev_pts) / 7.0) if ev_pts else d_vol * 0.38
+        d_vol = sum(max(0, p.volume) for p in p7) / 7.0
+        ev_pts = [p for p in p7 if (_to_utc_naive(p.timestamp).hour + 8) % 24 in (19, 20, 21, 22, 23, 0, 1)]
+        ev_vol = sum(max(0, p.volume) for p in ev_pts) / 7.0 if ev_pts else d_vol * 0.35
 
-        p3h = [p for p in history if (now_ts - p.timestamp).total_seconds() <= 3 * 3600]
-        last_3h_vol = float(sum(p.volume for p in p3h))
-        exp_3h_vol = max(5.0, d_vol * (3.0 / 24.0))
+        p3h = [p for p in history if in_window(p, 3 * 3600)]
+        last_3h_vol = float(sum(max(0, p.volume) for p in p3h))
+        exp_3h_vol = max(1.0, d_vol * (3.0 / 24.0))
 
         slope_7d, r2_7d = self._linreg_7d(p7, now_ts)
 
-        if p14:
-            h14 = self._percentile(p14, 0.95, 0.02)
-            l14 = self._percentile(p14, 0.05, 0.02)
-            dd14 = (h14 - l14) / h14 if h14 > 0 else 0.0
-            reb = (ask1 - l14) / l14 if l14 > 0 else 0.0
-        else:
-            dd14, reb = 0.0, 0.0
+        # Compare each timestamp's low only with peaks from earlier timestamps.
+        run_peak = dd14 = trough_after_peak = 0.0
+        p14.sort(key=lambda p: _to_utc_naive(p.timestamp))
+        for _, prints in groupby(p14, key=lambda p: _to_utc_naive(p.timestamp)):
+            prices = [p.price_cny for p in prints]
+            low = min(prices)
+            if run_peak > 0:
+                drawdown = (run_peak - low) / run_peak
+                if drawdown > dd14:
+                    dd14 = drawdown
+                    trough_after_peak = low
+            run_peak = max(run_peak, max(prices))
+        reb = (ask1 - trough_after_peak) / trough_after_peak if trough_after_peak > 0 else 0.0
 
         # Flash-Pump Circuit Breaker
         is_pump = False
@@ -273,48 +286,65 @@ class SmartPricingEngine:
             tiers=tiers,
         )
 
-        # Compute T+1 & T+14 prices
+        cap = int(self.config.max_listings_per_item or 25)
+        cached_at = float(time.time())
+        if ask1 <= 0:
+            reason = "缺少实时盘口卖一价，已跳过上架"
+            return ItemValuation(
+                group=group, metrics=metrics,
+                t1_buyer_cny=0.0, t1_seller_cny=0.0, t1_reason=reason,
+                t14_buyer_cny=0.0, t14_seller_cny=0.0, t14_reason=reason,
+                halted_by_circuit_breaker=False, halt_reason="",
+                effective_cost_cny=effective_cost, cost_is_estimated=cost_is_estimated,
+                below_reservation_price=True, reservation_reason=reason,
+                deadline_reason=reason, max_listings_per_item=cap, cached_at=cached_at,
+            )
+
+        # Low-volume markets have too little demand to skip leading listings.
+        def dust_base(budget: int) -> int:
+            return 0 if d_vol < 5.0 else budget
+
         if regime == "BLEED":
-            w1 = max(3, int(round(ev_vol * 0.22)))
-            p_w1, n_w1 = self._wall_and_gap(tiers, w1, max(2, int(w1 * 0.15)))
-            t1_b = max(p_w1, round(p65_24h * 0.99, 2))
+            w1 = max(1, int(round(ev_vol * 0.20))) if ev_vol > 0 else 1
+            p_w1, n_w1 = self._wall_and_gap(tiers, w1, dust_base(max(2, int(w1 * 0.15))))
+            t1_b = min(p_w1, round(ask1 * 1.01, 2))
             t1_r = f"[阴跌抢跑] {n_w1}，卡当晚开箱波峰快出"
 
-            w14 = max(5, int(round(ev_vol * 0.40)))
-            p_w14, _ = self._wall_and_gap(tiers, w14, 4)
-            t14_b = max(t1_b, p_w14, round(vwap_7d * 0.995, 2))
+            w14 = max(2, int(round(ev_vol * 0.35))) if ev_vol > 0 else 2
+            p_w14, _ = self._wall_and_gap(tiers, w14, dust_base(4))
+            t14_b = max(t1_b, min(p_w14, round(ask1 * 1.04, 2)))
             t14_r = f"[阴跌自动缩短] 日均跌{abs(slope_7d)*100:.2f}%，禁止死拿两周，改卡48h波峰防站岗"
         elif regime == "RALLY":
-            w1 = max(5, int(round(ev_vol * 0.50)))
-            p_w1, n_w1 = self._wall_and_gap(tiers, w1, max(4, int(w1 * 0.25)))
-            bump = round(ask1 * (1.0 + max(0.01, slope_7d * 1.5)), 2)
-            t1_b = max(p_w1, bump, p65_24h)
+            w1 = max(2, int(round(ev_vol * 0.45))) if ev_vol > 0 else 1
+            p_w1, n_w1 = self._wall_and_gap(tiers, w1, dust_base(max(3, int(w1 * 0.25))))
+            bump = round(ask1 * (1.0 + min(0.05, max(0.01, slope_7d * 1.5))), 2)
+            t1_b = min(max(p_w1, bump, min(p65_24h, round(ask1 * 1.05, 2))), round(ask1 * 1.08, 2))
             t1_r = f"[上涨抬墙] {n_w1}，叠加日内上涨斜率"
 
-            w14 = max(15, int(round(d_vol * 1.5)))
-            p_w14, _ = self._wall_and_gap(tiers, w14, 8)
-            extrap = round(ask1 * (1.0 + min(0.22, max(0.04, slope_7d * 10.0))), 2)
-            t14_b = max(p_w14, p90_14d, extrap)
+            w14 = max(3, int(round(d_vol * 1.3))) if d_vol > 0 else 4
+            p_w14, _ = self._wall_and_gap(tiers, w14, dust_base(8))
+            extrap = round(ask1 * (1.0 + min(0.20, max(0.03, slope_7d * 10.0))), 2)
+            t14_b = max(t1_b, min(max(p_w14, p90_14d, extrap), round(ask1 * 1.25, 2)))
             t14_r = f"[慢牛顺势外推] 10日趋势外推+周末P90波峰(¥{t14_b:.2f})防卖飞"
         elif regime == "CRASH_REBOUND":
-            w1 = max(8, int(round(ev_vol * 0.45)))
-            p_w1, n_w1 = self._wall_and_gap(tiers, w1, max(6, int(w1 * 0.30)))
-            t1_b = max(p_w1, round(p65_24h * 1.02, 2))
+            w1 = max(2, int(round(ev_vol * 0.40))) if ev_vol > 0 else 1
+            p_w1, n_w1 = self._wall_and_gap(tiers, w1, dust_base(max(4, int(w1 * 0.30))))
+            t1_b = min(max(p_w1, min(round(p65_24h * 1.02, 2), round(ask1 * 1.05, 2))), round(ask1 * 1.08, 2))
             t1_r = f"[反弹跳坑] 跳过首日解锁散户踩踏区，{n_w1}"
 
-            w14 = max(15, int(round(d_vol * 1.2)))
-            p_w14, _ = self._wall_and_gap(tiers, w14, 10)
-            t14_b = max(p_w14, round(max(p85_14d, vwap_14d * 1.06), 2), round(t1_b * 1.04, 2))
+            w14 = max(3, int(round(d_vol * 1.1))) if d_vol > 0 else 4
+            p_w14, _ = self._wall_and_gap(tiers, w14, dust_base(8))
+            t14_b = max(t1_b, min(max(p_w14, p85_14d, round(vwap_14d * 1.04, 2)), round(ask1 * 1.22, 2)))
             t14_r = f"[二次反弹波峰] 躲开首周抛压潮，锚定14日P85反弹阻力位(¥{t14_b:.2f})"
         else:
-            w1 = max(4, int(round(ev_vol * 0.35)))
-            p_w1, n_w1 = self._wall_and_gap(tiers, w1, max(3, int(w1 * 0.20)))
-            t1_b = max(p_w1, round(p65_24h, 2))
+            w1 = max(1, int(round(ev_vol * 0.30))) if ev_vol > 0 else 1
+            p_w1, n_w1 = self._wall_and_gap(tiers, w1, dust_base(max(2, int(w1 * 0.20))))
+            t1_b = min(max(p_w1, min(p65_24h, round(ask1 * 1.03, 2))), round(ask1 * 1.06, 2))
             t1_r = f"[晚间开箱潮汐] 锚定黄金档消化量({w1}件)，{n_w1}"
 
-            w14 = max(10, int(round(d_vol * 1.1)))
-            p_w14, _ = self._wall_and_gap(tiers, w14, 6)
-            t14_b = max(p_w14, round(p85_14d, 2), round(t1_b * 1.02, 2))
+            w14 = max(2, int(round(d_vol * 0.9))) if d_vol > 0 else 3
+            p_w14, _ = self._wall_and_gap(tiers, w14, dust_base(5))
+            t14_b = max(t1_b, min(max(p_w14, p85_14d), round(ask1 * 1.15, 2)))
             t14_r = f"[周末开箱波峰] 锚定14日P85分位与深墙阻力位(¥{t14_b:.2f})"
 
         # --- Market-clearing price vs. user reservation price -------------
@@ -327,37 +357,25 @@ class SmartPricingEngine:
             if self.config.min_acceptable_price_cny is not None
             else self.config.min_price_cny
         )
-        history_floor = round(
-            vwap_7d * self.config.pricing_floor_ratio, 2
-        )
-        # Do not let an old/high VWAP drag a crashed low-price item far above
-        # the live ask.  15% is the outer bound for the history anchor.
         effective_history_floor = min(
-            history_floor, round(ask1 * 1.15, 2)
+            round(vwap_7d * self.config.pricing_floor_ratio, 2), round(ask1 * 1.05, 2)
         )
-        t1_b = max(STEAM_ABS_MIN_BUYER_CNY, effective_history_floor, t1_b)
+        t1_b = max(_min_buyer_cny, effective_history_floor, t1_b)
         t14_b = max(t1_b, t14_b)
+        _, t1_s, t1_b_act = SteamFeeCalculator.buyer_yuan_to_seller(t1_b)
+        _, t14_s, t14_b_act = SteamFeeCalculator.buyer_yuan_to_seller(t14_b)
 
         below_reservation = False
         reservation_reason = ""
-        if (
-            reservation_cny is not None
-            and reservation_cny > 0
-            and ask1 < reservation_cny
-        ):
-            # The live market is already below the user's floor.  Keep the
-            # real market price for display, but never generate a sellable
-            # batch at either the fake floor or the user's higher floor.
-            t1_b = max(STEAM_ABS_MIN_BUYER_CNY, min(t1_b, ask1))
+        if reservation_cny is not None and reservation_cny > 0 and min(ask1, t1_b_act) < reservation_cny:
+            t1_b = max(_min_buyer_cny, min(t1_b, ask1))
+            _, t1_s, t1_b_act = SteamFeeCalculator.buyer_yuan_to_seller(t1_b)
             t14_b = max(t1_b, t14_b)
             below_reservation = True
             reservation_reason = (
-                f"市场可成交价 ¥{t1_b:.2f} 低于设定底价 ¥{reservation_cny:.2f}，已跳过上架"
+                f"市场可成交价 ¥{min(ask1, t1_b_act):.2f} 低于设定底价 ¥{reservation_cny:.2f}，已跳过上架"
             )
             t1_r = f"{t1_r}｜{reservation_reason}"
-
-        _, t1_s, t1_b_act = SteamFeeCalculator.buyer_yuan_to_seller(t1_b)
-        _, t14_s, t14_b_act = SteamFeeCalculator.buyer_yuan_to_seller(t14_b)
 
         batches_t1 = self._build_pyramid(group, t1_b_act, metrics)
         batches_t14 = self._build_pyramid(group, t14_b_act, metrics)
@@ -386,6 +404,8 @@ class SmartPricingEngine:
             deadline_buyer_cny=dl_plan["deadline_buyer_cny"],
             deadline_seller_cny=dl_plan["deadline_seller_cny"],
             deadline_reason=dl_plan["deadline_reason"],
+            max_listings_per_item=cap,
+            cached_at=cached_at,
             batches_deadline=dl_plan["batches_deadline"],
         )
 
@@ -427,6 +447,7 @@ class SmartPricingEngine:
         3. Continuous horizon interpolation between emergency undercut (`ask1 - 0.01`),
            `T+1` (24h fast clearing), and `T+14` (14-day peak).
         """
+        _min_buyer_cny = SteamFeeCalculator.min_buyer_cny()
         now_dt = now or dt.datetime.now()
         raw_date = str(
             getattr(group, "target_sell_by_date", "")
@@ -434,8 +455,33 @@ class SmartPricingEngine:
             or ""
         ).strip()
         deadline_dt = self.parse_deadline_datetime(raw_date)
+        if metrics.ask1_cny <= 0:
+            return {
+                "deadline_date": raw_date, "deadline_effective_days": 0.0,
+                "deadline_missed_by_cooldown": False, "deadline_buyer_cny": 0.0,
+                "deadline_seller_cny": 0.0, "deadline_reason": "缺少实时盘口卖一价，已跳过上架",
+                "batches_deadline": [],
+            }
+
+        reservation_cny = (
+            self.config.min_acceptable_price_cny
+            if self.config.min_acceptable_price_cny is not None
+            else self.config.min_price_cny
+        )
+
+        def snap_deadline_price(target_b: float) -> Tuple[int, float, float]:
+            guard = reservation_cny is not None and 0 < reservation_cny <= metrics.ask1_cny
+            if guard and target_b < reservation_cny:
+                target_b = reservation_cny
+            sc, sy, by = SteamFeeCalculator.buyer_yuan_to_seller(target_b)
+            if guard and by < reservation_cny:
+                sc += 1
+                by = SteamFeeCalculator.seller_to_buyer_cents(sc) / 100.0
+                sy = sc / 100.0
+            return sc, sy, by
+
         if deadline_dt is None:
-            _, t1_s, t1_b = SteamFeeCalculator.buyer_yuan_to_seller(t1_b_act)
+            _, t1_s, t1_b = snap_deadline_price(t1_b_act)
             return {
                 "deadline_date": "",
                 "deadline_effective_days": 0.0,
@@ -457,14 +503,16 @@ class SmartPricingEngine:
                 unlock_dt = now_dt + dt.timedelta(days=max(0.5, est_days))
 
         effective_days = (deadline_dt - unlock_dt).total_seconds() / 86400.0
-        daily_vol = max(1.0, float(metrics.daily_volume_7d or 1.0))
-        qty = max(1, int(group.quantity or 1))
-        absorption_days = min(6.0, qty / max(1.0, daily_vol * 0.25))
+        daily_vol = float(metrics.daily_volume_7d or 0.0)
+        if daily_vol <= 0:
+            daily_vol = 5.0
+        qty = group.marketable_quantity if group.marketable_quantity > 0 else max(1, int(group.quantity or 1))
+        absorption_days = min(30.0, qty / max(0.5, daily_vol * 0.25))
         net_window_days = effective_days - max(0.0, absorption_days - 0.4)
 
-        ask1 = max(STEAM_ABS_MIN_BUYER_CNY, float(metrics.ask1_cny or t1_b_act))
+        ask1 = max(_min_buyer_cny, float(metrics.ask1_cny or t1_b_act))
         bid1 = float(metrics.bid1_cny or 0.0)
-        undercut_ask = max(STEAM_ABS_MIN_BUYER_CNY, round(ask1 - 0.01, 2))
+        undercut_ask = max(_min_buyer_cny, round(ask1 - 0.01, 2))
         missed_by_cooldown = False
 
         if group.marketable_quantity == 0 and group.cooldown_quantity > 0 and effective_days < 0:
@@ -477,8 +525,8 @@ class SmartPricingEngine:
             flat_only = True
         elif effective_days <= 0.5 or net_window_days <= 0.25:
             urgent_price = max(
-                STEAM_ABS_MIN_BUYER_CNY,
-                bid1 if (bid1 > 0 and bid1 >= ask1 * 0.88) else max(STEAM_ABS_MIN_BUYER_CNY, round(ask1 - 0.02, 2)),
+                _min_buyer_cny,
+                bid1 if (bid1 > 0 and bid1 >= ask1 * 0.88) else max(_min_buyer_cny, round(ask1 - 0.02, 2)),
             )
             target_b = min(undercut_ask, urgent_price)
             reason = (
@@ -493,7 +541,7 @@ class SmartPricingEngine:
                 f"压当前卖一1分(¥{target_b:.2f})单档插队优先成交"
             )
             flat_only = True
-        elif net_window_days <= 3.5:
+        elif net_window_days <= 3.0:
             target_b = t1_b_act
             reason = (
                 f"[📅 距截止日({raw_date})有效售期{effective_days:.1f}天·T+1档] "
@@ -501,7 +549,7 @@ class SmartPricingEngine:
             )
             flat_only = False
         elif net_window_days < 11.0:
-            alpha = min(1.0, max(0.0, (net_window_days - 2.0) / 9.0))
+            alpha = min(1.0, max(0.0, (net_window_days - 3.0) / 8.0))
             target_b = round(t1_b_act + alpha * (t14_b_act - t1_b_act), 2)
             reason = (
                 f"[📅 距截止日({raw_date})有效售期{effective_days:.1f}天·按期插值] "
@@ -516,9 +564,11 @@ class SmartPricingEngine:
             )
             flat_only = False
 
-        sc, sy, by = SteamFeeCalculator.buyer_yuan_to_seller(target_b)
+        sc, sy, by = snap_deadline_price(target_b)
+        if by > target_b and reservation_cny and target_b <= reservation_cny <= by:
+            reason += f"｜底价保护，实际挂单价¥{by:.2f}"
         if flat_only:
-            assets = group.asset_ids[: self.config.max_listings_per_item]
+            assets = group.asset_ids[: max(1, int(self.config.max_listings_per_item or 25))]
             batches_dl = (
                 [PyramidBatch(1, assets, by, sy, sc, f"截止日必出单档({raw_date})")]
                 if assets
@@ -576,9 +626,9 @@ class SmartPricingEngine:
     def _build_pyramid(
         self, group: InventoryGroup, base_buyer: float, metrics: MarketMetrics
     ) -> List[PyramidBatch]:
-        assets = group.asset_ids[: self.config.max_listings_per_item]
+        assets = group.asset_ids[: max(1, int(self.config.max_listings_per_item or 25))]
         tot = len(assets)
-        if tot == 0:
+        if tot == 0 or base_buyer <= 0:
             return []
         if tot < self.config.pyramid_min_qty:
             sc, sy, by = SteamFeeCalculator.buyer_yuan_to_seller(base_buyer)
@@ -616,7 +666,10 @@ class SmartPricingEngine:
             cur += cnt
             tb = max(base_buyer + (idx - 1) * 0.01, round(base_buyer * m, 2))
             sc, sy, by = SteamFeeCalculator.buyer_yuan_to_seller(tb)
-            res.append(PyramidBatch(idx, sub, by, sy, sc, note))
+            if res and sc == res[-1].seller_receives_cents:
+                res[-1].asset_ids.extend(sub)
+            else:
+                res.append(PyramidBatch(idx, sub, by, sy, sc, note))
         return res
 
 

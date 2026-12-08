@@ -29,11 +29,20 @@ import steam_autolister_gui as gui_mod  # noqa: E402
 
 class TestFeeCalculator(unittest.TestCase):
     def test_buyer_yuan_to_seller_boundaries(self) -> None:
-        for target_yuan in (0.03, 0.15, 1.00, 5.80, 7.50, 11.34, 100.00):
+        # Sub-minimum CNY targets clamp safely to 7+7+7=21 fen (¥0.21)
+        for sub_yuan in (0.03, 0.15):
+            s_cents, s_yuan, b_yuan = gui_mod.SteamFeeCalculator.buyer_yuan_to_seller(
+                sub_yuan
+            )
+            self.assertEqual(s_cents, 7)
+            self.assertAlmostEqual(s_yuan, 0.07, places=6)
+            self.assertAlmostEqual(b_yuan, 0.21, places=6)
+
+        for target_yuan in (0.21, 0.50, 0.95, 0.96, 0.97, 1.00, 2.27, 5.80, 7.50, 11.34, 100.00):
             s_cents, s_yuan, b_yuan = gui_mod.SteamFeeCalculator.buyer_yuan_to_seller(
                 target_yuan
             )
-            self.assertGreaterEqual(s_cents, 1)
+            self.assertGreaterEqual(s_cents, 7)
             self.assertLessEqual(b_yuan, target_yuan + 1e-6)
             self.assertAlmostEqual(s_yuan, s_cents / 100.0, places=6)
             self.assertEqual(
@@ -41,17 +50,24 @@ class TestFeeCalculator(unittest.TestCase):
                 gui_mod.SteamFeeCalculator.seller_to_buyer_cents(s_cents),
             )
 
+        # Explicit fee_min_cents=1 (USD mode) still works
+        s_usd, _, b_usd = gui_mod.SteamFeeCalculator.buyer_yuan_to_seller(
+            0.03, fee_min_cents=1
+        )
+        self.assertEqual(s_usd, 1)
+        self.assertAlmostEqual(b_usd, 0.03, places=6)
+
     def test_inversion_sweep_matches_forward_formula(self) -> None:
-        """For every seller price 1..3000 cents the forward formula must agree."""
-        for cents in range(1, 3001):
+        """For every seller price 7..3000 cents the forward formula must agree."""
+        for cents in range(7, 3001):
             buyer = gui_mod.SteamFeeCalculator.seller_to_buyer_cents(cents)
-            valve = max(1, int(cents * 0.05 // 1))
-            cs2 = max(1, int(cents * 0.10 // 1))
+            valve = max(7, int(cents * 0.05 // 1))
+            cs2 = max(7, int(cents * 0.10 // 1))
             self.assertEqual(buyer, cents + valve + cs2)
 
     def test_inversion_is_maximal(self) -> None:
         """Inverted seller price must be the largest one still <= target."""
-        for target in range(3, 2001, 7):
+        for target in range(21, 2001, 7):
             seller, buyer = gui_mod.SteamFeeCalculator.buyer_to_seller_cents(target)
             self.assertLessEqual(buyer, target)
             self.assertGreater(

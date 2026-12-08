@@ -103,18 +103,39 @@ class PurchaseLedger:
         in the ledger and returns (weighted_unit_cost_cny, source_description).
         """
         m_hash_low = (market_hash_name or "").strip().lower()
-        m_cn_clean = (market_name_cn or "").split("(")[0].strip()
+        m_cn_full = (market_name_cn or "").strip()
+        m_cn_clean = m_cn_full.split("(")[0].strip()
 
+        def _variant_tag(name: str) -> str:
+            low = name.lower()
+            if "stattrak" in low or "暗金" in low:
+                return "st"
+            if "souvenir" in low or "纪念品" in low:
+                return "sv"
+            return ""
+
+        m_tag = _variant_tag(m_hash_low or m_cn_full)
         matched: List[PurchaseOrderRecord] = []
         for rec in self.orders.values():
             if rec.unit_price_cny <= 0:
                 continue
             r_hash = rec.market_hash_name.strip().lower()
             r_cn = rec.market_name_cn.strip()
-            if (m_hash_low and r_hash == m_hash_low) or (
-                m_cn_clean and m_cn_clean in r_cn
-            ):
-                matched.append(rec)
+            if m_hash_low and r_hash:
+                if r_hash == m_hash_low:
+                    matched.append(rec)
+                continue
+            if m_cn_full and r_cn:
+                if r_cn == m_cn_full:
+                    matched.append(rec)
+                elif (
+                    rec.source == "clipboard_paste"
+                    and m_cn_clean
+                    and "(" not in r_cn
+                    and r_cn == m_cn_clean
+                    and _variant_tag(r_cn) == m_tag
+                ):
+                    matched.append(rec)
 
         if not matched:
             return fallback_cost, "入库日/场外基准估算"
@@ -230,17 +251,40 @@ class BuffOrderSyncClient:
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, Gecko) Chrome/131.0.0.0 Safari/537.36"
         )
-        steam_cookie_hdr = (
-            f"sessionid={self.steam_session_id}; "
-            f"steamLoginSecure={self.steam_login_secure}; Steam_Language=schinese"
-        )
+        # Scope Steam session cookies strictly to steamcommunity.com so they are
+        # never sent to buff.163.com on the initial OpenID redirect request.
+        for ck_name, ck_val in (
+            ("sessionid", self.steam_session_id),
+            ("steamLoginSecure", self.steam_login_secure),
+            ("Steam_Language", "schinese"),
+        ):
+            self.cookie_jar.set_cookie(
+                http.cookiejar.Cookie(
+                    version=0,
+                    name=ck_name,
+                    value=str(ck_val),
+                    port=None,
+                    port_specified=False,
+                    domain="steamcommunity.com",
+                    domain_specified=True,
+                    domain_initial_dot=False,
+                    path="/",
+                    path_specified=True,
+                    secure=True,
+                    expires=None,
+                    discard=True,
+                    comment=None,
+                    comment_url=None,
+                    rest={},
+                )
+            )
 
         try:
             # Step 1: Request BUFF's Steam OpenID entry point -> redirects to steamcommunity.com/openid/login
             login_url = f"{self.BUFF_BASE}/account/login/steam?back_url=/market/buy_order/history"
             req1 = urllib.request.Request(
                 login_url,
-                headers={"User-Agent": ua, "Cookie": steam_cookie_hdr},
+                headers={"User-Agent": ua},
             )
             with opener.open(req1, timeout=20) as resp1:
                 html = resp1.read().decode("utf-8", errors="replace")
@@ -248,6 +292,9 @@ class BuffOrderSyncClient:
             # Step 2: Parse hidden OpenID form fields on Steam's authorization page
             action_m = re.search(r'<form[^>]+id=["\']openidForm["\'][^>]+action=["\']([^"\']+)["\']', html)
             post_url = action_m.group(1) if action_m else "https://steamcommunity.com/openid/login"
+            post_host = (urllib.parse.urlparse(post_url).hostname or "").lower()
+            if not (post_host == "steamcommunity.com" or post_host.endswith(".steamcommunity.com")):
+                return False, "Steam OpenID 授权目标域名异常，已中止登录以保护凭证"
 
             form_fields: Dict[str, str] = {}
             for inp in re.finditer(r'<input[^>]+type=["\']hidden["\'][^>]*>', html):
@@ -267,7 +314,6 @@ class BuffOrderSyncClient:
                 data=encoded,
                 headers={
                     "User-Agent": ua,
-                    "Cookie": steam_cookie_hdr,
                     "Referer": "https://steamcommunity.com/openid/login",
                     "Content-Type": "application/x-www-form-urlencoded",
                 },
@@ -291,7 +337,8 @@ class BuffOrderSyncClient:
     def sync_recent_buy_orders(
         self,
         max_pages: int = 3,
-        fetch_page_fn: Optional[ Any ] = None,
+        fetch_page_fn: Optional[Any] = None,
+        games: Optional[List[str]] = None,
     ) -> Tuple[int, str]:
         """
         Incrementally fetches up to `max_pages` (default 3) of personal buy orders
@@ -305,83 +352,96 @@ class BuffOrderSyncClient:
 
         new_records_count = 0
         max_pages = max(1, min(3, int(max_pages)))
+        target_games = [str(g).strip().lower() for g in (games or ["csgo"]) if str(g).strip()]
+        if not target_games:
+            target_games = ["csgo"]
 
-        for page in range(1, max_pages + 1):
-            if page > 1 and fetch_page_fn is None:
-                # Mandatory 2.5s - 3.5s human-like delay between pages
-                time.sleep(random.uniform(2.5, 3.5))
+        for game_idx, game in enumerate(target_games):
+            for page in range(1, max_pages + 1):
+                if (page > 1 or game_idx > 0) and fetch_page_fn is None:
+                    # Mandatory 2.5s - 3.5s human-like delay between pages/games
+                    time.sleep(random.uniform(2.5, 3.5))
 
-            try:
-                data = (
-                    fetch_page_fn(page)
-                    if fetch_page_fn is not None
-                    else self._fetch_history_page_http(page)
-                )
-            except Exception as e:
-                return new_records_count, f"拉取第 {page} 页买单异常: {e}"
-
-            if data.get("code") != "OK":
-                # If session expired on page 1, try Steam OpenID auto-renewal once
-                if page == 1 and fetch_page_fn is None:
-                    ok, _ = self.login_via_steam_openid()
-                    if ok:
-                        try:
-                            data = self._fetch_history_page_http(page)
-                        except Exception as e:
-                            return 0, f"重登后拉取买单失败: {e}"
-                if data.get("code") != "OK":
-                    return new_records_count, f"BUFF 返回未登录或受限 ({data.get('code')})"
-
-            payload = data.get("data") or {}
-            items = payload.get("items") or []
-            goods_infos = payload.get("goods_infos") or {}
-            if not items:
-                break
-
-            reached_existing = False
-            for row in items:
-                oid = str(row.get("id", "")).strip()
-                if not oid:
-                    continue
-                if self.ledger.has_order(oid):
-                    # Incremental boundary reached: stop paginating immediately!
-                    reached_existing = True
+                try:
+                    if fetch_page_fn is not None:
+                        data = fetch_page_fn(page)
+                    elif game == "csgo":
+                        data = self._fetch_history_page_http(page)
+                    else:
+                        data = self._fetch_history_page_http(page, game=game)
+                except Exception as e:
+                    if game_idx == 0:
+                        return new_records_count, f"拉取第 {page} 页买单异常: {e}"
                     break
 
-                state_str = str(row.get("state", "")).upper()
-                if "SUCCESS" not in state_str:
-                    continue
+                if data.get("code") != "OK":
+                    # If session expired on page 1, try Steam OpenID auto-renewal once
+                    if page == 1 and game_idx == 0 and fetch_page_fn is None:
+                        ok, _ = self.login_via_steam_openid()
+                        if ok:
+                            try:
+                                data = (
+                                    self._fetch_history_page_http(page)
+                                    if game == "csgo"
+                                    else self._fetch_history_page_http(page, game=game)
+                                )
+                            except Exception as e:
+                                return 0, f"重登后拉取买单失败: {e}"
+                    if data.get("code") != "OK":
+                        if game_idx == 0:
+                            return new_records_count, f"BUFF 返回未登录或受限 ({data.get('code')})"
+                        break
 
-                price = float(row.get("price") or 0.0)
-                qty = max(1, int(row.get("num") or 1))
-                ts = int(row.get("created_at") or row.get("updated_at") or time.time())
-                goods_id = str(row.get("goods_id", ""))
-                g_info = goods_infos.get(goods_id) or {}
-                m_hash = str(
-                    g_info.get("market_hash_name")
-                    or row.get("market_hash_name")
-                    or ""
-                ).strip()
-                m_cn = str(
-                    g_info.get("name") or row.get("name") or m_hash
-                ).strip()
+                payload = data.get("data") or {}
+                items = payload.get("items") or []
+                goods_infos = payload.get("goods_infos") or {}
+                if not items:
+                    break
 
-                if price > 0 and (m_hash or m_cn):
-                    self.ledger.add_order(
-                        PurchaseOrderRecord(
-                            order_id=oid,
-                            market_hash_name=m_hash or m_cn,
-                            market_name_cn=m_cn or m_hash,
-                            unit_price_cny=price,
-                            quantity=qty,
-                            purchased_at=ts,
-                            source="buff_history",
+                reached_existing = False
+                for row in items:
+                    oid = str(row.get("id", "")).strip()
+                    if not oid:
+                        continue
+                    if self.ledger.has_order(oid):
+                        # Incremental boundary reached: stop paginating immediately!
+                        reached_existing = True
+                        break
+
+                    state_str = str(row.get("state", "")).upper()
+                    if "SUCCESS" not in state_str:
+                        continue
+
+                    price = float(row.get("price") or 0.0)
+                    qty = max(1, int(row.get("num") or 1))
+                    ts = int(row.get("created_at") or row.get("updated_at") or time.time())
+                    goods_id = str(row.get("goods_id", ""))
+                    g_info = goods_infos.get(goods_id) or {}
+                    m_hash = str(
+                        g_info.get("market_hash_name")
+                        or row.get("market_hash_name")
+                        or ""
+                    ).strip()
+                    m_cn = str(
+                        g_info.get("name") or row.get("name") or m_hash
+                    ).strip()
+
+                    if price > 0 and (m_hash or m_cn):
+                        self.ledger.add_order(
+                            PurchaseOrderRecord(
+                                order_id=oid,
+                                market_hash_name=m_hash or m_cn,
+                                market_name_cn=m_cn or m_hash,
+                                unit_price_cny=price,
+                                quantity=qty,
+                                purchased_at=ts,
+                                source="buff_history",
+                            )
                         )
-                    )
-                    new_records_count += 1
+                        new_records_count += 1
 
-            if reached_existing:
-                break
+                if reached_existing:
+                    break
 
         if new_records_count > 0:
             self.ledger.save()
@@ -390,8 +450,8 @@ class BuffOrderSyncClient:
             f"成功增量同步 {new_records_count} 笔新买单 (已写入 purchase_ledger.json)",
         )
 
-    def _fetch_history_page_http(self, page_num: int) -> Dict[str, Any]:
-        qs = urllib.parse.urlencode({"game": "csgo", "page_num": page_num})
+    def _fetch_history_page_http(self, page_num: int, game: str = "csgo") -> Dict[str, Any]:
+        qs = urllib.parse.urlencode({"game": game, "page_num": page_num})
         url = f"{self.BUFF_BASE}/api/market/buy_order/history?{qs}"
         headers = {
             "User-Agent": (
@@ -399,7 +459,7 @@ class BuffOrderSyncClient:
                 "AppleWebKit/537.36 (KHTML, Gecko) Chrome/131.0.0.0 Safari/537.36"
             ),
             "Accept": "application/json, text/javascript, */*; q=0.01",
-            "Referer": f"{self.BUFF_BASE}/market/buy_order/history?game=csgo",
+            "Referer": f"{self.BUFF_BASE}/market/buy_order/history?game={game}",
             "X-Requested-With": "XMLHttpRequest",
             "Cookie": f"session={self.buff_session}; Device-Id={self.buff_device_id}; Locale-Supported=zh-Hans",
         }

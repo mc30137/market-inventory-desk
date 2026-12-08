@@ -72,6 +72,13 @@ GAP_THRESHOLDS: List[Tuple[float, float, float]] = [
 
 
 # ---------------------------------------------------------------------------
+SUPPORTED_GAMES: Dict[int, Dict[str, Any]] = {
+    730: {"name": "CS2", "buff_game": "csgo", "has_protected_context": True},
+    570: {"name": "Dota 2", "buff_game": "dota2", "has_protected_context": False},
+}
+
+
+# ---------------------------------------------------------------------------
 # Data Models
 # ---------------------------------------------------------------------------
 @dataclass
@@ -82,6 +89,7 @@ class AppConfig:
     remember_login: bool = True
     login_session_saved_at: str = ""
     app_id: int = 730
+    enabled_app_ids: List[int] = field(default_factory=lambda: [730, 570])
     context_id: int = 2
     # v1.9: CS2 keeps trade-protected (7-day hold) assets in a separate
     # inventory context; both contexts must be merged for a complete inventory.
@@ -123,9 +131,25 @@ class AppConfig:
     # toggles them to self-use (set True to restore the legacy v1.6 rule).
     default_unmarked_weapons_to_self_use: bool = False
     inventory_cache_file: str = "inventory_cache.json"
-    market_cache_ttl_sec: int = 21600  # 6h reuse for 30-day history curves
+    # v2.6: reuse window for the 30-day curve.  Measured against
+    # `history_fetched_at` (the last REAL fetch), never against `cached_at`.
+    market_cache_ttl_sec: int = 43200  # 12h reuse for 30-day history curves
+    # v2.6 scheme B: even inside the TTL, a curve whose newest print is older
+    # than this (and has enough points to be trustworthy) is re-pulled once.
+    history_stale_tail_sec: int = 86400
+    # v2.6 scheme C: manual full refresh bypasses the reuse window, but never
+    # more often than this (anti double-click / anti 429).
+    history_force_refresh_min_gap_sec: int = 3600
     orderbook_breaker_cooldown_sec: float = 600.0
     history_breaker_cooldown_sec: float = 600.0
+    # v2.5: `QueryMyListings` gets its own 10-minute breaker so a single 429
+    # never stalls startup for ~297s (see GEMINI_HANDOFF 2026-12-07).
+    listings_breaker_cooldown_sec: float = 600.0
+    # v2.5: persisted active-listings snapshot TTL (Scheme C).
+    active_listings_cache_ttl_sec: int = 600
+    # v2.5: Tier-2 (7-day cooldown only / self-use) items are priced in the
+    # background so the UI can reach READY immediately.
+    defer_cooldown_pricing_on_startup: bool = True
     backoff_429_sec: float = 32.0
     max_retries: int = 4
     steamdt_api_key: str = ""
@@ -142,6 +166,25 @@ class AppConfig:
     cache_file: str = "item_nameid_cache.json"
     listed_assets_file: str = "listed_assets.json"
     purchase_ledger_file: str = "purchase_ledger.json"
+
+    def get_enabled_app_ids(self) -> List[int]:
+        """Return normalized unique positive app IDs, ensuring `self.app_id` is included."""
+        primary = int(self.app_id or 730)
+        raw = getattr(self, "enabled_app_ids", None)
+        out: List[int] = []
+        if isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                try:
+                    val = int(item)
+                except (TypeError, ValueError):
+                    continue
+                if val > 0 and val not in out:
+                    out.append(val)
+        if not out:
+            out = [primary]
+        elif primary > 0 and primary not in out:
+            out.insert(0, primary)
+        return out
 
 
 @dataclass
@@ -203,6 +246,71 @@ class PricePoint:
     volume: int
 
 
+# -- v2.6 layered history decimation -----------------------------------------
+# The old `history[-400:]` cut kept only ~19 days of hourly prints, so the
+# "30-day" chart could never be filled.  Keep the last 7 days at full hourly
+# resolution (vwap_7d / slope_7d / evening-peak volume stay exact) and fold
+# days 7..30 into 6-hour volume-weighted buckets (~92 points).  Total ~260
+# points per item: a full 30-day span in a SMALLER cache file than before.
+HISTORY_CACHE_WINDOW_DAYS = 30
+HISTORY_CACHE_FULL_RES_DAYS = 7
+HISTORY_CACHE_BUCKET_HOURS = 6
+HISTORY_CACHE_MAX_POINTS = 400
+
+
+def _utc_naive(ts: dt.datetime) -> dt.datetime:
+    if ts.tzinfo is not None:
+        return ts.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    return ts
+
+
+def decimate_history_for_cache(history: List[PricePoint]) -> List[PricePoint]:
+    """Layered 30-day decimation used when persisting `metrics.history`."""
+    if not history:
+        return []
+    pts = sorted(history, key=lambda p: _utc_naive(p.timestamp))
+    anchor = _utc_naive(pts[-1].timestamp)
+    window_start = anchor - dt.timedelta(days=HISTORY_CACHE_WINDOW_DAYS)
+    full_res_start = anchor - dt.timedelta(days=HISTORY_CACHE_FULL_RES_DAYS)
+    kept: List[PricePoint] = []
+    buckets: Dict[dt.datetime, List[PricePoint]] = {}
+    bucket_span = dt.timedelta(hours=HISTORY_CACHE_BUCKET_HOURS)
+    for p in pts:
+        ts = _utc_naive(p.timestamp)
+        if ts < window_start:
+            continue
+        if ts >= full_res_start:
+            kept.append(PricePoint(timestamp=ts, price_cny=p.price_cny, volume=p.volume))
+            continue
+        slot = ts.replace(minute=0, second=0, microsecond=0)
+        slot = slot.replace(hour=(slot.hour // HISTORY_CACHE_BUCKET_HOURS) * HISTORY_CACHE_BUCKET_HOURS)
+        buckets.setdefault(slot, []).append(p)
+    for slot in sorted(buckets):
+        group = buckets[slot]
+        vol = sum(max(0, p.volume) for p in group)
+        if vol > 0:
+            price = sum(p.price_cny * max(0, p.volume) for p in group) / vol
+        else:
+            price = sum(p.price_cny for p in group) / len(group)
+        kept.append(PricePoint(timestamp=slot, price_cny=price, volume=vol))
+    kept.sort(key=lambda p: p.timestamp)
+    if len(kept) > HISTORY_CACHE_MAX_POINTS:
+        kept = kept[-HISTORY_CACHE_MAX_POINTS:]
+    return kept
+
+
+def history_to_cache_rows(history: List[PricePoint]) -> List[Dict[str, Any]]:
+    """Serialize the decimated 30-day curve for `inventory_cache.json`."""
+    return [
+        {
+            "ts": p.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+            "price": round(float(p.price_cny), 4),
+            "volume": int(p.volume),
+        }
+        for p in decimate_history_for_cache(history)
+    ]
+
+
 @dataclass
 class MarketMetrics:
     ask1_cny: float
@@ -237,14 +345,7 @@ class MarketMetrics:
         data: Dict[str, Any] = {}
         for f in dataclasses.fields(self):
             if f.name == "history":
-                data["history"] = [
-                    {
-                        "ts": p.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-                        "price": round(float(p.price_cny), 4),
-                        "volume": int(p.volume),
-                    }
-                    for p in self.history[-400:]
-                ]
+                data["history"] = history_to_cache_rows(self.history)
             elif f.name == "tiers":
                 continue  # order walls are only needed for the live evaluation
             else:
@@ -332,17 +433,28 @@ class ItemValuation:
     deadline_reason: str = ""
     batches_deadline: List[PyramidBatch] = field(default_factory=list)
 
+    max_listings_per_item: int = 25
+    cached_at: float = 0.0
+    # v2.6: wall-clock of the last SUCCESSFUL `fetch_history()` for this item.
+    # `cached_at` above only means "last valuation", so it must never be used
+    # to decide whether the 30-day curve is still fresh.
+    history_fetched_at: float = 0.0
+
     def _raw_active_batches(
         self, strategy: str, enable_pyramid: bool
     ) -> List[PyramidBatch]:
+        cap = max(1, int(getattr(self, "max_listings_per_item", 25) or 25))
         if self.override_buyer_cny and self.override_buyer_cny > 0:
+            assets = list(self.group.asset_ids[:cap])
+            if not assets:
+                return []
             s_cents, s_yuan, b_yuan = SteamFeeCalculator.buyer_yuan_to_seller(
                 self.override_buyer_cny
             )
             return [
                 PyramidBatch(
                     tier_index=1,
-                    asset_ids=self.group.asset_ids,
+                    asset_ids=assets,
                     buyer_pays_cny=b_yuan,
                     seller_receives_cny=s_yuan,
                     seller_receives_cents=s_cents,
@@ -356,6 +468,16 @@ class ItemValuation:
             raw_batches = self.batches_t14
         else:
             raw_batches = self.batches_t1
+        capped_batches = []
+        remaining = cap
+        for batch in raw_batches:
+            asset_ids = batch.asset_ids[:remaining]
+            if asset_ids:
+                capped_batches.append(dataclasses.replace(batch, asset_ids=asset_ids))
+                remaining -= len(asset_ids)
+                if remaining == 0:
+                    break
+        raw_batches = capped_batches
         if not enable_pyramid and raw_batches:
             b0 = raw_batches[0]
             all_ids = [aid for b in raw_batches for aid in b.asset_ids]
@@ -380,7 +502,7 @@ class ItemValuation:
     def get_active_batches(self, strategy: str, enable_pyramid: bool) -> List[PyramidBatch]:
         # A market price below the user's reservation floor must never be
         # silently replaced by a fake higher listing.  Manual override wins.
-        if self.below_reservation_price and not (
+        if (self.below_reservation_price or self.halted_by_circuit_breaker) and not (
             self.override_buyer_cny and self.override_buyer_cny > 0
         ):
             return []
@@ -388,7 +510,7 @@ class ItemValuation:
 
     def get_unit_buyer_price(self, strategy: str) -> float:
         if self.override_buyer_cny and self.override_buyer_cny > 0:
-            return self.override_buyer_cny
+            return SteamFeeCalculator.buyer_yuan_to_seller(self.override_buyer_cny)[2]
         st = strategy.upper()
         if st == "DEADLINE" and self.deadline_buyer_cny > 0:
             return self.deadline_buyer_cny
@@ -429,7 +551,11 @@ class ItemValuation:
         without re-querying the market.
         """
         return {
-            "cached_at": float(time.time()),
+            "cached_at": float(self.cached_at) if self.cached_at > 0 else float(time.time()),
+            # Never fall back to `time.time()` here: 0.0 means "unknown / never
+            # fetched" and must stay 0.0 so the next sync re-pulls the curve.
+            "history_fetched_at": float(self.history_fetched_at or 0.0),
+            "max_listings_per_item": int(self.max_listings_per_item or 25),
             "cn_name": self.group.market_name_cn,
             "item_type": self.group.item_type,
             "is_commodity": bool(self.group.is_commodity),
@@ -504,13 +630,20 @@ class ItemValuation:
                 cnt = min(remaining, max(0, int(round(len(asset_ids) * counts[idx] / total_w))))
             if cnt <= 0 and idx < len(specs) - 1:
                 continue
+            buyer_val = float(spec.get("buyer") or 0.0)
+            seller_val = float(spec.get("seller") or 0.0)
+            seller_cents = int(spec.get("seller_cents") or 0)
+            if buyer_val > 0:
+                seller_cents, seller_val, buyer_val = SteamFeeCalculator.buyer_yuan_to_seller(
+                    buyer_val
+                )
             out.append(
                 PyramidBatch(
                     tier_index=int(spec.get("tier") or idx + 1),
                     asset_ids=asset_ids[cursor : cursor + cnt],
-                    buyer_pays_cny=float(spec.get("buyer") or 0.0),
-                    seller_receives_cny=float(spec.get("seller") or 0.0),
-                    seller_receives_cents=int(spec.get("seller_cents") or 0),
+                    buyer_pays_cny=buyer_val,
+                    seller_receives_cny=seller_val,
+                    seller_receives_cents=seller_cents,
                     tier_note=str(spec.get("note") or ""),
                 )
             )
@@ -531,32 +664,54 @@ class ItemValuation:
         if group.unit_buy_cost_cny <= 0 and cached_cost > 0:
             group.unit_buy_cost_cny = cached_cost
         metrics = MarketMetrics.from_cache_dict(data.get("metrics") or {})
-        assets = list(group.asset_ids)
+        cap = max(1, int(data.get("max_listings_per_item") or 25))
+        assets = list(group.asset_ids)[:cap]
         protected = {
             str(a) for a in (data.get("trade_protected_assets") or [])
         }
-        group.trade_protected_asset_ids = [
-            a for a in group.cooldown_asset_ids if a in protected
-        ]
+        if group.trade_protected_asset_ids:
+            merged_protected = set(group.trade_protected_asset_ids) | protected
+            group.trade_protected_asset_ids = [
+                a for a in group.cooldown_asset_ids if a in merged_protected
+            ]
+        else:
+            group.trade_protected_asset_ids = [
+                a for a in group.cooldown_asset_ids if a in protected
+            ]
         if group.unit_buy_cost_cny > 0:
             effective_cost = group.unit_buy_cost_cny
             cost_is_estimated = False
         else:
             effective_cost = float(data.get("effective_cost_cny") or 0.0)
             cost_is_estimated = bool(data.get("cost_is_estimated", True))
+        t1_b = float(data.get("t1_buyer_cny") or 0.0)
+        t1_s = float(data.get("t1_seller_cny") or 0.0)
+        if t1_b > 0:
+            _, t1_s, t1_b = SteamFeeCalculator.buyer_yuan_to_seller(t1_b)
+        t14_b = float(data.get("t14_buyer_cny") or 0.0)
+        t14_s = float(data.get("t14_seller_cny") or 0.0)
+        if t14_b > 0:
+            _, t14_s, t14_b = SteamFeeCalculator.buyer_yuan_to_seller(t14_b)
+        dl_b = float(data.get("deadline_buyer_cny") or t1_b or 0.0)
+        dl_s = float(data.get("deadline_seller_cny") or t1_s or 0.0)
+        if dl_b > 0:
+            _, dl_s, dl_b = SteamFeeCalculator.buyer_yuan_to_seller(dl_b)
         return cls(
             group=group,
             metrics=metrics,
-            t1_buyer_cny=float(data.get("t1_buyer_cny") or 0.0),
-            t1_seller_cny=float(data.get("t1_seller_cny") or 0.0),
+            t1_buyer_cny=t1_b,
+            t1_seller_cny=t1_s,
             t1_reason=str(data.get("t1_reason") or ""),
-            t14_buyer_cny=float(data.get("t14_buyer_cny") or 0.0),
-            t14_seller_cny=float(data.get("t14_seller_cny") or 0.0),
+            t14_buyer_cny=t14_b,
+            t14_seller_cny=t14_s,
             t14_reason=str(data.get("t14_reason") or ""),
             halted_by_circuit_breaker=bool(data.get("halted_by_circuit_breaker")),
             halt_reason=str(data.get("halt_reason") or ""),
             effective_cost_cny=effective_cost,
             cost_is_estimated=cost_is_estimated,
+            max_listings_per_item=cap,
+            cached_at=float(data.get("cached_at") or 0.0),
+            history_fetched_at=float(data.get("history_fetched_at") or 0.0),
             batches_t1=cls._reslice_batches(data.get("batches_t1") or [], assets),
             batches_t14=cls._reslice_batches(data.get("batches_t14") or [], assets),
             cost_source=str(data.get("cost_source") or ""),
@@ -565,8 +720,8 @@ class ItemValuation:
             deadline_date=str(data.get("deadline_date") or ""),
             deadline_effective_days=float(data.get("deadline_effective_days") or 0.0),
             deadline_missed_by_cooldown=bool(data.get("deadline_missed_by_cooldown")),
-            deadline_buyer_cny=float(data.get("deadline_buyer_cny") or data.get("t1_buyer_cny") or 0.0),
-            deadline_seller_cny=float(data.get("deadline_seller_cny") or data.get("t1_seller_cny") or 0.0),
+            deadline_buyer_cny=dl_b,
+            deadline_seller_cny=dl_s,
             deadline_reason=str(data.get("deadline_reason") or ""),
             batches_deadline=cls._reslice_batches(
                 data.get("batches_deadline") or data.get("batches_t1") or [], assets
@@ -614,33 +769,131 @@ class ItemValuation:
 # Exact Steam 15% Fee Calculator
 # ---------------------------------------------------------------------------
 class SteamFeeCalculator:
-    @staticmethod
-    def seller_to_buyer_cents(seller_cents: int) -> int:
-        seller_cents = max(1, int(seller_cents))
-        valve_fee = max(1, int(math.floor(seller_cents * 0.05)))
-        cs2_fee = max(1, int(math.floor(seller_cents * 0.10)))
-        return seller_cents + valve_fee + cs2_fee
+    # Steam CN wallet (currency=23) enforces wallet_fee_minimum = 7 fen (¥0.07)
+    # per fee component (Steam 5% + CS2 10%), matching QueryUserBillingInfo.
+    DEFAULT_FEE_MINIMUM_CENTS: int = 7
+    DEFAULT_STEAM_FEE_RATE: float = 0.05
+    DEFAULT_PUBLISHER_FEE_RATE: float = 0.10
+    DEFAULT_CURRENCY_INCREMENT_CENTS: int = 1
 
     @classmethod
-    def buyer_to_seller_cents(cls, target_buyer_cents: int) -> Tuple[int, int]:
-        target_buyer_cents = max(3, int(target_buyer_cents))
-        est_seller = max(1, int(target_buyer_cents / 1.15) - 2)
-        best_seller = est_seller
-        best_buyer = cls.seller_to_buyer_cents(est_seller)
+    def get_fee_config(cls) -> Dict[str, Any]:
+        return {
+            "feeMinCents": int(cls.DEFAULT_FEE_MINIMUM_CENTS),
+            "steamFeeRate": float(cls.DEFAULT_STEAM_FEE_RATE),
+            "publisherFeeRate": float(cls.DEFAULT_PUBLISHER_FEE_RATE),
+            "currencyIncrementCents": int(cls.DEFAULT_CURRENCY_INCREMENT_CENTS),
+        }
 
-        for cand in range(est_seller, est_seller + 10):
-            b_cents = cls.seller_to_buyer_cents(cand)
-            if b_cents <= target_buyer_cents:
-                best_seller = cand
-                best_buyer = b_cents
+    @classmethod
+    def configure_from_wallet_info(cls, wallet_info: Optional[Dict[str, Any]]) -> None:
+        if not isinstance(wallet_info, dict):
+            return
+        try:
+            raw_min = int(
+                wallet_info.get("wallet_fee_minimum")
+                or wallet_info.get("wallet_market_minimum")
+                or 0
+            )
+            if raw_min >= 1:
+                cls.DEFAULT_FEE_MINIMUM_CENTS = raw_min
+        except (TypeError, ValueError):
+            pass
+        try:
+            raw_inc = int(wallet_info.get("wallet_currency_increment") or 0)
+            if raw_inc >= 1:
+                cls.DEFAULT_CURRENCY_INCREMENT_CENTS = raw_inc
+        except (TypeError, ValueError):
+            pass
+        try:
+            raw_steam = float(wallet_info.get("wallet_fee_percent") or 0.0)
+            if 0.0 < raw_steam < 1.0:
+                cls.DEFAULT_STEAM_FEE_RATE = raw_steam
+        except (TypeError, ValueError):
+            pass
+        try:
+            raw_pub = float(
+                wallet_info.get("wallet_publisher_fee_percent_default") or 0.0
+            )
+            if 0.0 < raw_pub < 1.0:
+                cls.DEFAULT_PUBLISHER_FEE_RATE = raw_pub
+        except (TypeError, ValueError):
+            pass
+
+    @classmethod
+    def seller_to_buyer_cents(
+        cls, seller_cents: int, fee_min_cents: Optional[int] = None
+    ) -> int:
+        floor_c = max(
+            1,
+            int(
+                cls.DEFAULT_FEE_MINIMUM_CENTS
+                if fee_min_cents is None
+                else fee_min_cents
+            ),
+        )
+        inc = max(1, int(cls.DEFAULT_CURRENCY_INCREMENT_CENTS))
+        base = max(floor_c, int(seller_cents))
+        if inc > 1:
+            base = int(math.ceil(base / inc)) * inc
+        valve_fee = max(floor_c, int(math.floor(base * cls.DEFAULT_STEAM_FEE_RATE)))
+        cs2_fee = max(floor_c, int(math.floor(base * cls.DEFAULT_PUBLISHER_FEE_RATE)))
+        if inc > 1:
+            valve_fee = max(floor_c, int(math.floor(valve_fee / inc + 0.5)) * inc)
+            cs2_fee = max(floor_c, int(math.floor(cs2_fee / inc + 0.5)) * inc)
+        return base + valve_fee + cs2_fee
+
+    @classmethod
+    def min_buyer_cents(cls, fee_min_cents: Optional[int] = None) -> int:
+        floor_c = max(1, int(cls.DEFAULT_FEE_MINIMUM_CENTS if fee_min_cents is None else fee_min_cents))
+        return cls.seller_to_buyer_cents(floor_c, fee_min_cents=floor_c)
+
+    @classmethod
+    def min_buyer_cny(cls, fee_min_cents: Optional[int] = None) -> float:
+        return cls.min_buyer_cents(fee_min_cents) / 100.0
+
+    @classmethod
+    def buyer_to_seller_cents(
+        cls, target_buyer_cents: int, fee_min_cents: Optional[int] = None
+    ) -> Tuple[int, int]:
+        floor_c = max(
+            1,
+            int(
+                cls.DEFAULT_FEE_MINIMUM_CENTS
+                if fee_min_cents is None
+                else fee_min_cents
+            ),
+        )
+        target_buyer_cents = max(1, int(target_buyer_cents))
+        min_buyer = cls.seller_to_buyer_cents(floor_c, fee_min_cents=floor_c)
+        if target_buyer_cents <= min_buyer:
+            inc = max(1, int(cls.DEFAULT_CURRENCY_INCREMENT_CENTS))
+            min_seller = int(math.ceil(floor_c / inc)) * inc if inc > 1 else floor_c
+            return min_seller, min_buyer
+
+        lo = floor_c
+        hi = max(floor_c, target_buyer_cents - 2 * floor_c)
+        best_seller = floor_c
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            b = cls.seller_to_buyer_cents(mid, fee_min_cents=floor_c)
+            if b <= target_buyer_cents:
+                best_seller = mid
+                lo = mid + 1
             else:
-                break
-        return best_seller, best_buyer
+                hi = mid - 1
+        return best_seller, cls.seller_to_buyer_cents(
+            best_seller, fee_min_cents=floor_c
+        )
 
     @classmethod
-    def buyer_yuan_to_seller(cls, buyer_yuan: float) -> Tuple[int, float, float]:
-        target_cents = max(3, int(round(buyer_yuan * 100)))
-        seller_cents, actual_buyer_cents = cls.buyer_to_seller_cents(target_cents)
+    def buyer_yuan_to_seller(
+        cls, buyer_yuan: float, fee_min_cents: Optional[int] = None
+    ) -> Tuple[int, float, float]:
+        target_cents = max(1, int(round(float(buyer_yuan) * 100)))
+        seller_cents, actual_buyer_cents = cls.buyer_to_seller_cents(
+            target_cents, fee_min_cents=fee_min_cents
+        )
         return seller_cents, seller_cents / 100.0, actual_buyer_cents / 100.0
 
 

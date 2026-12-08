@@ -10,13 +10,78 @@ self-use memory), `listed_assets.json`, and `inventory_cache.json` (v1.7
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
+import tempfile
+import threading
 import time
 import urllib.parse
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from src.models import AppConfig, InventoryGroup, ItemValuation
+from src.models import (
+    AppConfig,
+    InventoryGroup,
+    ItemValuation,
+    PricePoint,
+    history_to_cache_rows,
+)
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: Dict[str, threading.RLock] = {}
+
+
+def _get_path_lock(path: str) -> threading.RLock:
+    key = os.path.abspath(str(path or "default.json"))
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+def _atomic_write_json(
+    path: str,
+    payload: Any,
+    *,
+    indent: Optional[int] = 2,
+    separators: Optional[Tuple[str, str]] = None,
+) -> None:
+    if not path:
+        return
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    lock = _get_path_lock(abs_path)
+    with lock:
+        tmp_path = ""
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=parent,
+                prefix=os.path.basename(abs_path) + ".",
+                suffix=".tmp",
+                delete=False,
+            ) as tf:
+                tmp_path = tf.name
+                json.dump(
+                    payload,
+                    tf,
+                    ensure_ascii=False,
+                    indent=indent,
+                    separators=separators,
+                )
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.replace(tmp_path, abs_path)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
 
 class PersistenceManager:
     @staticmethod
@@ -44,25 +109,44 @@ class PersistenceManager:
                 cid = raw.split("||")[0].strip()
                 if cid.isdigit() and len(cid) == 17:
                     cfg.steam_id = cid
+        if isinstance(getattr(cfg, "enabled_app_ids", None), (list, tuple, set)):
+            normalized_apps: List[int] = []
+            for item in cfg.enabled_app_ids:
+                try:
+                    val = int(item)
+                except (TypeError, ValueError):
+                    continue
+                if val > 0 and val not in normalized_apps:
+                    normalized_apps.append(val)
+            cfg.enabled_app_ids = normalized_apps or [730, 570]
+        else:
+            cfg.enabled_app_ids = [730, 570]
         return cfg
 
     @staticmethod
-    def save_config(cfg: AppConfig, include_secrets: bool = True) -> None:
+    def save_config(cfg: AppConfig, include_secrets: Optional[bool] = None) -> None:
         """Persist config.json.
 
-        `include_secrets=False` keeps the in-memory cookies intact for the
-        current session but writes blank cookie fields to disk, so a user who
-        turns off "记住登录" does not leave credentials behind.
+        `include_secrets=False` (or `cfg.remember_login=False`) keeps the
+        in-memory cookies intact for the current session but writes blank
+        cookie fields to disk, so turning off "记住登录" never leaves
+        credentials behind.
         """
+        write_secrets = (
+            bool(cfg.remember_login)
+            if include_secrets is None
+            else (bool(include_secrets) and bool(cfg.remember_login))
+        )
         data = {
             "steam_id": cfg.steam_id,
-            "session_id": cfg.session_id if include_secrets else "",
-            "steam_login_secure": cfg.steam_login_secure if include_secrets else "",
+            "enabled_app_ids": cfg.get_enabled_app_ids(),
+            "session_id": cfg.session_id if write_secrets else "",
+            "steam_login_secure": cfg.steam_login_secure if write_secrets else "",
             "remember_login": cfg.remember_login,
-            "login_session_saved_at": cfg.login_session_saved_at if include_secrets else "",
+            "login_session_saved_at": cfg.login_session_saved_at if write_secrets else "",
             "proxy_url": cfg.proxy_url,
-            "buff_session": cfg.buff_session if include_secrets else "",
-            "buff_device_id": cfg.buff_device_id if include_secrets else "",
+            "buff_session": cfg.buff_session if write_secrets else "",
+            "buff_device_id": cfg.buff_device_id if write_secrets else "",
             "strategy": cfg.strategy,
             "target_sell_by_date": getattr(cfg, "target_sell_by_date", ""),
             "deadline_urgent_hours": getattr(cfg, "deadline_urgent_hours", 36.0),
@@ -77,8 +161,7 @@ class PersistenceManager:
             "steamdt_api_key": cfg.steamdt_api_key,
             "csqaq_api_token": cfg.csqaq_api_token,
         }
-        with open(cfg.config_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        _atomic_write_json(cfg.config_file, data)
 
     # ------------------------------------------------------------------
     # Self-use memory (schema v3)
@@ -88,25 +171,106 @@ class PersistenceManager:
     # exactly once more (buy costs are preserved and the cleared names are
     # archived under `legacy_cleared_hashes` for reference).
     EXCLUSION_SCHEMA_VERSION = 3
+    last_exclusion_load_error: str = ""
 
-    @staticmethod
-    def _read_exclusion_file(path: str) -> Dict[str, Any]:
+    @classmethod
+    def _read_exclusion_state(cls, path: str) -> Tuple[Dict[str, Any], bool]:
+        """Return `(parsed_dict, is_corrupted)`. Never clobbers an unreadable file."""
         if not path or not os.path.exists(path):
-            return {}
+            cls.last_exclusion_load_error = ""
+            return {}, False
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
+            if not isinstance(data, dict):
+                cls.last_exclusion_load_error = f"{path} 格式异常（非 JSON 对象）"
+                return {}, True
+            cls.last_exclusion_load_error = ""
+            return data, False
+        except Exception as exc:
+            cls.last_exclusion_load_error = f"读取自用记忆失败 ({path}): {exc}"
+            return {}, True
+
+    @staticmethod
+    def _read_exclusion_file(path: str) -> Dict[str, Any]:
+        data, _corrupted = PersistenceManager._read_exclusion_state(path)
+        return data
+
+    @classmethod
+    def _migrate_exclusion_dict(cls, data: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+        """Apply one-time v2->v3 cleanup while preserving costs, dates & archives."""
+        if not data:
+            return {
+                "schema_version": cls.EXCLUSION_SCHEMA_VERSION,
+                "user_excluded_hashes": [],
+                "user_excluded_asset_ids": [],
+                "buy_costs": {},
+                "sell_by_dates": {},
+                "legacy_cleared_hashes": [],
+            }, False
+        try:
+            schema = int(data.get("schema_version") or 0)
+        except (TypeError, ValueError):
+            schema = 0
+
+        costs: Dict[str, float] = {}
+        for k, v in (data.get("buy_costs") or {}).items():
+            try:
+                fv = float(v or 0)
+                if fv > 0:
+                    costs[str(k)] = round(fv, 2)
+            except (TypeError, ValueError):
+                continue
+
+        dates: Dict[str, str] = {}
+        for k, v in (data.get("sell_by_dates") or {}).items():
+            s = str(v or "").strip()
+            if s:
+                dates[str(k)] = s
+
+        existing_cleared = [
+            str(x) for x in (data.get("legacy_cleared_hashes") or []) if str(x)
+        ]
+
+        if schema < cls.EXCLUSION_SCHEMA_VERSION:
+            legacy = [
+                str(x)
+                for x in (
+                    data.get("user_excluded_hashes") or data.get("excluded") or []
+                )
+                if str(x)
+            ]
+            return {
+                "schema_version": cls.EXCLUSION_SCHEMA_VERSION,
+                "user_excluded_hashes": [],
+                "user_excluded_asset_ids": [],
+                "buy_costs": costs,
+                "sell_by_dates": dates,
+                "legacy_cleared_hashes": sorted(set(existing_cleared + legacy)),
+            }, True
+
+        return {
+            "schema_version": cls.EXCLUSION_SCHEMA_VERSION,
+            "user_excluded_hashes": sorted(
+                {str(x) for x in (data.get("user_excluded_hashes") or []) if str(x).strip()}
+            ),
+            "user_excluded_asset_ids": sorted(
+                {str(a) for a in (data.get("user_excluded_asset_ids") or []) if str(a).strip()}
+            ),
+            "buy_costs": costs,
+            "sell_by_dates": dates,
+            "legacy_cleared_hashes": sorted(set(existing_cleared)),
+        }, False
 
     @staticmethod
     def _write_exclusion_file(path: str, data: Dict[str, Any]) -> None:
         payload = {
             "schema_version": PersistenceManager.EXCLUSION_SCHEMA_VERSION,
-            "user_excluded_hashes": sorted(set(data.get("user_excluded_hashes") or [])),
+            "user_excluded_hashes": sorted(
+                {str(x) for x in (data.get("user_excluded_hashes") or []) if str(x).strip()}
+            ),
             "user_excluded_asset_ids": sorted(
-                set(str(a) for a in (data.get("user_excluded_asset_ids") or []))
+                {str(a) for a in (data.get("user_excluded_asset_ids") or []) if str(a).strip()}
             ),
             "buy_costs": {
                 str(k): round(float(v), 2)
@@ -122,49 +286,55 @@ class PersistenceManager:
         cleared = [str(x) for x in (data.get("legacy_cleared_hashes") or []) if str(x)]
         if cleared:
             payload["legacy_cleared_hashes"] = sorted(set(cleared))
-        tmp = f"{path}.tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, path)
-        except Exception:
-            try:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-            except Exception:
-                pass
+        _atomic_write_json(path, payload)
 
     @staticmethod
     def set_item_self_use(
         hash_name: str, excluded: bool, path: str = "excluded_items.json"
-    ) -> None:
-        """Persist one explicit user toggle; never touches other entries."""
+    ) -> bool:
+        """Persist one explicit user toggle; returns False if persistence failed."""
         name = str(hash_name or "").strip()
         if not name:
-            return
-        data = PersistenceManager._read_exclusion_file(path)
-        try:
-            schema = int(data.get("schema_version") or 0)
-        except (TypeError, ValueError):
-            schema = 0
-        hashes = set(data.get("user_excluded_hashes") or [])
-        if schema < PersistenceManager.EXCLUSION_SCHEMA_VERSION:
-            # Legacy file: the old `excluded` list was program-generated and
-            # must not survive the migration.
-            hashes = set()
-        if excluded:
-            hashes.add(name)
-        else:
-            hashes.discard(name)
-        PersistenceManager._write_exclusion_file(
-            path,
-            {
-                "user_excluded_hashes": hashes,
-                "user_excluded_asset_ids": data.get("user_excluded_asset_ids") or [],
-                "buy_costs": data.get("buy_costs") or {},
-                "sell_by_dates": data.get("sell_by_dates") or {},
-            },
-        )
+            return False
+        with _get_path_lock(path):
+            raw, corrupted = PersistenceManager._read_exclusion_state(path)
+            if corrupted:
+                return False
+            state, _ = PersistenceManager._migrate_exclusion_dict(raw)
+            hashes = set(state["user_excluded_hashes"])
+            if excluded:
+                hashes.add(name)
+            else:
+                hashes.discard(name)
+            state["user_excluded_hashes"] = sorted(hashes)
+            try:
+                PersistenceManager._write_exclusion_file(path, state)
+                return True
+            except Exception as exc:
+                PersistenceManager.last_exclusion_load_error = (
+                    f"写入自用记忆失败 ({path}): {exc}"
+                )
+                return False
+
+    @staticmethod
+    def clear_buy_cost(hash_name: str, path: str = "excluded_items.json") -> bool:
+        """Explicitly remove a user's saved buy cost for `hash_name`."""
+        name = str(hash_name or "").strip()
+        if not name:
+            return False
+        with _get_path_lock(path):
+            raw, corrupted = PersistenceManager._read_exclusion_state(path)
+            if corrupted:
+                return False
+            state, _ = PersistenceManager._migrate_exclusion_dict(raw)
+            costs = dict(state["buy_costs"])
+            costs.pop(name, None)
+            state["buy_costs"] = costs
+            try:
+                PersistenceManager._write_exclusion_file(path, state)
+                return True
+            except Exception:
+                return False
 
     @staticmethod
     def save_buy_costs(
@@ -173,23 +343,23 @@ class PersistenceManager:
         """Persist purchase costs only; the self-use memory is left untouched."""
         if not costs:
             return
-        data = PersistenceManager._read_exclusion_file(path)
-        merged = dict(data.get("buy_costs") or {})
-        for k, v in costs.items():
+        with _get_path_lock(path):
+            raw, corrupted = PersistenceManager._read_exclusion_state(path)
+            if corrupted:
+                return
+            state, _ = PersistenceManager._migrate_exclusion_dict(raw)
+            merged = dict(state["buy_costs"])
+            for k, v in costs.items():
+                try:
+                    if float(v or 0) > 0:
+                        merged[str(k)] = round(float(v), 2)
+                except (TypeError, ValueError):
+                    continue
+            state["buy_costs"] = merged
             try:
-                if float(v or 0) > 0:
-                    merged[str(k)] = round(float(v), 2)
-            except (TypeError, ValueError):
-                continue
-        PersistenceManager._write_exclusion_file(
-            path,
-            {
-                "user_excluded_hashes": data.get("user_excluded_hashes") or [],
-                "user_excluded_asset_ids": data.get("user_excluded_asset_ids") or [],
-                "buy_costs": merged,
-                "sell_by_dates": data.get("sell_by_dates") or {},
-            },
-        )
+                PersistenceManager._write_exclusion_file(path, state)
+            except Exception:
+                pass
 
     @staticmethod
     def load_sell_by_dates(path: str = "excluded_items.json") -> Dict[str, str]:
@@ -208,22 +378,22 @@ class PersistenceManager:
         name = str(hash_name or "").strip()
         if not name:
             return
-        data = PersistenceManager._read_exclusion_file(path)
-        dates = dict(data.get("sell_by_dates") or {})
-        clean_date = str(sell_by_date or "").strip()
-        if clean_date:
-            dates[name] = clean_date
-        else:
-            dates.pop(name, None)
-        PersistenceManager._write_exclusion_file(
-            path,
-            {
-                "user_excluded_hashes": data.get("user_excluded_hashes") or [],
-                "user_excluded_asset_ids": data.get("user_excluded_asset_ids") or [],
-                "buy_costs": data.get("buy_costs") or {},
-                "sell_by_dates": dates,
-            },
-        )
+        with _get_path_lock(path):
+            raw, corrupted = PersistenceManager._read_exclusion_state(path)
+            if corrupted:
+                return
+            state, _ = PersistenceManager._migrate_exclusion_dict(raw)
+            dates = dict(state["sell_by_dates"])
+            clean_date = str(sell_by_date or "").strip()
+            if clean_date:
+                dates[name] = clean_date
+            else:
+                dates.pop(name, None)
+            state["sell_by_dates"] = dates
+            try:
+                PersistenceManager._write_exclusion_file(path, state)
+            except Exception:
+                pass
 
     @staticmethod
     def load_user_item_prefs(path: str = "excluded_items.json") -> Tuple[set, Dict[str, float]]:
@@ -232,79 +402,44 @@ class PersistenceManager:
 
     @staticmethod
     def load_tri_state_prefs(path: str = "excluded_items.json") -> Tuple[set, set, Dict[str, float]]:
-        """Return `(user_excluded_hashes, empty_legacy_included, buy_costs)`.
-
-        v1.6 wrote every unseen weapon skin into `excluded`, so a user who had
-        never touched the toggle ended up with all play skins locked as
-        "自用保留".  Schema v2 files are migrated on read: the program-generated
-        legacy list is discarded, `buy_costs` is preserved, and the file is
-        rewritten with an empty memory so every item is sellable until the
-        user toggles it back to self-use.
-        """
-        data = PersistenceManager._read_exclusion_file(path)
-        if not data:
-            return set(), set(), {}
-        costs: Dict[str, float] = {}
-        for k, v in (data.get("buy_costs") or {}).items():
-            try:
-                costs[str(k)] = float(v)
-            except (TypeError, ValueError):
-                continue
-        try:
-            schema = int(data.get("schema_version") or 0)
-        except (TypeError, ValueError):
-            schema = 0
-        if schema < PersistenceManager.EXCLUSION_SCHEMA_VERSION:
-            # One-time cleanup of the pre-v1.9 program-generated list.
-            legacy = [
-                str(x)
-                for x in (
-                    data.get("user_excluded_hashes") or data.get("excluded") or []
-                )
-                if str(x)
-            ]
-            PersistenceManager._write_exclusion_file(
-                path,
-                {
-                    "user_excluded_hashes": [],
-                    "user_excluded_asset_ids": [],
-                    "buy_costs": costs,
-                    "legacy_cleared_hashes": legacy,
-                },
-            )
-            return set(), set(), costs
-        excluded = {
-            str(name)
-            for name in (data.get("user_excluded_hashes") or [])
-            if str(name).strip()
-        }
-        return excluded, set(), costs
+        """Return `(user_excluded_hashes, empty_legacy_included, buy_costs)`."""
+        with _get_path_lock(path):
+            raw, corrupted = PersistenceManager._read_exclusion_state(path)
+            if corrupted or not raw:
+                return set(), set(), {}
+            state, migrated = PersistenceManager._migrate_exclusion_dict(raw)
+            if migrated:
+                PersistenceManager._write_exclusion_file(path, state)
+            return set(state["user_excluded_hashes"]), set(), dict(state["buy_costs"])
 
     @staticmethod
     def save_user_item_prefs(
         valuations: List[ItemValuation], path: str = "excluded_items.json"
     ) -> None:
-        """Legacy facade (Tkinter UI / old tests): persist toggles + costs.
-
-        New code must call `set_item_self_use()` and `save_buy_costs()`
-        separately, so a background inventory pull can never rewrite the
-        user's self-use memory.
-        """
+        """Legacy facade (Tkinter UI / old tests): persist toggles + costs."""
         if not valuations:
             return
-        excluded = [
-            v.group.market_hash_name
-            for v in valuations
-            if v.group.excluded_self_use
-        ]
-        costs = {
-            v.group.market_hash_name: round(v.group.unit_buy_cost_cny, 2)
-            for v in valuations
-            if v.group.unit_buy_cost_cny > 0
-        }
-        PersistenceManager._write_exclusion_file(
-            path, {"user_excluded_hashes": excluded, "buy_costs": costs}
-        )
+        with _get_path_lock(path):
+            raw, corrupted = PersistenceManager._read_exclusion_state(path)
+            if corrupted:
+                return
+            state, _ = PersistenceManager._migrate_exclusion_dict(raw)
+            hashes = set(state["user_excluded_hashes"])
+            costs = dict(state["buy_costs"])
+            for v in valuations:
+                h = v.group.market_hash_name
+                if v.group.excluded_self_use:
+                    hashes.add(h)
+                else:
+                    hashes.discard(h)
+                if v.group.unit_buy_cost_cny > 0:
+                    costs[h] = round(v.group.unit_buy_cost_cny, 2)
+            state["user_excluded_hashes"] = sorted(hashes)
+            state["buy_costs"] = costs
+            try:
+                PersistenceManager._write_exclusion_file(path, state)
+            except Exception:
+                pass
 
 
 class InventorySnapshotCache:
@@ -320,70 +455,87 @@ class InventorySnapshotCache:
     SCHEMA_VERSION = 1
 
     def __init__(self, path: str = "inventory_cache.json", steam_id: str = ""):
+        self._lock = threading.RLock()
         self.path = path
         self.steam_id = str(steam_id or "")
         self.updated_at: float = 0.0
         self.asset_index: Dict[str, Dict[str, Any]] = {}
         self.valuations: Dict[str, Dict[str, Any]] = {}
+        # v2.5 (Scheme C): persisted active-market-listings snapshot so a
+        # QueryMyListings 429 shows the last known listings instead of 0.
+        self.active_listings: List[Dict[str, Any]] = []
+        self.active_listings_updated_at: float = 0.0
         self.load()
 
     # -- persistence ---------------------------------------------------
     def load(self) -> bool:
-        if not self.path or not os.path.exists(self.path):
-            return False
-        try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            return False
-        if not isinstance(data, dict):
-            return False
-        cached_id = str(data.get("steam_id") or "")
-        if cached_id and self.steam_id and cached_id != self.steam_id:
-            # Never mix two accounts' inventories.
-            self.asset_index = {}
-            self.valuations = {}
-            self.updated_at = 0.0
-            return False
-        if not self.steam_id and cached_id:
-            self.steam_id = cached_id
-        raw_index = data.get("asset_index")
-        if isinstance(raw_index, dict):
-            self.asset_index = {
-                str(k): {
-                    "hash_name": str((v or {}).get("hash_name") or ""),
-                    "marketable": int((v or {}).get("marketable") or 0),
+        with self._lock:
+            if not self.path or not os.path.exists(self.path):
+                return False
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                return False
+            if not isinstance(data, dict):
+                return False
+            cached_id = str(data.get("steam_id") or "")
+            if cached_id and self.steam_id and cached_id != self.steam_id:
+                # Never mix two accounts' inventories or active listings.
+                self.asset_index = {}
+                self.valuations = {}
+                self.active_listings = []
+                self.updated_at = 0.0
+                self.active_listings_updated_at = 0.0
+                return False
+            if not self.steam_id and cached_id:
+                self.steam_id = cached_id
+            raw_index = data.get("asset_index")
+            if isinstance(raw_index, dict):
+                self.asset_index = {
+                    str(k): {
+                        "hash_name": str((v or {}).get("hash_name") or ""),
+                        "marketable": int((v or {}).get("marketable") or 0),
+                    }
+                    for k, v in raw_index.items()
                 }
-                for k, v in raw_index.items()
-            }
-        raw_vals = data.get("valuations_by_hash")
-        if isinstance(raw_vals, dict):
-            self.valuations = {
-                str(k): v for k, v in raw_vals.items() if isinstance(v, dict)
-            }
-        try:
-            self.updated_at = float(data.get("updated_at") or 0.0)
-        except (TypeError, ValueError):
-            self.updated_at = 0.0
-        return bool(self.valuations or self.asset_index)
+            raw_vals = data.get("valuations_by_hash")
+            if isinstance(raw_vals, dict):
+                self.valuations = {
+                    str(k): v for k, v in raw_vals.items() if isinstance(v, dict)
+                }
+            try:
+                self.updated_at = float(data.get("updated_at") or 0.0)
+            except (TypeError, ValueError):
+                self.updated_at = 0.0
+            raw_listings = data.get("active_listings_snapshot")
+            if isinstance(raw_listings, list):
+                self.active_listings = [
+                    dict(x) for x in raw_listings if isinstance(x, dict)
+                ]
+            try:
+                self.active_listings_updated_at = float(
+                    data.get("active_listings_updated_at") or 0.0
+                )
+            except (TypeError, ValueError):
+                self.active_listings_updated_at = 0.0
+            return bool(self.valuations or self.asset_index)
 
     def save(self) -> None:
-        payload = {
-            "schema_version": self.SCHEMA_VERSION,
-            "steam_id": self.steam_id,
-            "updated_at": float(self.updated_at or time.time()),
-            "asset_index": self.asset_index,
-            "valuations_by_hash": self.valuations,
-        }
-        tmp = f"{self.path}.tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
-            os.replace(tmp, self.path)
-        except Exception:
+        with self._lock:
+            payload = {
+                "schema_version": self.SCHEMA_VERSION,
+                "steam_id": self.steam_id,
+                "updated_at": float(self.updated_at or time.time()),
+                "asset_index": self.asset_index,
+                "valuations_by_hash": self.valuations,
+                "active_listings_snapshot": self.active_listings,
+                "active_listings_updated_at": float(self.active_listings_updated_at or 0.0),
+            }
             try:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
+                _atomic_write_json(
+                    self.path, payload, indent=None, separators=(",", ":")
+                )
             except Exception:
                 pass
 
@@ -397,9 +549,30 @@ class InventorySnapshotCache:
         return bool(self.valuations) and (not self.steam_id or self.steam_id == sid)
 
     def reset(self) -> None:
-        self.asset_index = {}
-        self.valuations = {}
-        self.updated_at = 0.0
+        with self._lock:
+            self.asset_index = {}
+            self.valuations = {}
+            self.active_listings = []
+            self.updated_at = 0.0
+            self.active_listings_updated_at = 0.0
+
+    def save_active_listings(self, listings: List[Any]) -> None:
+        """v2.5 (Scheme C): persist the last known active listings snapshot."""
+        with self._lock:
+            serialized: List[Dict[str, Any]] = []
+            for item in listings or []:
+                if hasattr(item, "to_cache_dict"):
+                    serialized.append(item.to_cache_dict())
+                elif isinstance(item, dict):
+                    serialized.append(dict(item))
+            self.active_listings = serialized
+            self.active_listings_updated_at = time.time()
+            self.save()
+
+    def active_listings_are_fresh(self, ttl_sec: float = 600.0) -> bool:
+        if self.active_listings_updated_at <= 0:
+            return False
+        return (time.time() - self.active_listings_updated_at) <= float(ttl_sec)
 
     # -- diff engine ---------------------------------------------------
     @staticmethod
@@ -440,6 +613,17 @@ class InventorySnapshotCache:
         new_hash_names = sorted(
             {g.market_hash_name for g in groups if g.market_hash_name not in self.valuations}
         )
+        stale_currency_hash_names = sorted(
+            {
+                g.market_hash_name
+                for g in groups
+                if g.market_hash_name in self.valuations
+                and (
+                    self.valuations[g.market_hash_name].get("currency_verified") is not True
+                    or int(self.valuations[g.market_hash_name].get("currency") or 0) != 23
+                )
+            }
+        )
         cached_hashes = sum(1 for g in groups if g.market_hash_name in self.valuations)
         return {
             "addedAssetIds": added_ids,
@@ -448,6 +632,7 @@ class InventorySnapshotCache:
             "addedHashes": added_hashes,
             "removedHashes": removed_hashes,
             "newHashNames": new_hash_names,
+            "staleCurrencyHashNames": stale_currency_hash_names,
             "addedCount": len(added_ids),
             "removedCount": len(removed_ids),
             "unfrozenCount": len(unfrozen_ids),
@@ -519,27 +704,149 @@ class InventorySnapshotCache:
             reverse=True,
         )
 
-    def history_is_fresh(self, hash_name: str, ttl_sec: float) -> bool:
+    def history_fetched_at(self, hash_name: str) -> float:
+        """v2.6: wall-clock of the last successful 30-day curve fetch."""
+        data = self.valuations.get(hash_name) or {}
+        try:
+            return float(data.get("history_fetched_at") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def history_is_fresh(
+        self, hash_name: str, ttl_sec: float, stale_tail_sec: float = 86400.0
+    ) -> bool:
+        """v2.6: freshness of the CURVE, not of the valuation.
+
+        `cached_at` is rewritten by every `evaluate_item()` call, so using it
+        here made the reuse window self-renewing: any refresh cadence shorter
+        than the TTL froze the curve forever (the "stuck at 12-04" bug).
+        """
         data = self.valuations.get(hash_name)
         if not data:
             return False
-        try:
-            cached_at = float(data.get("cached_at") or 0.0)
-        except (TypeError, ValueError):
+        fetched_at = self.history_fetched_at(hash_name)
+        if fetched_at <= 0:
+            # Legacy cache without the field, or a fetch that never succeeded.
             return False
-        return cached_at > 0 and (time.time() - cached_at) <= float(ttl_sec)
+        if (time.time() - fetched_at) > float(ttl_sec):
+            return False
+        # Scheme B fallback: a curve whose newest print lags > 24h is stale
+        # even inside the TTL.  Only applied when the curve has enough points
+        # to be trustworthy, so genuinely illiquid items don't punch through
+        # the reuse window on every single refresh.
+        history = ((data.get("metrics") or {}).get("history")) or []
+        if len(history) >= 24:
+            try:
+                last_ts = dt.datetime.strptime(
+                    str(history[-1].get("ts")), "%Y-%m-%d %H:%M:%S"
+                )
+            except (TypeError, ValueError, AttributeError):
+                return True
+            lag = (dt.datetime.utcnow() - last_ts).total_seconds()
+            if lag > float(stale_tail_sec):
+                return False
+        return True
+
+    def record_history(self, hash_name: str, history: List[PricePoint]) -> bool:
+        """v2.6: persist ONLY this item's freshly fetched curve + fetch time.
+
+        Used by the market explorer / active-listing paths so a real fetch is
+        not thrown away.  Never touches another `market_hash_name` entry.
+        """
+        if not history or len(history) < 2:
+            return False
+        with self._lock:
+            entry = self.valuations.get(hash_name)
+            if not isinstance(entry, dict):
+                return False
+            metrics = entry.get("metrics")
+            if not isinstance(metrics, dict):
+                metrics = {}
+                entry["metrics"] = metrics
+            metrics["history"] = history_to_cache_rows(history)
+            entry["history_fetched_at"] = time.time()
+            self.updated_at = time.time()
+            self.save()
+            return True
 
     def sync_from_valuations(self, valuations: List[ItemValuation]) -> None:
         """Rebuild the snapshot from the current valuations and write it."""
-        valuations_by_hash: Dict[str, Dict[str, Any]] = {}
-        asset_index: Dict[str, Dict[str, Any]] = {}
-        for v in valuations:
-            g = v.group
-            entry = v.to_cache_dict()
+        with self._lock:
+            valuations_by_hash: Dict[str, Dict[str, Any]] = {}
+            asset_index: Dict[str, Dict[str, Any]] = {}
+            for v in valuations:
+                g = v.group
+                entry = v.to_cache_dict()
+                prev_cached_at = float(
+                    getattr(v, "cached_at", 0.0)
+                    or (self.valuations.get(g.market_hash_name) or {}).get("cached_at")
+                    or 0.0
+                )
+                if prev_cached_at > 0:
+                    entry["cached_at"] = prev_cached_at
+                # v2.6: a re-valuation (Tier-2 pricing, cost/deadline edits)
+                # must not erase the real curve-fetch timestamp.
+                if float(entry.get("history_fetched_at") or 0.0) <= 0:
+                    prev_fetched = float(
+                        (self.valuations.get(g.market_hash_name) or {}).get(
+                            "history_fetched_at"
+                        )
+                        or 0.0
+                    )
+                    if prev_fetched > 0:
+                        entry["history_fetched_at"] = prev_fetched
+                entry.update(
+                    {
+                        "app_id": int(g.app_id),
+                        "context_id": int(g.context_id),
+                        "currency": 23,
+                        "currency_verified": True,
+                        "assets": [str(a) for a in g.asset_ids],
+                        "cooldown_assets": [str(a) for a in g.cooldown_asset_ids],
+                        "trade_protected_assets": [
+                            str(a) for a in g.trade_protected_asset_ids
+                        ],
+                    }
+                )
+                valuations_by_hash[g.market_hash_name] = entry
+                for aid in g.asset_ids:
+                    asset_index[str(aid)] = {
+                        "hash_name": g.market_hash_name,
+                        "marketable": 1,
+                    }
+                for aid in g.cooldown_asset_ids:
+                    asset_index[str(aid)] = {
+                        "hash_name": g.market_hash_name,
+                        "marketable": 0,
+                    }
+            self.valuations = valuations_by_hash
+            self.asset_index = asset_index
+            self.updated_at = time.time()
+            self.save()
+
+    def upsert_valuation(self, valuation: ItemValuation) -> None:
+        """Persist ONE freshly priced item immediately (v1.8)."""
+        if valuation is None:
+            return
+        with self._lock:
+            g = valuation.group
+            hash_name = g.market_hash_name
+            entry = valuation.to_cache_dict()
+            # v2.6: keep the previous curve-fetch time when this valuation was
+            # built from a cached (not freshly fetched) history.
+            if float(entry.get("history_fetched_at") or 0.0) <= 0:
+                prev_fetched = float(
+                    (self.valuations.get(hash_name) or {}).get("history_fetched_at")
+                    or 0.0
+                )
+                if prev_fetched > 0:
+                    entry["history_fetched_at"] = prev_fetched
             entry.update(
                 {
                     "app_id": int(g.app_id),
                     "context_id": int(g.context_id),
+                    "currency": 23,
+                    "currency_verified": True,
                     "assets": [str(a) for a in g.asset_ids],
                     "cooldown_assets": [str(a) for a in g.cooldown_asset_ids],
                     "trade_protected_assets": [
@@ -547,59 +854,19 @@ class InventorySnapshotCache:
                     ],
                 }
             )
-            valuations_by_hash[g.market_hash_name] = entry
+            self.valuations[hash_name] = entry
+            for aid in [
+                aid
+                for aid, meta in self.asset_index.items()
+                if (meta or {}).get("hash_name") == hash_name
+            ]:
+                self.asset_index.pop(aid, None)
             for aid in g.asset_ids:
-                asset_index[str(aid)] = {
-                    "hash_name": g.market_hash_name,
-                    "marketable": 1,
-                }
+                self.asset_index[str(aid)] = {"hash_name": hash_name, "marketable": 1}
             for aid in g.cooldown_asset_ids:
-                asset_index[str(aid)] = {
-                    "hash_name": g.market_hash_name,
-                    "marketable": 0,
-                }
-        self.valuations = valuations_by_hash
-        self.asset_index = asset_index
-        self.updated_at = time.time()
-        self.save()
-
-    def upsert_valuation(self, valuation: ItemValuation) -> None:
-        """Persist ONE freshly priced item immediately (v1.8).
-
-        A 6/14 close/crash used to throw away everything already fetched;
-        writing per item means the next launch resumes from the remaining ones.
-        Only this hash's entries are touched, so previously cached items and
-        their price levels survive.
-        """
-        if valuation is None:
-            return
-        g = valuation.group
-        hash_name = g.market_hash_name
-        entry = valuation.to_cache_dict()
-        entry.update(
-            {
-                "app_id": int(g.app_id),
-                "context_id": int(g.context_id),
-                "assets": [str(a) for a in g.asset_ids],
-                "cooldown_assets": [str(a) for a in g.cooldown_asset_ids],
-                "trade_protected_assets": [
-                    str(a) for a in g.trade_protected_asset_ids
-                ],
-            }
-        )
-        self.valuations[hash_name] = entry
-        for aid in [
-            aid
-            for aid, meta in self.asset_index.items()
-            if (meta or {}).get("hash_name") == hash_name
-        ]:
-            self.asset_index.pop(aid, None)
-        for aid in g.asset_ids:
-            self.asset_index[str(aid)] = {"hash_name": hash_name, "marketable": 1}
-        for aid in g.cooldown_asset_ids:
-            self.asset_index[str(aid)] = {"hash_name": hash_name, "marketable": 0}
-        self.updated_at = time.time()
-        self.save()
+                self.asset_index[str(aid)] = {"hash_name": hash_name, "marketable": 0}
+            self.updated_at = time.time()
+            self.save()
 
 
 class ListedAssetLedger:
@@ -625,6 +892,7 @@ class ListedAssetLedger:
     )
 
     def __init__(self, path: str = "listed_assets.json"):
+        self._lock = threading.RLock()
         self.path = path
         self.listed: Dict[str, Dict[str, Any]] = {}
         self.load()
@@ -667,25 +935,26 @@ class ListedAssetLedger:
         return entry
 
     def load(self) -> None:
-        if not os.path.exists(self.path):
-            return
-        try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    self.listed = {
-                        str(k): self._normalise_entry(str(k), v)
-                        for k, v in data.items()
-                    }
-        except Exception:
-            pass
+        with self._lock:
+            if not os.path.exists(self.path):
+                return
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        self.listed = {
+                            str(k): self._normalise_entry(str(k), v)
+                            for k, v in data.items()
+                        }
+            except Exception:
+                pass
 
     def save(self) -> None:
-        try:
-            with open(self.path, "w", encoding="utf-8") as f:
-                json.dump(self.listed, f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
+        with self._lock:
+            try:
+                _atomic_write_json(self.path, self.listed)
+            except Exception:
+                pass
 
     def _write(
         self,
@@ -696,20 +965,21 @@ class ListedAssetLedger:
         status: str,
         message: str = "",
     ) -> None:
-        now = self._now()
-        aid = str(asset_id)
-        old = self.listed.get(aid) or {}
-        self.listed[aid] = {
-            "asset_id": aid,
-            "market_hash_name": market_hash_name or old.get("market_hash_name", ""),
-            "seller_cents": int(seller_cents or old.get("seller_cents", 0)),
-            "buyer_cny": round(float(buyer_cny or old.get("buyer_cny", 0.0)), 2),
-            "status": status,
-            "listed_at": float(old.get("listed_at") or now),
-            "updated_at": now,
-            "message": message or "",
-        }
-        self.save()
+        with self._lock:
+            now = self._now()
+            aid = str(asset_id)
+            old = self.listed.get(aid) or {}
+            self.listed[aid] = {
+                "asset_id": aid,
+                "market_hash_name": market_hash_name or old.get("market_hash_name", ""),
+                "seller_cents": int(seller_cents or old.get("seller_cents", 0)),
+                "buyer_cny": round(float(buyer_cny or old.get("buyer_cny", 0.0)), 2),
+                "status": status,
+                "listed_at": float(old.get("listed_at") or now),
+                "updated_at": now,
+                "message": message or "",
+            }
+            self.save()
 
     def mark_pending(
         self,
@@ -799,90 +1069,103 @@ class ListedAssetLedger:
 
     def get_blocked_asset_ids(self, pending_ttl_sec: float = 1800.0) -> set:
         """Assets that must not be pushed again (listed or fresh pending)."""
-        blocked = set()
-        changed = False
-        now = self._now()
-        for aid, entry in list(self.listed.items()):
-            status = str(entry.get("status", ""))
-            if status == self.STATUS_LISTED:
-                blocked.add(aid)
-            elif status == self.STATUS_PENDING_CONFIRMATION:
-                updated = float(entry.get("updated_at", 0.0) or 0.0)
-                if (now - updated) <= float(pending_ttl_sec):
+        with self._lock:
+            blocked = set()
+            changed = False
+            now = self._now()
+            for aid, entry in list(self.listed.items()):
+                status = str(entry.get("status", ""))
+                if status == self.STATUS_LISTED:
                     blocked.add(aid)
-                else:
-                    entry["status"] = self.STATUS_CANCELLED
-                    entry["updated_at"] = now
-                    entry["message"] = "待手机确认超时，已释放回可售池"
-                    changed = True
-        if changed:
-            self.save()
-        return blocked
+                elif status == self.STATUS_PENDING_CONFIRMATION:
+                    updated = float(entry.get("updated_at", 0.0) or 0.0)
+                    if (now - updated) <= float(pending_ttl_sec):
+                        blocked.add(aid)
+                    else:
+                        entry["status"] = self.STATUS_CANCELLED
+                        entry["updated_at"] = now
+                        entry["message"] = "待手机确认超时，已释放回可售池"
+                        changed = True
+            if changed:
+                self.save()
+            return blocked
 
     def get_status_counts(self) -> Dict[str, int]:
-        counts = {status: 0 for status in self.STATUSES}
-        for entry in self.listed.values():
-            status = str(entry.get("status", self.STATUS_LISTED))
-            if status not in counts:
-                status = self.STATUS_LISTED
-            counts[status] += 1
-        return counts
+        with self._lock:
+            counts = {status: 0 for status in self.STATUSES}
+            for entry in self.listed.values():
+                status = str(entry.get("status", self.STATUS_LISTED))
+                if status not in counts:
+                    status = self.STATUS_LISTED
+                counts[status] += 1
+            return counts
 
     def reconcile_active_listings(
-        self, active_asset_ids: set, pending_expire_sec: float = 1800.0
+        self,
+        active_asset_ids: set,
+        pending_expire_sec: float = 1800.0,
+        complete: bool = True,
     ) -> Dict[str, int]:
         """Reconcile local ledger with `/market/mylistings`.
 
         - pending + visible remotely -> listed
-        - pending + expired + not visible -> cancelled (released)
-        - listed + not visible -> cancelled
+        - failed / cancelled + visible remotely -> listed (repair stale local status)
+        - pending + expired + not visible (when `complete=True`) -> cancelled (released)
+        - listed + not visible (when `complete=True`) -> cancelled
         - active remote asset missing locally -> recorded as listed
         """
-        active = {str(a) for a in (active_asset_ids or set())}
-        now = self._now()
-        changed = 0
-        for aid, entry in list(self.listed.items()):
-            status = str(entry.get("status", ""))
-            if status == self.STATUS_PENDING_CONFIRMATION:
-                if aid in active:
+        with self._lock:
+            active = {str(a) for a in (active_asset_ids or set())}
+            now = self._now()
+            changed = 0
+            for aid, entry in list(self.listed.items()):
+                status = str(entry.get("status", ""))
+                if status == self.STATUS_PENDING_CONFIRMATION:
+                    if aid in active:
+                        entry["status"] = self.STATUS_LISTED
+                        entry["updated_at"] = now
+                        entry["message"] = "对账确认已在售"
+                        changed += 1
+                    elif complete:
+                        updated = float(entry.get("updated_at", 0.0) or 0.0)
+                        if (now - updated) > float(pending_expire_sec):
+                            entry["status"] = self.STATUS_CANCELLED
+                            entry["updated_at"] = now
+                            entry["message"] = "待确认超时且远端无记录，已释放"
+                            changed += 1
+                elif status in (self.STATUS_FAILED, self.STATUS_CANCELLED) and aid in active:
                     entry["status"] = self.STATUS_LISTED
                     entry["updated_at"] = now
-                    entry["message"] = "对账确认已在售"
+                    entry["message"] = "对账发现在售（已修复本地状态）"
                     changed += 1
-                else:
-                    updated = float(entry.get("updated_at", 0.0) or 0.0)
-                    if (now - updated) > float(pending_expire_sec):
-                        entry["status"] = self.STATUS_CANCELLED
-                        entry["updated_at"] = now
-                        entry["message"] = "待确认超时且远端无记录，已释放"
-                        changed += 1
-            elif status == self.STATUS_LISTED and aid not in active:
-                entry["status"] = self.STATUS_CANCELLED
-                entry["updated_at"] = now
-                entry["message"] = "远端已下架/撤单"
-                changed += 1
+                elif complete and status == self.STATUS_LISTED and aid not in active:
+                    entry["status"] = self.STATUS_CANCELLED
+                    entry["updated_at"] = now
+                    entry["message"] = "远端已下架/撤单"
+                    changed += 1
 
-        for aid in active:
-            if aid not in self.listed:
-                self.listed[aid] = {
-                    "asset_id": aid,
-                    "market_hash_name": "",
-                    "seller_cents": 0,
-                    "buyer_cny": 0.0,
-                    "status": self.STATUS_LISTED,
-                    "listed_at": now,
-                    "updated_at": now,
-                    "message": "对账发现在售",
-                }
-                changed += 1
+            for aid in active:
+                if aid not in self.listed:
+                    self.listed[aid] = {
+                        "asset_id": aid,
+                        "market_hash_name": "",
+                        "seller_cents": 0,
+                        "buyer_cny": 0.0,
+                        "status": self.STATUS_LISTED,
+                        "listed_at": now,
+                        "updated_at": now,
+                        "message": "对账发现在售",
+                    }
+                    changed += 1
 
-        if changed:
-            self.save()
-        return self.get_status_counts()
+            if changed:
+                self.save()
+            return self.get_status_counts()
 
     def unmark_listed(self, asset_id: str) -> None:
-        self.listed.pop(str(asset_id), None)
-        self.save()
+        with self._lock:
+            self.listed.pop(str(asset_id), None)
+            self.save()
 
 
 # ---------------------------------------------------------------------------

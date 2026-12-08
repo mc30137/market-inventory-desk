@@ -39,6 +39,7 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
         )
 
     def tearDown(self) -> None:
+        AppleDesktopBackend.join_background_workers(3.0)
         self.tmp_dir.cleanup()
 
     def test_parses_real_steam_dict_mylistings_with_converted_price_and_fee(self) -> None:

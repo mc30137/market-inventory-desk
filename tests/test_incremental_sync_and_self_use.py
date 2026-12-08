@@ -106,6 +106,9 @@ class _TempConfigMixin:
     def make_config(self, steam_id: str = "76561198123456789") -> Any:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
+        # v2.5 background workers write inventory_cache.json after returning;
+        # join them before the temp dir cleanup (cleanups run LIFO).
+        self.addCleanup(gui_mod.AppleDesktopBackend.join_background_workers, 3.0)
         cfg = gui_mod.AppConfig(
             steam_id=steam_id,
             session_id="abcdef0123456789abcdef01",
