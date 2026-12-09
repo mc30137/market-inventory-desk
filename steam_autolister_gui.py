@@ -159,6 +159,27 @@ def enable_windows_high_dpi() -> None:
                 pass
 
 
+def _run_start_pin_cli(pin: bool) -> int:
+    """CLI entry for ``--pin-to-start`` / ``--unpin-from-start`` (no UI)."""
+    from src import start_menu as start_menu_helper
+
+    report = (
+        start_menu_helper.pin_launch_icon()
+        if pin
+        else start_menu_helper.unpin_launch_icon()
+    )
+    out, should_close = _self_test_stream()
+    try:
+        print("[start-pin] " + str(report.get("message") or ""), file=out)
+        print("[start-pin] shortcut: " + str(report.get("shortcut_path") or ""), file=out)
+        print("[start-pin] pinned: " + str(bool(report.get("pinned"))), file=out)
+        out.flush()
+    finally:
+        if should_close:
+            out.close()
+    return 0 if report.get("ok") else 1
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -289,7 +310,20 @@ def main() -> int:
         default="apple",
         help="界面模式: apple (默认 Apple Cupertino 浅色极简窗口) 或 tk (经典深色 Tkinter)",
     )
+    parser.add_argument(
+        "--pin-to-start",
+        action="store_true",
+        help="将启动图标固定到 Windows 开始屏幕后退出（不启动界面）",
+    )
+    parser.add_argument(
+        "--unpin-from-start",
+        action="store_true",
+        help="取消开始屏幕固定（保留开始菜单快捷方式）后退出",
+    )
     args = parser.parse_args()
+
+    if args.pin_to_start or args.unpin_from_start:
+        return _run_start_pin_cli(args.pin_to_start)
 
     if getattr(sys, "frozen", False):
         try:

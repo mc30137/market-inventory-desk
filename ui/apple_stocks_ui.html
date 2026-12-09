@@ -912,6 +912,30 @@
         </div>
       </div>
 
+      <!-- Start Screen Pin Card (v2.8) -->
+      <div class="p-3.5 rounded-2xl bg-[#F5F5F7] border border-black/5 space-y-2 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-bold text-[#1D1D1F]">📌 启动图标固定到「开始屏幕」</span>
+          <span id="startPinBadge" class="px-2 py-0.5 rounded-full bg-[#8E8E93]/15 text-[#515154] font-semibold whitespace-nowrap">⚪ 检测中...</span>
+        </div>
+        <p class="text-[11px] text-[#86868B]">
+          会在当前用户的「开始菜单 → 所有应用」创建 Steam AutoFlip 启动图标，并尝试自动固定到开始屏幕。
+          Windows 11 未提供官方固定接口，若自动固定被系统拒绝，请打开开始菜单右键该图标选择「固定到"开始"屏幕」。
+        </p>
+        <div class="flex flex-wrap items-center gap-2">
+          <button id="btnPinToStart" type="button" class="px-3 py-1.5 rounded-full bg-[#007AFF] hover:bg-[#0066D6] text-white font-semibold transition">
+            📌 固定到开始屏幕
+          </button>
+          <button id="btnUnpinFromStart" type="button" class="px-3 py-1.5 rounded-full bg-white border border-black/10 hover:bg-[#F5F5F7] text-[#1D1D1F] font-semibold transition">
+            取消固定
+          </button>
+          <button id="btnRefreshStartPin" type="button" class="px-3 py-1.5 rounded-full bg-white border border-black/10 hover:bg-[#F5F5F7] text-[#515154] font-medium transition">
+            刷新状态
+          </button>
+        </div>
+        <div id="startPinMessage" class="text-[11px] text-[#515154]"></div>
+      </div>
+
       <!-- Wizard Footer -->
       <div class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-black/5">
         <span class="text-[11px] text-[#86868B]">🔒 凭证仅保存在本地；开启「记住登录」后下次启动自动恢复。演示模式已移除。</span>
@@ -3309,6 +3333,81 @@
       document.getElementById("btnCloseSettings").addEventListener("click", () => {
         modalSettings.classList.add("hidden");
       });
+
+      // ---------------------------------------------------------------------
+      // Start Screen Pin (GET /api/start_pin_status, POST /api/pin_to_start)
+      // ---------------------------------------------------------------------
+      function renderStartPinState(res) {
+        const badge = document.getElementById("startPinBadge");
+        const msg = document.getElementById("startPinMessage");
+        const btnPin = document.getElementById("btnPinToStart");
+        const btnUnpin = document.getElementById("btnUnpinFromStart");
+        if (!badge || !msg) return;
+        if (!res || res.supported === false) {
+          badge.className = "px-2 py-0.5 rounded-full bg-[#8E8E93]/15 text-[#515154] font-semibold whitespace-nowrap";
+          badge.textContent = "⚪ 仅 Windows 可用";
+          msg.textContent = (res && res.message) || "当前环境不支持开始屏幕固定。";
+          if (btnPin) btnPin.disabled = true;
+          if (btnUnpin) btnUnpin.disabled = true;
+          return;
+        }
+        if (res.pinned) {
+          badge.className = "px-2 py-0.5 rounded-full bg-[#34C759]/15 text-[#248A3D] font-semibold whitespace-nowrap";
+          badge.textContent = "🟢 已固定到开始屏幕";
+        } else if (res.shortcut_exists) {
+          badge.className = "px-2 py-0.5 rounded-full bg-[#FF9500]/15 text-[#C93400] font-semibold whitespace-nowrap";
+          badge.textContent = "🟠 已在所有应用 · 未固定";
+        } else {
+          badge.className = "px-2 py-0.5 rounded-full bg-[#8E8E93]/15 text-[#515154] font-semibold whitespace-nowrap";
+          badge.textContent = "⚪ 尚未创建图标";
+        }
+        msg.textContent = res.message || "";
+        if (btnPin) btnPin.disabled = false;
+        if (btnUnpin) btnUnpin.disabled = !res.pinned;
+      }
+
+      function refreshStartPinStatus() {
+        fetch("/api/start_pin_status")
+          .then((r) => r.json())
+          .then(renderStartPinState)
+          .catch(() => {
+            renderStartPinState({ supported: false, message: "无法连接本地服务，固定到开始屏幕不可用。" });
+          });
+      }
+
+      function runStartPinAction(endpoint, busyText, doneText) {
+        const btnPin = document.getElementById("btnPinToStart");
+        const btnUnpin = document.getElementById("btnUnpinFromStart");
+        const btnRefresh = document.getElementById("btnRefreshStartPin");
+        [btnPin, btnUnpin, btnRefresh].forEach((b) => { if (b) b.disabled = true; });
+        showToast(busyText);
+        fetch(endpoint, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: "{}"
+        })
+          .then((r) => r.json())
+          .then((res) => {
+            renderStartPinState(res);
+            showToast(res && res.message ? res.message : doneText);
+          })
+          .catch(() => {
+            renderStartPinState({ supported: false, message: "请求失败，无法操作开始屏幕。" });
+            showToast("⚠️ 操作开始屏幕失败，请查看向导内提示");
+          })
+          .finally(() => {
+            if (btnRefresh) btnRefresh.disabled = false;
+          });
+      }
+
+      document.getElementById("btnPinToStart").addEventListener("click", () => {
+        runStartPinAction("/api/pin_to_start", "📌 正在创建启动图标并固定到开始屏幕...", "已处理固定请求");
+      });
+      document.getElementById("btnUnpinFromStart").addEventListener("click", () => {
+        runStartPinAction("/api/unpin_from_start", "正在取消开始屏幕固定...", "已处理取消固定请求");
+      });
+      document.getElementById("btnRefreshStartPin").addEventListener("click", refreshStartPinStatus);
+      refreshStartPinStatus();
 
       // Wizard tab switching
       const wizTabs = [

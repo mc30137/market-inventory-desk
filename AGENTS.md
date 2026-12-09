@@ -1,6 +1,6 @@
 # Steam AutoFlip — 多 Agent 协作与按需读取总控规范 (`AGENTS.md`)
 
-> **基线版本**：`v2.7`（2026-12-08）｜**技术栈**：Windows 单机 Python 3.8+（核心零外部 pip 依赖）+ Edge `--app` WebView + PyInstaller  
+> **基线版本**：`v2.8`（2026-12-09）｜**技术栈**：Windows 单机 Python 3.8+（核心零外部 pip 依赖）+ Edge `--app` WebView + PyInstaller  
 > **唯一事实来源（SSOT）**：所有异构 Agent 入口（`CLAUDE.md`、`.cursor/rules/*`）均只指向本文件。  
 > **黄金原则**：读取任何源码前先查本文件第 1 节路由表；**严禁全仓通读**；大文件（`apple_server.py` / `apple_stocks_ui.html`）必须按行号分段读取或先 `grep` 定位。
 
@@ -19,14 +19,15 @@
 | **5. Apple 前端界面 / 市场看盘 / 30 日图表 / 向导交互** | `ui/apple_stocks_ui.html` (3,670 行 / 296 KB / ~88k，**按第 2 节分段读**)<br>`src/apple_server.py` **仅读 L61–524, L2255–2770** (~13k)<br>*分段预算：~30k–45k tok* | `test_v21_market_explorer_and_chart.py`<br>`test_v26_history_cache_fix.py`<br>`test_v27_listing_state_safety.py` | `pricing.py`, `steam_client.py`, `buff_sync.py`, `tk_legacy_gui.py`, `docs/archive/*` | **DeepSeek 300K**（常规交互）<br>**Web Gemini / UI 专项 Agent**（视觉重构） |
 | **6. CDP 自动登录 / JWT 续期 / Cookie 提取** | `src/cdp_auto_auth.py` (490 行 / 18 KB / ~5k)<br>`src/apple_server.py` **仅读 L2897–3028, L3852–4095** (~5k)<br>*预算合计：~10k tok* | `test_cdp_auto_auth.py`<br>`test_v11_features.py`<br>`test_v23_listings_and_session_refresh.py`<br>`test_v26_audit_fixes.py` | `ui/*`, `pricing.py`, `tk_legacy_gui.py`, `docs/archive/*` | **DeepSeek 300K**（代码）<br>**Antigravity**（真号联调） |
 | **7. BUFF 免密握手 / 买单成本账本** | `src/buff_sync.py` (469 行 / 19 KB / ~6k)<br>`src/storage.py` (1,349 行 / 53 KB / ~15k)<br>`src/apple_server.py` **仅读 L2811–2864, L3058–3114** (~2k)<br>*预算合计：~23k tok* | `test_v11_features.py`<br>`test_v24_dota2_support.py`<br>`test_v26_audit_fixes.py` | `ui/*`, `pricing.py`, `tk_legacy_gui.py`, `docs/archive/*` | **DeepSeek 300K** |
-| **8. 窗口生命周期 / 端口隔离 / 架构守卫 / 打包** | `steam_autolister_gui.py` (320 行 / 12 KB / ~4k)<br>`src/apple_server.py` **仅读 L525–567, L4099–4520** (~6k)<br>`build_exe.py` (149 行) / `steam_autolister.spec` (88 行)<br>*预算合计：~12k tok* | `test_app_launch.py`<br>`test_port_isolation.py`<br>`test_module_architecture.py` | `pricing.py`, `tk_legacy_gui.py`, `docs/archive/*` | **DeepSeek 300K**（脚本）<br>**Antigravity**（Win11 EXE 实测） |
-| **9. 跨模块全局审计 / 实盘长日志诊断** | `AGENTS.md` + `docs/CURRENT_STATUS.md` (100 行 / ~5k) + 指定日志 | 全量 166 项单测 | `docs/archive/*`, `tk_legacy_gui.py` | **DeepSeek 1M** |
+| **8. 窗口生命周期 / 端口隔离 / 架构守卫 / 打包** | `steam_autolister_gui.py` (353 行 / ~5k)<br>`src/apple_server.py` **仅读 L525–567, L4099–4575** (~6k)<br>`build_exe.py` (149 行) / `steam_autolister.spec` (89 行)<br>*预算合计：~12k tok* | `test_app_launch.py`<br>`test_port_isolation.py`<br>`test_module_architecture.py` | `pricing.py`, `tk_legacy_gui.py`, `docs/archive/*` | **DeepSeek 300K**（脚本）<br>**Antigravity**（Win11 EXE 实测） |
+| **9. 跨模块全局审计 / 实盘长日志诊断** | `AGENTS.md` + `docs/CURRENT_STATUS.md` (100 行 / ~5k) + 指定日志 | 全量 191 项单测 | `docs/archive/*`, `tk_legacy_gui.py` | **DeepSeek 1M** |
+| **10. 启动图标固定到开始屏幕 (v2.8)** | `src/start_menu.py` (710 行 / ~9k)<br>`src/apple_server.py` **仅读 L3211–3270（backend 方法）, L4196–4200, L4485–4490** (~2k)<br>`ui/apple_stocks_ui.html` **仅读 L915–937（卡片）, L3309–3400（事件）** (~3k)<br>*预算合计：~14k tok* | `test_v28_start_menu_pin.py`<br>`test_module_architecture.py` | `pricing.py`, `steam_client.py`, `buff_sync.py`, `cdp_auto_auth.py`, `tk_legacy_gui.py`, `docs/archive/*` | **DeepSeek 300K**（实现）<br>**Antigravity**（Win11 真机动词联调） |
 
 ---
 
 ## 2. 两大超长文件的分段导航锚点（严禁整文件读入）
 
-### `src/apple_server.py`（4,520 行 / 204.7 KB / ~60k tok）
+### `src/apple_server.py`（4,575 行 / ~209 KB / ~60k tok）
 | 行号区间 | 职责分段 | 关键符号 |
 | :--- | :--- | :--- |
 | `L1–524` | 常量与注入前端的桌面桥接 JS | `DEFAULT_APPLE_PORT`, `DESKTOP_BRIDGE_JS` |
@@ -35,28 +36,31 @@
 | `L1133–2234` | 挂单汇总、后台挂单同步、Tier-2 补价、改挂/撤单 | `_build_my_listing_summary`, `_rebuild_my_listing_valuations_from_sources`, `_start_background_listing_sync`, `_start_background_tier2_pricing`, `sync_my_active_listings`, `reprice_or_cancel_my_listings` |
 | `L2255–2770` | 市场看盘搜索/详情、`/api/state` 完整载荷构建 | `search_market_catalog`, `inspect_market_item`, `get_state_payload` |
 | `L2811–3209` | 成本编辑、配置白名单保存、登录态、BUFF 同步、连通测试 | `update_item_cost`, `save_config_dict`, `save_login_session`, `sync_buff_orders`, `test_all_connections` |
-| `L3219–3850` | 库存单飞同步、`_resolve_history` 闸门、30 日日线聚合、`fetch_real_inventory` | `start_inventory_sync`, `_resolve_history`, `_build_ui_daily_history`, `fetch_real_inventory` |
-| `L3852–4095` | CDP Cookie 同步、开机自动同步、自动填表登录 | `try_sync_cookies_from_cdp`, `start_startup_auto_pull_if_ready`, `start_automated_account_login` |
-| `L4099–4520` | HTTP 路由分发与 Edge 窗口生命周期看门狗 | `create_apple_http_server`, `wait_for_window_lifecycle`, `_is_steam_autoflip_alive` |
+| `L3211–3270` | **开始屏幕固定（v2.8）** | `get_start_pin_status`, `pin_to_start_screen`, `unpin_from_start_screen` |
+| `L3272–3905` | 库存单飞同步、`_resolve_history` 闸门、30 日日线聚合、`fetch_real_inventory` | `start_inventory_sync`, `_resolve_history`, `_build_ui_daily_history`, `fetch_real_inventory` |
+| `L3907–4150` | CDP Cookie 同步、开机自动同步、自动填表登录 | `try_sync_cookies_from_cdp`, `start_startup_auto_pull_if_ready`, `start_automated_account_login` |
+| `L4154–4575` | HTTP 路由分发与 Edge 窗口生命周期看门狗 | `create_apple_http_server`, `wait_for_window_lifecycle`, `_is_steam_autoflip_alive` |
 
-### `ui/apple_stocks_ui.html`（3,670 行 / 296.2 KB / ~88k tok）
+### `ui/apple_stocks_ui.html`（3,769 行 / ~306 KB / ~88k tok）
 | 行号区间 | 职责分段 | 关键入口 |
 | :--- | :--- | :--- |
 | `L1–142` | CDN 依赖（Tailwind / Lucide）与全局 CSS | `<style>...</style>` |
 | `L144–973` | 页面静态 DOM 骨架（顶栏、左侧库存栏、详情区、弹窗） | `<body>` |
+| `L915–937` | **开始屏幕固定卡片（v2.8）** | `#btnPinToStart`, `#btnUnpinFromStart`, `#btnRefreshStartPin`, `#startPinBadge` |
 | `L974–1474` | 状态变量、API 封装、工具函数与事件初始化 | `<script>` 头部 |
 | `L1475–2150` | 主渲染管线、左侧库存列表、市场看盘目录 | `renderAll`, `renderInventoryList`, `renderMarketExplorerCatalog` |
 | `L2151–2502` | 我的挂单诊断卡片与右侧详情主面板 | `renderMyActiveListingsCard`, `renderDetailPanel` |
 | `L2503–3490` | 盘口阶梯、30 日走势图/红线/标尺与交互控制 | `renderMarketOrderTiersAndLegend` 及图表逻辑 |
-| `L3491–3667` | 批量上架弹窗与状态轮询 | `renderBatchStatus`, `openBatchModal` |
+| `L3309–3400` | **开始屏幕固定事件绑定（v2.8）** | `renderStartPinState`, `refreshStartPinStatus`, `runStartPinAction` |
+| `L3491–3769` | 批量上架弹窗与状态轮询 | `renderBatchStatus`, `openBatchModal` |
 
 > `src/tk_legacy_gui.py`（1,157 行 / 46 KB）为 `--ui tk` 备用旧界面，除非用户点名修改，一律不读不改。
 
 ---
 
-## 3. 不可破坏的核心工程契约（Hard Invariants — 由 21 文件 / 166 项单测守卫）
+## 3. 不可破坏的核心工程契约（Hard Invariants — 由 22 文件 / 191 项单测守卫）
 
-> 以下条款均直接对应 `tests/` 中的强制断言；修改任意相关模块后必须跑通对应回归单测与全量 166 项单测。
+> 以下条款均直接对应 `tests/` 中的强制断言；修改任意相关模块后必须跑通对应回归单测与全量 191 项单测。
 
 ### A. 安全、凭据与外部平台红线
 1. **Steam 密码绝不落盘 & 配置白名单**（`src/apple_server.py` → `/api/auto_login`, `save_config_dict`）：
@@ -73,7 +77,7 @@
 
 ### B. 架构、端口与生命周期守卫
 4. **主入口 Facade 行数与 Re-export 守卫**（`tests/test_module_architecture.py`）：
-   - `steam_autolister_gui.py` 行数必须严格 **< 400 行**（当前 320 行），业务逻辑一律放 `src/*.py`。
+   - `steam_autolister_gui.py` 行数必须严格 **< 400 行**（当前 353 行），业务逻辑一律放 `src/*.py`。
    - 必须保持 10 个核心符号的恒等 re-export：`AppConfig`, `SteamFeeCalculator`, `SmartPricingEngine`, `PersistenceManager`, `ListedAssetLedger`, `SteamClient`, `BuffOrderSyncClient`, `ListingPatrolMixin`, `AppleDesktopBackend`, `SteamAutoListerApp`。
    - `AGENTS.md`、`README.md`、`.gitignore`、`docs/CURRENT_STATUS.md` 四个根目录/文档文件必须存在。
 5. **Windows 端口隔离与窗口看门狗**（`src/apple_server.py`）：
@@ -106,6 +110,13 @@
     - `history_fetched_at` 与 `cached_at` 严格分离：仅 `fetch_history()` 真实返回 `len >= 2` 时更新；失败/空/单点/熔断**绝不续命**；`market_cache_ttl_sec=12h` + 末点滞后 `>24h` 兜底过期 + 手动全量刷新 `1h` 防连点。
     - 内部时间统一 UTC naive；落盘经 `decimate_history_for_cache()` 分层抽稀（上限 400 点）；前端图表经 `_build_ui_daily_history()` 聚合为 30 天本地自然日日线（严禁切片 `m.history[-31:]`）。
 
+### E. 开始屏幕固定安全边界（v2.8）
+12. **开始屏幕固定零副作用**（`src/start_menu.py`）：
+    - 快捷方式只允许写入**当前用户** `%APPDATA%\Microsoft\Windows\Start Menu\Programs`，严禁写 `ProgramData` 全局目录、严禁提权、严禁触碰注册表。
+    - `unpin_launch_icon()` **只移除开始屏幕图钉，绝不删除 `.lnk` 文件**（`test_v28_start_menu_pin.py` 强制断言文件仍存在）。
+    - 所有 COM 调用必须走独立 `powershell.exe -EncodedCommand` 子进程并带硬超时（创建 25s / 枚举 20s / 动词 15s）；**严禁**在主进程内同步调用 shell 动词（已知部分 Win11 版本 `DoIt()` 会永久阻塞）。
+    - `classify_start_verb()` 必须只认「开始 / Start」相关动词，**「固定到任务栏 / Pin to Taskbar」必须返回空**；固定状态一律以「重新枚举动词是否出现 unpin 动词」为准，不得凭 `DoIt()` 返回就宣称成功。
+
 ---
 
 ## 4. 多 Agent 分工与协作流
@@ -122,7 +133,7 @@
 每次改动后必须按顺序通过以下 3 步（版本升级前先确认 `git status` 干净，**用 git commit 作回滚点，不再复制目录备份**）：
 
 ```bat
-:: 1. 运行全量 166 项单元测试（必须 0 failures, 0 errors；支持先跑第 1 节最小回归集再跑全量）
+:: 1. 运行全量 191 项单元测试（必须 0 failures, 0 errors；支持先跑第 1 节最小回归集再跑全量）
 C:\Users\30603\AppData\Local\Programs\Python\Python38\python.exe -m unittest discover -s tests -v
 
 :: 2. 运行无头估值与架构自检基线

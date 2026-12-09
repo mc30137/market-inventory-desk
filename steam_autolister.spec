@@ -35,6 +35,7 @@ a = Analysis(
         'src.batch_sell_flow',
         'src.inventory_sync_flow',
         'src.apple_server',
+        'src.start_menu',
         'src.tk_legacy_gui',
         'tkinter',
         'tkinter.ttk',

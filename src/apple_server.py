@@ -42,6 +42,7 @@ from src.cdp_auto_auth import (
     refresh_steam_session_via_cdp,
 )
 from src.listing_patrol_mixin import ActiveListing, patrol_decision
+from src import start_menu as start_menu_helper
 from src.models import AppConfig, InventoryGroup, ItemValuation, MarketMetrics, OrderTier, PricePoint, SteamFeeCalculator
 from src.pricing import SmartPricingEngine
 from src.steam_client import HOT_MARKET_CATALOG, SteamClient
@@ -3216,6 +3217,54 @@ class AppleDesktopBackend:
             return "自填/估算成本"
         return "按7日均价估算"
 
+    # ------------------------------------------------------------------
+    # Start Screen / Start Menu launch icon (v2.8)
+    # ------------------------------------------------------------------
+    def get_start_pin_status(self) -> Dict[str, Any]:
+        """Read-only: is the launch icon present in Start Menu and pinned?"""
+        self.touch_heartbeat()
+        try:
+            return start_menu_helper.get_pin_status()
+        except Exception as exc:  # pragma: no cover - defensive
+            return {
+                "ok": False,
+                "supported": start_menu_helper.is_supported(),
+                "pinned": False,
+                "shortcut_path": "",
+                "shortcut_exists": False,
+                "message": f"读取开始屏幕固定状态失败: {exc}",
+            }
+
+    def pin_to_start_screen(self) -> Dict[str, Any]:
+        """Create the Start Menu shortcut and best-effort pin it to Start."""
+        self.touch_heartbeat()
+        try:
+            return start_menu_helper.pin_launch_icon()
+        except Exception as exc:  # pragma: no cover - defensive
+            return {
+                "ok": False,
+                "supported": start_menu_helper.is_supported(),
+                "pinned": False,
+                "shortcut_path": "",
+                "shortcut_exists": False,
+                "message": f"固定到开始屏幕失败: {exc}",
+            }
+
+    def unpin_from_start_screen(self) -> Dict[str, Any]:
+        """Best-effort unpin; the Start Menu shortcut itself is kept."""
+        self.touch_heartbeat()
+        try:
+            return start_menu_helper.unpin_launch_icon()
+        except Exception as exc:  # pragma: no cover - defensive
+            return {
+                "ok": False,
+                "supported": start_menu_helper.is_supported(),
+                "pinned": True,
+                "shortcut_path": "",
+                "shortcut_exists": False,
+                "message": f"取消开始屏幕固定失败: {exc}",
+            }
+
     def start_inventory_sync(
         self,
         async_mode: bool = True,
@@ -4240,6 +4289,8 @@ def create_apple_http_server(
                 self._send_json({"ok": True, "data": backend.get_state_payload()})
             elif self.path.startswith("/api/heartbeat"):
                 self._send_json({"ok": True, "app": "SteamAutoFlip"})
+            elif self.path.startswith("/api/start_pin_status"):
+                self._send_json(backend.get_start_pin_status())
             else:
                 self._send_json({"ok": False, "error": "Not found"}, status=404)
 
@@ -4426,6 +4477,10 @@ def create_apple_http_server(
                     guard_code=str(body.get("guardCode", "")),
                 )
                 self._send_json({"ok": ok, "message": msg, "state": backend.get_state_payload()})
+            elif self.path == "/api/pin_to_start":
+                self._send_json(backend.pin_to_start_screen())
+            elif self.path == "/api/unpin_from_start":
+                self._send_json(backend.unpin_from_start_screen())
             else:
                 self._send_json({"ok": False, "error": "Unknown endpoint"}, status=404)
 

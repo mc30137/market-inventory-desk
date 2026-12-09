@@ -27,6 +27,7 @@
 17. **冷启动加速与 429 三级熔断（v2.5）**：`QueryMyListings` 增加 600s 会话熔断与 `fast_mode` 降级；查价分 Tier-1（立即可售，阻塞 READY）与 Tier-2（冷却/自用，后台补价），冷启动由 297.6s 降至 21.4s，稳态增量约 14.8s。
 18. **30 天历史缓存修复与日线重构（v2.6）**：`history_fetched_at` 与 `cached_at` 解耦，失败/空/单点/熔断绝不续命；历史曲线分层抽稀使缓存体积下降约 52%；前端按 30 个本地自然日聚合日线，修复 MA7 被误算为 7 小时均线。
 19. **挂单状态机与三集合完整对账（v2.7）**：新增 `on_hold` / `unverified`，与 `listed` / `pending_confirmation` 四态永久阻塞重复上架；pending 不再因本地 30 分钟超时被自动取消；`reconcile_active_listings()` 仅在 `complete=True` 时处理远端缺失，429/空结果/解析失败一律零删除并保留上次快照。
+20. **启动图标固定到开始屏幕（v2.8）**：「账号向导」内新增「📌 固定到开始屏幕 / 取消固定 / 刷新状态」选项，可在当前用户开始菜单创建 Steam AutoFlip 启动图标并尽力固定到开始屏幕；固定指令在独立 PowerShell 子进程中带硬超时执行，绝不阻塞主程序，被系统拒绝时给出明确的手动步骤。也可用 `--pin-to-start` / `--unpin-from-start` 命令行触发。
 
 ## 快速运行与打包
 
@@ -34,11 +35,14 @@
 :: 源码启动 Apple 极简桌面窗口
 python steam_autolister_gui.py
 
-:: 运行全量 166 项单元测试
+:: 运行全量 191 项单元测试
 python -m unittest discover -s tests -v
 
 :: 无头估值与架构自检基线
 python steam_autolister_gui.py --headless-self-test
+
+:: 将启动图标固定到 Windows 开始屏幕（或 --unpin-from-start 取消固定）
+python steam_autolister_gui.py --pin-to-start
 
 :: 一键编译 dist\SteamAutoLister.exe
 build_exe.bat
