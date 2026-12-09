@@ -1,0 +1,12 @@
+---
+description: Steam AutoFlip multi-agent context hygiene and SSOT pointer
+alwaysApply: true
+---
+
+本仓库的唯一规则与上下文路由来源是根目录 `AGENTS.md`（SSOT）。
+
+执行任何任务前：
+1. 先读 `AGENTS.md` 第 1 节任务路由表，只加载当前任务域所需文件，严禁全仓通读。
+2. 操作 `src/apple_server.py` 或 `ui/apple_stocks_ui.html` 时按 `AGENTS.md` 第 2 节行号分段读取。
+3. 严禁读取 `src/tk_legacy_gui.py` 和 `docs/archive/*`（除非用户显式要求）。
+4. 遵守 `AGENTS.md` 第 3 节硬约束与第 5 节验收命令；文档更新与交接遵循 `docs/MEMORY_PROTOCOL.md` 与 `docs/HANDOFF_TEMPLATE.md`。
