@@ -1,0 +1,154 @@
+{
+  "captured_at": "2026-12-08 17:11:48",
+  "listingSync": {
+    "state": "ready",
+    "inProgress": false,
+    "rateLimited": false,
+    "usingCachedSnapshot": false,
+    "phaseText": "当前没有检测到你挂在 Steam 市场上的在售饰品",
+    "lastError": "",
+    "updatedAt": 1796720027.6423714
+  },
+  "inventorySync": {
+    "ok": true,
+    "started": true,
+    "state": "ready",
+    "inProgress": false,
+    "phaseText": "✅ 全量行情已刷新 (104.6s)：10 款 · 新增 0 件 · 已售出/减少 23 件 · 9 件盘口降级",
+    "currentIndex": 10,
+    "totalGroups": 10,
+    "currentItemName": "USP消音版 | 无声一击 (破损不堪)",
+    "startedAt": 1796719679.2008343,
+    "finishedAt": 1796719783.8045218,
+    "elapsedSec": 104.6,
+    "error": "",
+    "rateLimitRetryAfterSec": 0,
+    "jobId": 2
+  },
+  "lastDiff": {
+    "addedCount": 0,
+    "removedCount": 23,
+    "unfrozenCount": 0,
+    "reusedHashCount": 10,
+    "totalHashCount": 10,
+    "firstRun": false
+  },
+  "counts": {
+    "sellableTotal": 17,
+    "cooldownTotal": 59,
+    "myListedTotal": 0,
+    "myOverpricedTotal": 0
+  },
+  "items": [
+    {
+      "hashName": "2020 RMR Contenders",
+      "quantity": 11,
+      "marketableQuantity": 3,
+      "cooldownQuantity": 8,
+      "listedQuantity": 0,
+      "pendingQuantity": 0,
+      "sellableQuantity": 3,
+      "myListedCount": 0,
+      "notSellableReason": "sellable"
+    },
+    {
+      "hashName": "AWP | Arsenic Spill (Field-Tested)",
+      "quantity": 1,
+      "marketableQuantity": 0,
+      "cooldownQuantity": 1,
+      "listedQuantity": 0,
+      "pendingQuantity": 0,
+      "sellableQuantity": 0,
+      "myListedCount": 0,
+      "notSellableReason": "trade_cooldown"
+    },
+    {
+      "hashName": "Anubis Collection Package",
+      "quantity": 10,
+      "marketableQuantity": 5,
+      "cooldownQuantity": 5,
+      "listedQuantity": 0,
+      "pendingQuantity": 0,
+      "sellableQuantity": 5,
+      "myListedCount": 0,
+      "notSellableReason": "sellable"
+    },
+    {
+      "hashName": "Austin 2025 Legends Autograph Capsule",
+      "quantity": 10,
+      "marketableQuantity": 5,
+      "cooldownQuantity": 5,
+      "listedQuantity": 0,
+      "pendingQuantity": 0,
+      "sellableQuantity": 5,
+      "myListedCount": 0,
+      "notSellableReason": "sellable"
+    },
+    {
+      "hashName": "Copenhagen 2024 Contenders Sticker Capsule",
+      "quantity": 22,
+      "marketableQuantity": 0,
+      "cooldownQuantity": 22,
+      "listedQuantity": 0,
+      "pendingQuantity": 0,
+      "sellableQuantity": 0,
+      "myListedCount": 0,
+      "notSellableReason": "trade_cooldown"
+    },
+    {
+      "hashName": "Dark Maw Inhibitor",
+      "quantity": 6,
+      "marketableQuantity": 4,
+      "cooldownQuantity": 2,
+      "listedQuantity": 0,
+      "pendingQuantity": 0,
+      "sellableQuantity": 4,
+      "myListedCount": 0,
+      "notSellableReason": "sellable"
+    },
+    {
+      "hashName": "Revolver Case",
+      "quantity": 1,
+      "marketableQuantity": 0,
+      "cooldownQuantity": 1,
+      "listedQuantity": 0,
+      "pendingQuantity": 0,
+      "sellableQuantity": 0,
+      "myListedCount": 0,
+      "notSellableReason": "trade_cooldown"
+    },
+    {
+      "hashName": "Rio 2022 Dust II Souvenir Package",
+      "quantity": 13,
+      "marketableQuantity": 0,
+      "cooldownQuantity": 13,
+      "listedQuantity": 0,
+      "pendingQuantity": 0,
+      "sellableQuantity": 0,
+      "myListedCount": 0,
+      "notSellableReason": "trade_cooldown"
+    },
+    {
+      "hashName": "Twilight Schism",
+      "quantity": 1,
+      "marketableQuantity": 0,
+      "cooldownQuantity": 1,
+      "listedQuantity": 0,
+      "pendingQuantity": 0,
+      "sellableQuantity": 0,
+      "myListedCount": 0,
+      "notSellableReason": "trade_cooldown"
+    },
+    {
+      "hashName": "USP-S | Silent Shot (Well-Worn)",
+      "quantity": 1,
+      "marketableQuantity": 0,
+      "cooldownQuantity": 1,
+      "listedQuantity": 0,
+      "pendingQuantity": 0,
+      "sellableQuantity": 0,
+      "myListedCount": 0,
+      "notSellableReason": "trade_cooldown"
+    }
+  ]
+}

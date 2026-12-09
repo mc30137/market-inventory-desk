@@ -1,0 +1,217 @@
+{
+  "captured_at": "2026-12-08 17:11:48",
+  "batch_total": 27,
+  "ledger_total": 35,
+  "batch_groups": [
+    {
+      "hash": "2020 RMR Contenders",
+      "count": 3,
+      "prices": [
+        1.99,
+        1.99,
+        1.99
+      ],
+      "statuses": [
+        "cancelled"
+      ],
+      "first_listed": "2026-12-08 16:21:41",
+      "last_updated": "2026-12-08 16:53:09",
+      "message": "待手机确认超时，已释放回可售池"
+    },
+    {
+      "hash": "Antwerp 2022 Contenders Autograph Capsule",
+      "count": 4,
+      "prices": [
+        5.31,
+        5.44,
+        5.63,
+        5.95
+      ],
+      "statuses": [
+        "cancelled"
+      ],
+      "first_listed": "2026-12-08 16:21:52",
+      "last_updated": "2026-12-08 16:52:24",
+      "message": "待手机确认超时，已释放回可售池"
+    },
+    {
+      "hash": "Anubis Collection Package",
+      "count": 5,
+      "prices": [
+        13.49,
+        13.49,
+        13.83,
+        13.83,
+        14.3
+      ],
+      "statuses": [
+        "cancelled"
+      ],
+      "first_listed": "2026-12-08 16:22:00",
+      "last_updated": "2026-12-08 16:52:24",
+      "message": "待手机确认超时，已释放回可售池"
+    },
+    {
+      "hash": "Austin 2025 Legends Autograph Capsule",
+      "count": 5,
+      "prices": [
+        2.01,
+        2.01,
+        2.04,
+        2.04,
+        2.13
+      ],
+      "statuses": [
+        "cancelled"
+      ],
+      "first_listed": "2026-12-08 16:22:09",
+      "last_updated": "2026-12-08 16:52:24",
+      "message": "待手机确认超时，已释放回可售池"
+    },
+    {
+      "hash": "Copenhagen 2024 Legends Autograph Capsule",
+      "count": 6,
+      "prices": [
+        3.57,
+        3.57,
+        3.65,
+        3.65,
+        3.77,
+        4.0
+      ],
+      "statuses": [
+        "cancelled"
+      ],
+      "first_listed": "2026-12-08 16:22:26",
+      "last_updated": "2026-12-08 16:52:44",
+      "message": "待手机确认超时，已释放回可售池"
+    },
+    {
+      "hash": "Dark Maw Inhibitor",
+      "count": 4,
+      "prices": [
+        2.13,
+        2.18,
+        2.26,
+        2.39
+      ],
+      "statuses": [
+        "cancelled"
+      ],
+      "first_listed": "2026-12-08 16:22:44",
+      "last_updated": "2026-12-08 16:52:54",
+      "message": "待手机确认超时，已释放回可售池"
+    }
+  ],
+  "inventory_observation": {
+    "groups_returned_to_inventory": [
+      {
+        "hash": "2020 RMR Contenders",
+        "count": 3
+      },
+      {
+        "hash": "Anubis Collection Package",
+        "count": 5
+      },
+      {
+        "hash": "Austin 2025 Legends Autograph Capsule",
+        "count": 5
+      },
+      {
+        "hash": "Dark Maw Inhibitor",
+        "count": 4
+      }
+    ],
+    "returned_total": 17,
+    "groups_absent_from_inventory": [
+      {
+        "hash": "Antwerp 2022 Contenders Autograph Capsule",
+        "count": 4,
+        "prices": [
+          5.31,
+          5.44,
+          5.63,
+          5.95
+        ]
+      },
+      {
+        "hash": "Copenhagen 2024 Legends Autograph Capsule",
+        "count": 6,
+        "prices": [
+          3.57,
+          3.57,
+          3.65,
+          3.65,
+          3.77,
+          4.0
+        ]
+      }
+    ],
+    "absent_total": 10
+  },
+  "pricing_observation": {
+    "dark_maw_batches_t1": [
+      2.13,
+      2.18,
+      2.26,
+      2.39
+    ],
+    "dark_maw_batches_note": "16:49 全量刷新前缓存的 batches_t1：基准/次档/周末波峰/脉冲摸高",
+    "current_ask1_cny": 1.97,
+    "current_t1_buyer_cny": 2.13,
+    "t1_ratio_to_ask1": 1.0812,
+    "my_listed_prices_avg": 2.24,
+    "my_overpriced_total": 0
+  },
+  "state_subset": {
+    "sellableTotal": 17,
+    "cooldownTotal": 59,
+    "myListedTotal": 0,
+    "myOverpricedTotal": 0,
+    "listingSync": {
+      "state": "ready",
+      "inProgress": false,
+      "rateLimited": false,
+      "usingCachedSnapshot": false,
+      "phaseText": "当前没有检测到你挂在 Steam 市场上的在售饰品",
+      "lastError": "",
+      "updatedAt": 1796720027.6423714
+    },
+    "inventorySync": {
+      "ok": true,
+      "started": true,
+      "state": "ready",
+      "inProgress": false,
+      "phaseText": "✅ 全量行情已刷新 (104.6s)：10 款 · 新增 0 件 · 已售出/减少 23 件 · 9 件盘口降级",
+      "currentIndex": 10,
+      "totalGroups": 10,
+      "currentItemName": "USP消音版 | 无声一击 (破损不堪)",
+      "startedAt": 1796719679.2008343,
+      "finishedAt": 1796719783.8045218,
+      "elapsedSec": 104.6,
+      "error": "",
+      "rateLimitRetryAfterSec": 0,
+      "jobId": 2
+    },
+    "lastDiff": {
+      "addedCount": 0,
+      "removedCount": 23,
+      "unfrozenCount": 0,
+      "reusedHashCount": 10,
+      "totalHashCount": 10,
+      "firstRun": false
+    },
+    "activeListingsSnapshot": 0
+  },
+  "steam_live_probe": {
+    "probe_time": "2026-12-08 16:57 +08:00",
+    "active_category": "HTTP 429",
+    "pendingconfirmation_category": "HTTP 429",
+    "method": "read-only GET /market/actions?q=QueryMyListings",
+    "note": "用户连续刷新后触发限流；程序最后一次成功同步（16:53:47）返回 0 条 active/pending"
+  },
+  "user_reported": {
+    "items_sold": false,
+    "observed": "刷新后市场饰品从界面消失，但 Steam 侧没有成交"
+  }
+}
