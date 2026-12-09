@@ -45,17 +45,19 @@
 
 - **永不删除 `docs/archive/`**：归档目录保留历史故障与决策溯源，但**日常开发严禁 Agent 读取**，仅在回溯历史回归或用户显式点名时查阅。
 - **单向归档闭环**：当一份 `HANDOFF_*.md` 或 `V*_IMPLEMENTATION_NOTES.md` 对应的改动已合入主干、单测全绿、且核心结论已沉淀进 `AGENTS.md` + `docs/CURRENT_STATUS.md` 后，将其移动至 `docs/archive/`。
-- **当前 `docs/` 目录建议整理清单（基于 v2.7 现状）**：
-  - **保留在 `docs/` 根目录**：
+- **当前 `docs/` 目录整理结果（v2.7 现状，2026-12-09 已执行）**：
+  - **保留在 `docs/` 根目录（4 份）**：
     - `docs/CURRENT_STATUS.md`（L2 当前快照）
     - `docs/MEMORY_PROTOCOL.md`（本协议）
     - `docs/HANDOFF_TEMPLATE.md`（统一交接模板）
     - `docs/V2_7_IMPLEMENTATION_NOTES.md`（当前最新版本的验收详单，待 v2.8 发版后再归档）
-  - **建议移入 `docs/archive/`（已闭环或早于 v2.7）**：
-    - `docs/V1_6_IMPLEMENTATION_NOTES.md`
-    - `docs/LOCAL_AGENT_HANDOFF_v2.2.md`
-    - `docs/GEMINI_HANDOFF_2026-12-07_inventory_loading_429.md`
-    - `docs/HANDOFF_2026-12-08_MarketListingStateIncident.md`
+  - **已移入 `docs/archive/`（2026-12-09 归档，git mv 零删除）**：
+    - `docs/archive/V1_6_IMPLEMENTATION_NOTES.md`
+    - `docs/archive/LOCAL_AGENT_HANDOFF_v2.2.md`
+    - `docs/archive/GEMINI_HANDOFF_2026-12-07_inventory_loading_429.md`
+    - `docs/archive/HANDOFF_2026-12-08_MarketListingStateIncident.md`
+    - `docs/archive/HANDOFF_2026-12-09_AgentMemoryStandardization.md`
+  - **引用纪律**：任何文档引用归档文件时必须写 `docs/archive/<name>.md` 完整路径；`AGENTS.md` 与 `docs/CURRENT_STATUS.md` 原则上不引用归档文件，避免死链。
 
 ---
 

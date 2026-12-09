@@ -1,9 +1,10 @@
-# Steam AutoFlip (v1.9 TradeProtectedInventory)
+# Steam AutoFlip (v2.7 ListingStateSafety)
 
 面向 CS2 箱子、胶囊与贴纸（同质化商品 `commodity == 1`）的 Steam 倒余额智能定价与批量上架桌面工具。
 
-- **多 Agent 协作开发请先阅读**：`AGENTS.md`
+- **多 Agent 协作开发请先阅读**：`AGENTS.md`（唯一事实来源 SSOT）
 - **当前版本状态与待办清单**：`docs/CURRENT_STATUS.md`
+- **记忆文件更新与归档规则**：`docs/MEMORY_PROTOCOL.md`
 
 ## 核心特性
 
@@ -22,6 +23,10 @@
 13. **查价提速（v1.7）**：`/market/orderbook` 会话级熔断后 0 秒降级 `priceoverview`，只读请求 5.5s 超时 / 1 次重试 / 0.85~1.25s 节流，写操作维持 1.5~2.2s；修复盘口降级时重复请求 `QueryPriceHistory` 的 Bug。
 14. **TurboSync 极速加载（v1.8）**：`QueryPriceHistory` 独立熔断（首个品种探测失败后 0ms 切旧版接口）、增量/全量统一复用 6h 历史曲线、自用饰品跳过 30 天历史、每查完 1 款立即落盘、Steam 域名前 8 次只读 0.35~0.50s 突发窗口（外部比价平台 0ms 直发）、开机 0.1s 即启动增量 Diff。
 15. **受到交易保护库存补抓（v1.9）**：CS2 的 7 天交易保护饰品存放在 `contextid=16`，程序会同时拉取 `730/2` 与 `730/16` 并按 `assetid` 去重合并；受保护胶囊/武器箱显示 `🛡️ 受到交易保护` 并给出解冻后 T+1/T+14 预估，永久非卖品自动过滤。
+16. **Dota 2 支持与币种强制校验（v2.4）**：盘口/历史返回 USD（`eCurrency=1`）时拒绝并回退 CNY overview，避免美元美分被误当人民币导致价格偏低约 7 倍；Dota 2 资产透传 `appid=570`。
+17. **冷启动加速与 429 三级熔断（v2.5）**：`QueryMyListings` 增加 600s 会话熔断与 `fast_mode` 降级；查价分 Tier-1（立即可售，阻塞 READY）与 Tier-2（冷却/自用，后台补价），冷启动由 297.6s 降至 21.4s，稳态增量约 14.8s。
+18. **30 天历史缓存修复与日线重构（v2.6）**：`history_fetched_at` 与 `cached_at` 解耦，失败/空/单点/熔断绝不续命；历史曲线分层抽稀使缓存体积下降约 52%；前端按 30 个本地自然日聚合日线，修复 MA7 被误算为 7 小时均线。
+19. **挂单状态机与三集合完整对账（v2.7）**：新增 `on_hold` / `unverified`，与 `listed` / `pending_confirmation` 四态永久阻塞重复上架；pending 不再因本地 30 分钟超时被自动取消；`reconcile_active_listings()` 仅在 `complete=True` 时处理远端缺失，429/空结果/解析失败一律零删除并保留上次快照。
 
 ## 快速运行与打包
 
@@ -29,12 +34,15 @@
 :: 源码启动 Apple 极简桌面窗口
 python steam_autolister_gui.py
 
-:: 运行全量 83 项单元测试
+:: 运行全量 166 项单元测试
 python -m unittest discover -s tests -v
+
+:: 无头估值与架构自检基线
+python steam_autolister_gui.py --headless-self-test
 
 :: 一键编译 dist\SteamAutoLister.exe
 build_exe.bat
 ```
 
-
+> 详细验收命令、任务路由与不可破坏的硬约束见 `AGENTS.md`；版本逐版改动见 `docs/CURRENT_STATUS.md`，历史交接文档见 `docs/archive/`。
 

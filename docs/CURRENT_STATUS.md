@@ -16,7 +16,7 @@
 
 ### 当前待办 / 已知关注点
 - `src/apple_server.py`（4,520 行）与 `ui/apple_stocks_ui.html`（3,670 行）体积较大，后续功能扩展前优先评估按领域拆分，操作时务必按 `AGENTS.md` 第 2 节行号分段读取。
-- `docs/` 目录下已闭环的历史文档（`V1_6_IMPLEMENTATION_NOTES.md`、`LOCAL_AGENT_HANDOFF_v2.2.md`、`GEMINI_HANDOFF_2026-12-07_inventory_loading_429.md`、`HANDOFF_2026-12-08_MarketListingStateIncident.md`）可按 `docs/MEMORY_PROTOCOL.md` 移入 `docs/archive/`。
+- `docs/` 已按 `docs/MEMORY_PROTOCOL.md` 完成整理：现行文档 4 份留根目录，已闭环交接/验收单全部移入 `docs/archive/`（只移不删）。
 
 ---
 
