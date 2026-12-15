@@ -13,6 +13,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -145,6 +147,8 @@ class PersistenceManager:
             "remember_login": cfg.remember_login,
             "login_session_saved_at": cfg.login_session_saved_at if write_secrets else "",
             "proxy_url": cfg.proxy_url,
+            "steam_direct": cfg.steam_direct,
+            "steam_proxy_fallback": cfg.steam_proxy_fallback,
             "buff_session": cfg.buff_session if write_secrets else "",
             "buff_device_id": cfg.buff_device_id if write_secrets else "",
             "strategy": cfg.strategy,
@@ -540,13 +544,15 @@ class InventorySnapshotCache:
                 pass
 
     def has_snapshot(self) -> bool:
-        return bool(self.valuations)
+        with self._lock:
+            return bool(self.valuations)
 
     def is_valid_for(self, steam_id: str) -> bool:
         sid = str(steam_id or "")
         if not sid:
             return False
-        return bool(self.valuations) and (not self.steam_id or self.steam_id == sid)
+        with self._lock:
+            return bool(self.valuations) and (not self.steam_id or self.steam_id == sid)
 
     def reset(self) -> None:
         with self._lock:
@@ -570,9 +576,33 @@ class InventorySnapshotCache:
             self.save()
 
     def active_listings_are_fresh(self, ttl_sec: float = 600.0) -> bool:
-        if self.active_listings_updated_at <= 0:
-            return False
-        return (time.time() - self.active_listings_updated_at) <= float(ttl_sec)
+        with self._lock:
+            if self.active_listings_updated_at <= 0:
+                return False
+            return (time.time() - self.active_listings_updated_at) <= float(ttl_sec)
+
+    def get_asset_ids_snapshot(self) -> Set[str]:
+        with self._lock:
+            return {str(a) for a in self.asset_index.keys()}
+
+    def get_valuation_copy(self, hash_name: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            entry = self.valuations.get(hash_name)
+            return dict(entry) if isinstance(entry, dict) else None
+
+    def price_cached_at(self, hash_name: str) -> float:
+        with self._lock:
+            try:
+                return float((self.valuations.get(hash_name) or {}).get("cached_at") or 0.0)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                return 0.0
+
+    def price_is_fresh(self, hash_name: str, ttl_sec: float) -> bool:
+        with self._lock:
+            if ttl_sec <= 0 or hash_name not in self.valuations:
+                return False
+            cached_at = self.price_cached_at(hash_name)
+            return cached_at > 0 and (time.time() - cached_at) <= float(ttl_sec)
 
     # -- diff engine ---------------------------------------------------
     @staticmethod
@@ -586,60 +616,89 @@ class InventorySnapshotCache:
                 cooldown[str(aid)] = g.market_hash_name
         return marketable, cooldown
 
-    def compute_diff(self, groups: List[InventoryGroup]) -> Dict[str, Any]:
-        prev_ids: Set[str] = set(self.asset_index)
-        curr_marketable, curr_cooldown = self._current_asset_maps(groups)
-        curr_ids = set(curr_marketable) | set(curr_cooldown)
+    def compute_diff(
+        self,
+        groups: List[InventoryGroup],
+        price_ttl_sec: Optional[float] = None,
+        cooldown_price_ttl_sec: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            prev_ids: Set[str] = set(self.asset_index)
+            curr_marketable, curr_cooldown = self._current_asset_maps(groups)
+            curr_ids = set(curr_marketable) | set(curr_cooldown)
 
-        added_ids = sorted(curr_ids - prev_ids)
-        removed_ids = sorted(prev_ids - curr_ids)
-        unfrozen_ids = sorted(
-            aid
-            for aid in curr_marketable
-            if self.asset_index.get(aid, {}).get("marketable") == 0
-        )
-        hash_by_id: Dict[str, str] = {}
-        hash_by_id.update(curr_cooldown)
-        hash_by_id.update(curr_marketable)
+            added_ids = sorted(curr_ids - prev_ids)
+            removed_ids = sorted(prev_ids - curr_ids)
+            unfrozen_ids = sorted(
+                aid
+                for aid in curr_marketable
+                if self.asset_index.get(aid, {}).get("marketable") == 0
+            )
+            hash_by_id: Dict[str, str] = {}
+            hash_by_id.update(curr_cooldown)
+            hash_by_id.update(curr_marketable)
 
-        added_hashes = sorted({hash_by_id[a] for a in added_ids if hash_by_id.get(a)})
-        removed_hashes = sorted(
-            {
-                self.asset_index[a].get("hash_name") or ""
-                for a in removed_ids
-            }
-            - {""}
-        )
-        new_hash_names = sorted(
-            {g.market_hash_name for g in groups if g.market_hash_name not in self.valuations}
-        )
-        stale_currency_hash_names = sorted(
-            {
-                g.market_hash_name
+            added_hashes = sorted({hash_by_id[a] for a in added_ids if hash_by_id.get(a)})
+            removed_hashes = sorted(
+                {
+                    self.asset_index[a].get("hash_name") or ""
+                    for a in removed_ids
+                }
+                - {""}
+            )
+            new_hash_names = sorted(
+                {g.market_hash_name for g in groups if g.market_hash_name not in self.valuations}
+            )
+            stale_currency_hash_names = sorted(
+                {
+                    g.market_hash_name
+                    for g in groups
+                    if g.market_hash_name in self.valuations
+                    and (
+                        self.valuations[g.market_hash_name].get("currency_verified") is not True
+                        or int(self.valuations[g.market_hash_name].get("currency") or 0) != 23
+                    )
+                }
+            )
+            stale_currency_set = set(stale_currency_hash_names)
+            stale_price_set: Set[str] = set()
+            if price_ttl_sec is not None:
+                for g in groups:
+                    h = g.market_hash_name
+                    if h not in self.valuations or h in stale_currency_set or g.excluded_self_use:
+                        continue
+                    if g.asset_ids:
+                        ttl = price_ttl_sec
+                    elif g.cooldown_asset_ids and cooldown_price_ttl_sec is not None:
+                        ttl = cooldown_price_ttl_sec
+                    else:
+                        continue
+                    if not self.price_is_fresh(h, ttl):
+                        stale_price_set.add(h)
+
+            stale_hashes = stale_currency_set | stale_price_set
+            cached_hashes = sum(
+                1
                 for g in groups
-                if g.market_hash_name in self.valuations
-                and (
-                    self.valuations[g.market_hash_name].get("currency_verified") is not True
-                    or int(self.valuations[g.market_hash_name].get("currency") or 0) != 23
-                )
+                if g.market_hash_name in self.valuations and g.market_hash_name not in stale_hashes
+            )
+            return {
+                "addedAssetIds": added_ids,
+                "removedAssetIds": removed_ids,
+                "unfrozenAssetIds": unfrozen_ids,
+                "addedHashes": added_hashes,
+                "removedHashes": removed_hashes,
+                "newHashNames": new_hash_names,
+                "staleCurrencyHashNames": stale_currency_hash_names,
+                "stalePriceHashNames": sorted(stale_price_set),
+                "stalePriceCount": len(stale_price_set),
+                "addedCount": len(added_ids),
+                "removedCount": len(removed_ids),
+                "unfrozenCount": len(unfrozen_ids),
+                "reusedHashCount": cached_hashes,
+                "totalHashCount": len(groups),
+                "firstRun": not prev_ids,
             }
-        )
-        cached_hashes = sum(1 for g in groups if g.market_hash_name in self.valuations)
-        return {
-            "addedAssetIds": added_ids,
-            "removedAssetIds": removed_ids,
-            "unfrozenAssetIds": unfrozen_ids,
-            "addedHashes": added_hashes,
-            "removedHashes": removed_hashes,
-            "newHashNames": new_hash_names,
-            "staleCurrencyHashNames": stale_currency_hash_names,
-            "addedCount": len(added_ids),
-            "removedCount": len(removed_ids),
-            "unfrozenCount": len(unfrozen_ids),
-            "reusedHashCount": cached_hashes,
-            "totalHashCount": len(groups),
-            "firstRun": not prev_ids,
-        }
 
     # -- restore / persist ---------------------------------------------
     def restore_valuations(
@@ -648,69 +707,72 @@ class InventorySnapshotCache:
         excluded_hashes: Optional[Set[str]] = None,
     ) -> List[ItemValuation]:
         """Rebuild valuations from cache for the given (fresh) groups."""
-        out: List[ItemValuation] = []
-        for g in groups:
-            data = self.valuations.get(g.market_hash_name)
-            if not data:
-                continue
-            if excluded_hashes is not None:
-                g.excluded_self_use = g.market_hash_name in excluded_hashes
-            try:
-                out.append(ItemValuation.from_cache_dict(data, g))
-            except Exception:
-                continue
-        return out
+        with self._lock:
+            out: List[ItemValuation] = []
+            for g in groups:
+                data = self.valuations.get(g.market_hash_name)
+                if not data:
+                    continue
+                if excluded_hashes is not None:
+                    g.excluded_self_use = g.market_hash_name in excluded_hashes
+                try:
+                    out.append(ItemValuation.from_cache_dict(data, g))
+                except Exception:
+                    continue
+            return out
 
     def snapshot_valuations(
         self, excluded_hashes: Optional[Set[str]] = None
     ) -> List[ItemValuation]:
         """Offline restore used at T+0.05s (before `/inventory` returns)."""
-        groups: List[InventoryGroup] = []
-        for hash_name, data in self.valuations.items():
-            assets = [str(a) for a in (data.get("assets") or [])]
-            cooldown = [str(a) for a in (data.get("cooldown_assets") or [])]
-            if not assets and not cooldown:
-                continue
-            groups.append(
-                InventoryGroup(
-                    market_hash_name=hash_name,
-                    market_name_cn=str(data.get("cn_name") or hash_name),
-                    app_id=int(data.get("app_id") or 730),
-                    context_id=int(data.get("context_id") or 2),
-                    is_commodity=bool(data.get("is_commodity")),
-                    item_type=str(data.get("item_type") or ""),
-                    asset_ids=assets,
-                    cooldown_asset_ids=cooldown,
-                    trade_protected_asset_ids=[
-                        str(a)
-                        for a in (data.get("trade_protected_assets") or [])
-                        if str(a) in cooldown
-                    ],
-                    excluded_self_use=(
-                        hash_name in (excluded_hashes or set())
-                    ),
-                    unit_buy_cost_cny=float(data.get("unit_buy_cost_cny") or 0.0),
-                    cooldown_until=str(data.get("cooldown_until") or ""),
-                    cooldown_remaining_days=float(
-                        data.get("cooldown_remaining_days") or 0.0
-                    ),
-                    cooldown_is_estimated=bool(data.get("cooldown_is_estimated")),
+        with self._lock:
+            groups: List[InventoryGroup] = []
+            for hash_name, data in self.valuations.items():
+                assets = [str(a) for a in (data.get("assets") or [])]
+                cooldown = [str(a) for a in (data.get("cooldown_assets") or [])]
+                if not assets and not cooldown:
+                    continue
+                groups.append(
+                    InventoryGroup(
+                        market_hash_name=hash_name,
+                        market_name_cn=str(data.get("cn_name") or hash_name),
+                        app_id=int(data.get("app_id") or 730),
+                        context_id=int(data.get("context_id") or 2),
+                        is_commodity=bool(data.get("is_commodity")),
+                        item_type=str(data.get("item_type") or ""),
+                        asset_ids=assets,
+                        cooldown_asset_ids=cooldown,
+                        trade_protected_asset_ids=[
+                            str(a)
+                            for a in (data.get("trade_protected_assets") or [])
+                            if str(a) in cooldown
+                        ],
+                        excluded_self_use=(
+                            hash_name in (excluded_hashes or set())
+                        ),
+                        unit_buy_cost_cny=float(data.get("unit_buy_cost_cny") or 0.0),
+                        cooldown_until=str(data.get("cooldown_until") or ""),
+                        cooldown_remaining_days=float(
+                            data.get("cooldown_remaining_days") or 0.0
+                        ),
+                        cooldown_is_estimated=bool(data.get("cooldown_is_estimated")),
+                    )
                 )
+            vals = self.restore_valuations(groups, excluded_hashes)
+            return sorted(
+                vals,
+                key=lambda v: (not v.group.excluded_self_use, v.group.quantity),
+                reverse=True,
             )
-        vals = self.restore_valuations(groups, excluded_hashes)
-        return sorted(
-            vals,
-            key=lambda v: (not v.group.excluded_self_use, v.group.quantity),
-            reverse=True,
-        )
 
     def history_fetched_at(self, hash_name: str) -> float:
         """v2.6: wall-clock of the last successful 30-day curve fetch."""
-        data = self.valuations.get(hash_name) or {}
-        try:
-            return float(data.get("history_fetched_at") or 0.0)
-        except (TypeError, ValueError):
-            return 0.0
+        with self._lock:
+            data = self.valuations.get(hash_name) or {}
+            try:
+                return float(data.get("history_fetched_at") or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
 
     def history_is_fresh(
         self, hash_name: str, ttl_sec: float, stale_tail_sec: float = 86400.0
@@ -721,31 +783,32 @@ class InventorySnapshotCache:
         here made the reuse window self-renewing: any refresh cadence shorter
         than the TTL froze the curve forever (the "stuck at 12-04" bug).
         """
-        data = self.valuations.get(hash_name)
-        if not data:
-            return False
-        fetched_at = self.history_fetched_at(hash_name)
-        if fetched_at <= 0:
-            # Legacy cache without the field, or a fetch that never succeeded.
-            return False
-        if (time.time() - fetched_at) > float(ttl_sec):
-            return False
-        # Scheme B fallback: a curve whose newest print lags > 24h is stale
-        # even inside the TTL.  Only applied when the curve has enough points
-        # to be trustworthy, so genuinely illiquid items don't punch through
-        # the reuse window on every single refresh.
-        history = ((data.get("metrics") or {}).get("history")) or []
-        if len(history) >= 24:
-            try:
-                last_ts = dt.datetime.strptime(
-                    str(history[-1].get("ts")), "%Y-%m-%d %H:%M:%S"
-                )
-            except (TypeError, ValueError, AttributeError):
-                return True
-            lag = (dt.datetime.utcnow() - last_ts).total_seconds()
-            if lag > float(stale_tail_sec):
+        with self._lock:
+            data = self.valuations.get(hash_name)
+            if not data:
                 return False
-        return True
+            fetched_at = self.history_fetched_at(hash_name)
+            if fetched_at <= 0:
+                # Legacy cache without the field, or a fetch that never succeeded.
+                return False
+            if (time.time() - fetched_at) > float(ttl_sec):
+                return False
+            # Scheme B fallback: a curve whose newest print lags > 24h is stale
+            # even inside the TTL.  Only applied when the curve has enough points
+            # to be trustworthy, so genuinely illiquid items don't punch through
+            # the reuse window on every single refresh.
+            history = ((data.get("metrics") or {}).get("history")) or []
+            if len(history) >= 24:
+                try:
+                    last_ts = dt.datetime.strptime(
+                        str(history[-1].get("ts")), "%Y-%m-%d %H:%M:%S"
+                    )
+                except (TypeError, ValueError, AttributeError):
+                    return True
+                lag = (dt.datetime.utcnow() - last_ts).total_seconds()
+                if lag > float(stale_tail_sec):
+                    return False
+            return True
 
     def record_history(self, hash_name: str, history: List[PricePoint]) -> bool:
         """v2.6: persist ONLY this item's freshly fetched curve + fetch time.
@@ -886,6 +949,7 @@ class ListedAssetLedger:
     STATUS_UNVERIFIED = "unverified"
     STATUS_FAILED = "failed"
     STATUS_CANCELLED = "cancelled"
+    STATUS_SOLD = "sold"
     STATUSES = (
         STATUS_PENDING_CONFIRMATION,
         STATUS_LISTED,
@@ -893,6 +957,7 @@ class ListedAssetLedger:
         STATUS_UNVERIFIED,
         STATUS_FAILED,
         STATUS_CANCELLED,
+        STATUS_SOLD,
     )
     BLOCKED_STATUSES = (
         STATUS_LISTED,
@@ -905,6 +970,10 @@ class ListedAssetLedger:
         self._lock = threading.RLock()
         self.path = path
         self.listed: Dict[str, Dict[str, Any]] = {}
+        self.load_corrupted: bool = False
+        self.corrupt_backup_path: str = ""
+        self.last_load_error: str = ""
+        self.last_save_error: str = ""
         self.load()
 
     @staticmethod
@@ -950,27 +1019,65 @@ class ListedAssetLedger:
             entry["listed_at"] = float(updated_at)
         return entry
 
+    def _backup_corrupt_file_locked(self) -> str:
+        if not self.path or not os.path.exists(self.path):
+            return ""
+        bak_path = f"{self.path}.corrupt.{int(time.time())}.bak"
+        try:
+            shutil.copy2(self.path, bak_path)
+            return bak_path
+        except Exception:
+            return ""
+
     def load(self) -> None:
         with self._lock:
+            self.load_corrupted = False
+            self.corrupt_backup_path = ""
+            self.last_load_error = ""
             if not os.path.exists(self.path):
                 return
             try:
                 with open(self.path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    if isinstance(data, dict):
-                        self.listed = {
-                            str(k): self._normalise_entry(str(k), v)
-                            for k, v in data.items()
-                        }
-            except Exception:
-                pass
+                if not isinstance(data, dict):
+                    raise ValueError("listed_assets.json 根节点不是 JSON 对象")
+                self.listed = {
+                    str(k): self._normalise_entry(str(k), v)
+                    for k, v in data.items()
+                }
+            except Exception as exc:
+                self.load_corrupted = True
+                self.last_load_error = str(exc)
+                self.corrupt_backup_path = self._backup_corrupt_file_locked()
+                try:
+                    sys.stderr.write(
+                        f"[SteamAutoFlip] WARNING: ListedAssetLedger load failed "
+                        f"({exc}); backup={self.corrupt_backup_path}\n"
+                    )
+                except Exception:
+                    pass
 
-    def save(self) -> None:
+    def save(self, *, force: bool = False) -> None:
         with self._lock:
+            if self.load_corrupted and not force:
+                msg = (
+                    f"台账文件加载损坏，已拒绝静默覆写原文件"
+                    f"（备份：{self.corrupt_backup_path or self.path}）"
+                )
+                self.last_save_error = msg
+                raise RuntimeError(msg)
             try:
                 _atomic_write_json(self.path, self.listed)
-            except Exception:
-                pass
+                self.last_save_error = ""
+            except Exception as exc:
+                self.last_save_error = str(exc)
+                try:
+                    sys.stderr.write(
+                        f"[SteamAutoFlip] ERROR: ListedAssetLedger save failed: {exc}\n"
+                    )
+                except Exception:
+                    pass
+                raise
 
     def _write(
         self,
@@ -990,6 +1097,13 @@ class ListedAssetLedger:
             old = self.listed.get(aid) or {}
             old_listing_id = str(old.get("listing_id") or "")
             new_listing_id = str(listing_id or "")
+            prev_status = str(old.get("status") or "")
+            if status in self.BLOCKED_STATUSES and prev_status in (
+                "", self.STATUS_CANCELLED, self.STATUS_FAILED, self.STATUS_SOLD
+            ):
+                listed_at_val = now
+            else:
+                listed_at_val = float(old.get("listed_at") or now)
             self.listed[aid] = {
                 "asset_id": aid,
                 "market_hash_name": market_hash_name or old.get("market_hash_name", ""),
@@ -1003,7 +1117,7 @@ class ListedAssetLedger:
                     if last_verified_at is not None
                     else (old.get("last_verified_at") or 0.0)
                 ),
-                "listed_at": float(old.get("listed_at") or now),
+                "listed_at": listed_at_val,
                 "updated_at": now,
                 "message": message or "",
             }
@@ -1101,6 +1215,25 @@ class ListedAssetLedger:
             last_verified_at=last_verified_at,
         )
 
+    def mark_sold(
+        self,
+        asset_id: str,
+        market_hash_name: str = "",
+        seller_cents: int = 0,
+        buyer_cny: float = 0.0,
+        message: str = "已确认售出",
+        listing_id: Optional[str] = None,
+        source: Optional[str] = None,
+        last_verified_at: Optional[float] = None,
+    ) -> None:
+        with self._lock:
+            if self.get_status(asset_id) not in ("", self.STATUS_UNVERIFIED, self.STATUS_SOLD):
+                return
+            self._write(
+                asset_id, market_hash_name, seller_cents, buyer_cny,
+                self.STATUS_SOLD, message, listing_id, source, last_verified_at,
+            )
+
     def mark_failed(
         self,
         asset_id: str,
@@ -1124,43 +1257,57 @@ class ListedAssetLedger:
         market_hash_name: str = "",
         message: str = "已撤单/下架",
     ) -> None:
-        old = self.listed.get(str(asset_id)) or {}
-        self._write(
-            asset_id,
-            market_hash_name or str(old.get("market_hash_name", "")),
-            int(old.get("seller_cents", 0)),
-            float(old.get("buyer_cny", 0.0)),
-            self.STATUS_CANCELLED,
-            message,
-        )
+        with self._lock:
+            old = self.listed.get(str(asset_id)) or {}
+            self._write(
+                asset_id,
+                market_hash_name or str(old.get("market_hash_name", "")),
+                int(old.get("seller_cents", 0)),
+                float(old.get("buyer_cny", 0.0)),
+                self.STATUS_CANCELLED,
+                message,
+            )
 
     def get_status(self, asset_id: str) -> str:
-        entry = self.listed.get(str(asset_id))
-        return str(entry.get("status", "")) if entry else ""
+        with self._lock:
+            entry = self.listed.get(str(asset_id))
+            return str(entry.get("status", "")) if entry else ""
 
     def is_listed(self, asset_id: str) -> bool:
         return self.get_status(asset_id) == self.STATUS_LISTED
 
     def is_blocked(self, asset_id: str, pending_ttl_sec: float = 1800.0) -> bool:
-        """Pure read: never mutates or persists a terminal state.
-
-        `pending_ttl_sec` is kept for backward-compatible call signatures only;
-        stale pending items are surfaced via :meth:`is_pending_stale` instead.
-        """
-        entry = self.listed.get(str(asset_id))
-        if not entry:
-            return False
-        return str(entry.get("status", "")) in self.BLOCKED_STATUSES
+        """Pure read: never mutates or persists a terminal state."""
+        with self._lock:
+            entry = self.listed.get(str(asset_id))
+            if not entry:
+                return False
+            return str(entry.get("status", "")) in self.BLOCKED_STATUSES
 
     def is_pending_stale(
         self, asset_id: str, pending_ttl_sec: float = 1800.0
     ) -> bool:
         """True when a pending item has waited longer than the reminder TTL."""
-        entry = self.listed.get(str(asset_id))
-        if not entry or str(entry.get("status", "")) != self.STATUS_PENDING_CONFIRMATION:
-            return False
-        updated = float(entry.get("updated_at", 0.0) or 0.0)
-        return (self._now() - updated) > float(pending_ttl_sec)
+        with self._lock:
+            entry = self.listed.get(str(asset_id))
+            if not entry or str(entry.get("status", "")) != self.STATUS_PENDING_CONFIRMATION:
+                return False
+            updated = float(entry.get("updated_at", 0.0) or 0.0)
+            return (self._now() - updated) > float(pending_ttl_sec)
+
+    def snapshot_entries(self) -> Dict[str, Dict[str, Any]]:
+        """Return a thread-safe shallow copy of all ledger entries."""
+        with self._lock:
+            return {
+                str(aid): dict(rec)
+                for aid, rec in self.listed.items()
+                if isinstance(rec, dict)
+            }
+
+    def get_entry_copy(self, asset_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            rec = self.listed.get(str(asset_id))
+            return dict(rec) if isinstance(rec, dict) else None
 
     def get_blocked_asset_ids(self, pending_ttl_sec: float = 1800.0) -> set:
         """Assets that must not be pushed again.  Pure read-only.
@@ -1186,6 +1333,125 @@ class ListedAssetLedger:
                 counts[status] += 1
             return counts
 
+    @staticmethod
+    def _is_inventory_fresh_for_entry(
+        entry: Dict[str, Any], inventory_synced_at: Optional[float]
+    ) -> bool:
+        if inventory_synced_at is None:
+            return True
+        sync_ts = float(inventory_synced_at or 0.0)
+        if sync_ts <= 0.0:
+            return False
+        listed_at = float(entry.get("listed_at") or 0.0)
+        return listed_at < sync_ts
+
+    def reconcile_unverified_with_sold_events(
+        self, sold_asset_ids, sold_listing_ids, sold_meta_by_aid=None,
+        sold_meta_by_lid=None, inventory_asset_ids=None,
+        inventory_synced_at: Optional[float] = None,
+    ) -> Dict[str, int]:
+        """Only positive evidence can release an unverified asset, even on partial pages.
+
+        Positive `/market/history` sold evidence always takes precedence over
+        local backpack membership, and backpack membership is only trusted when
+        the real inventory snapshot was synced strictly after `listed_at`.
+        """
+        assets = {str(a) for a in sold_asset_ids if a and str(a) != "0"}
+        listings = {str(lid) for lid in sold_listing_ids if lid and str(lid) != "0"}
+        inventory = {str(a) for a in (inventory_asset_ids or ())}
+        checked = sold = returned = 0
+        with self._lock:
+            now = self._now()
+            for aid, entry in self.listed.items():
+                if entry.get("status") != self.STATUS_UNVERIFIED:
+                    continue
+                checked += 1
+                lid = str(entry.get("listing_id") or "")
+                matched_by_aid = aid in assets
+                matched_by_lid = bool(lid and lid in listings)
+                sold_verified = False
+                if matched_by_aid or matched_by_lid:
+                    meta = (
+                        ((sold_meta_by_lid or {}).get(lid) if matched_by_lid else None)
+                        or ((sold_meta_by_aid or {}).get(aid) if matched_by_aid else None)
+                        or {}
+                    )
+                    event_lid = str(meta.get("listing_id") or "")
+                    event_name = meta.get("market_hash_name")
+                    name = entry.get("market_hash_name")
+                    event_ts = float(meta.get("time_event_sec") or 0)
+                    listed_at = float(entry.get("listed_at") or 0)
+                    if not (
+                        (not matched_by_aid and lid and event_lid and lid != event_lid)
+                        or (name and event_name and name != event_name)
+                        or (listed_at > 0 and 0 < event_ts < listed_at - 120)
+                    ):
+                        entry.update(
+                            status=self.STATUS_SOLD,
+                            source="steam_history",
+                            message="成交历史核销：已确认售出",
+                        )
+                        if event_lid:
+                            entry["listing_id"] = event_lid
+                        if event_ts > 0:
+                            entry["sold_at"] = event_ts
+                        sold += 1
+                        sold_verified = True
+                if not sold_verified:
+                    if aid in inventory and self._is_inventory_fresh_for_entry(
+                        entry, inventory_synced_at
+                    ):
+                        entry.update(
+                            status=self.STATUS_CANCELLED,
+                            source="inventory",
+                            message="已退回背包，可重新上架",
+                        )
+                        returned += 1
+                    else:
+                        continue
+                entry.update(last_verified_at=now, updated_at=now)
+            if sold or returned:
+                self.save()
+        return {
+            "checked": checked,
+            "resolved_sold": sold,
+            "returned_to_inventory": returned,
+            "remaining_unverified": checked - sold - returned,
+        }
+
+    def resolve_unverified(
+        self, asset_ids=None, market_hash_name="", resolution="sold", inventory_asset_ids=None,
+    ) -> Dict[str, int]:
+        if not isinstance(asset_ids, (list, set, frozenset)) or not asset_ids:
+            raise ValueError("必须指定至少一个待核对资产 ID")
+        if resolution not in (self.STATUS_SOLD, self.STATUS_CANCELLED):
+            raise ValueError("仅支持 sold 或 cancelled")
+        targets = {str(a) for a in asset_ids}
+        inventory = {str(a) for a in (inventory_asset_ids or ())}
+        if resolution == self.STATUS_SOLD:
+            source, message = "manual_confirmed", "用户手动确认已售出"
+        else:
+            source, message = "manual_cleared", "用户手动清理待核对"
+        updated = skipped = total = 0
+        with self._lock:
+            now = self._now()
+            for aid, entry in self.listed.items():
+                if entry.get("status") != self.STATUS_UNVERIFIED:
+                    continue
+                total += 1
+                if aid not in targets:
+                    continue
+                if aid in inventory:
+                    skipped += 1
+                    continue
+                entry.update(status=resolution, source=source, message=message,
+                             last_verified_at=now, updated_at=now)
+                updated += 1
+            if updated:
+                self.save()
+        return {"updated": updated, "skipped_in_inventory": skipped,
+                "remaining_unverified": total - updated}
+
     def reconcile_active_listings(
         self,
         active_asset_ids: set,
@@ -1194,15 +1460,10 @@ class ListedAssetLedger:
         pending_asset_ids: Optional[set] = None,
         on_hold_asset_ids: Optional[set] = None,
         inventory_asset_ids: Optional[set] = None,
+        snapshot_ts: Optional[float] = None,
+        inventory_synced_at: Optional[float] = None,
     ) -> Dict[str, int]:
-        """Reconcile the local ledger with a *classified* Steam response.
-
-        v2.7 rules:
-        - active -> listed; on-hold -> on_hold; pending -> pending_confirmation
-        - pending is never promoted to listed by being in `active`
-        - `complete=False` performs zero deletions/cancellations
-        - only a fully-verified response may release a local listing
-        """
+        """Reconcile the local ledger with a *classified* Steam response."""
         with self._lock:
             active = {str(a) for a in (active_asset_ids or set())}
             pending_classified = pending_asset_ids is not None
@@ -1257,18 +1518,26 @@ class ListedAssetLedger:
                         status == self.STATUS_PENDING_CONFIRMATION
                         and not pending_classified
                     ):
-                        # Backward-compatible callers that do not pass a
-                        # classified pending set must not promote pending to
-                        # listed based on `active` alone.
                         continue
                     _touch(aid, self.STATUS_LISTED, "对账确认已在售")
                     continue
                 if not complete:
-                    # A partial response proves nothing about absence.
+                    continue
+                if (
+                    snapshot_ts is not None
+                    and float(entry.get("updated_at") or 0.0) >= float(snapshot_ts)
+                ):
+                    # Entry was written/updated after this Steam snapshot started;
+                    # absence in an older snapshot must never downgrade it (TOCTOU).
                     continue
 
+                in_fresh_inv = (
+                    inventory is not None
+                    and aid in inventory
+                    and self._is_inventory_fresh_for_entry(entry, inventory_synced_at)
+                )
                 if status == self.STATUS_PENDING_CONFIRMATION:
-                    if inventory is not None and aid in inventory:
+                    if in_fresh_inv:
                         _touch(aid, self.STATUS_CANCELLED, "已退回背包，可重新上架")
                     else:
                         _touch(
@@ -1277,7 +1546,7 @@ class ListedAssetLedger:
                             "完整查询未返回该挂单且背包无此资产，待核对",
                         )
                 elif status in (self.STATUS_LISTED, self.STATUS_ON_HOLD):
-                    if inventory is not None and aid in inventory:
+                    if in_fresh_inv:
                         _touch(aid, self.STATUS_CANCELLED, "已退回背包，可重新上架")
                     else:
                         _touch(
@@ -1286,9 +1555,8 @@ class ListedAssetLedger:
                             "完整查询无记录，远端已下架/撤单（或已售出）",
                         )
                 elif status == self.STATUS_UNVERIFIED:
-                    if inventory is not None and aid in inventory:
+                    if in_fresh_inv:
                         _touch(aid, self.STATUS_CANCELLED, "已退回背包，可重新上架")
-                    # Otherwise keep it unverified: absence is not proof of sale.
 
             for aid in active:
                 if aid not in self.listed:

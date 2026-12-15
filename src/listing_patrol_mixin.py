@@ -40,6 +40,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
+import urllib.error
+import time
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -66,16 +69,29 @@ class ActiveListing:
     def age_days(self) -> float:
         if not self.listed_at:
             return 0.0
-        return (dt.datetime.utcnow() - self.listed_at).total_seconds() / 86400.0
+        listed_utc = (
+            self.listed_at.astimezone(dt.timezone.utc).replace(tzinfo=None)
+            if self.listed_at.tzinfo is not None
+            else self.listed_at
+        )
+        return (dt.datetime.utcnow() - listed_utc).total_seconds() / 86400.0
 
     def to_cache_dict(self) -> Dict[str, Any]:
         """v2.5 (Scheme C): serializable snapshot for inventory_cache.json."""
+        if self.listed_at is None:
+            listed_at_ts = 0
+        elif self.listed_at.tzinfo is not None:
+            listed_at_ts = int(self.listed_at.astimezone(dt.timezone.utc).timestamp())
+        else:
+            # listed_at is UTC-naive (from utcfromtimestamp); bind UTC explicitly
+            # so local-timezone .timestamp() never shifts by -UTC_OFFSET per restart.
+            listed_at_ts = int(self.listed_at.replace(tzinfo=dt.timezone.utc).timestamp())
         return {
             "listing_id": str(self.listing_id or ""),
             "asset_id": str(self.asset_id or ""),
             "market_hash_name": str(self.market_hash_name or ""),
             "buyer_pays_cny": round(float(self.buyer_pays_cny or 0.0), 2),
-            "listed_at_ts": int(self.listed_at.timestamp()) if self.listed_at else 0,
+            "listed_at_ts": listed_at_ts,
             "market_name_cn": str(self.market_name_cn or ""),
             "seller_receives_cny": round(float(self.seller_receives_cny or 0.0), 2),
             "status": str(self.status or "listed"),
@@ -115,31 +131,55 @@ def patrol_decision(
     current_ask1_cny: float = 0.0,
     daily_volume_7d: float = 0.0,
     urgent_hours: float = 36.0,
+    regime: str = "",
+    strategy: str = "",
+    vwap_7d_cny: float = 0.0,
+    t14_buyer_cny: float = 0.0,
+    now_utc: Optional[dt.datetime] = None,
 ) -> Tuple[bool, str]:
     """Decide whether an active listing should be cancelled and re-priced.
 
-    Supports:
-    1. Flash-pump protection (`is_pump=True`).
-    2. Target Sell-By Deadline proximity (`deadline_dt` vs `now`): proactively
-       cancels listings that risk not selling before the user's promotion deadline.
-    3. Stale listing age (`age >= relist_after_days`).
-    Returns ``(should_cancel, human_reason)``. Pure function, no I/O.
+    Clock contract:
+    - `listed_at` is UTC (UTC-naive or tz-aware) and is always compared against
+      `now_utc` (falling back to `now` when explicitly injected in tests, or
+      `dt.datetime.utcnow()` in production).
+    - `deadline_dt` is local wall-clock (from user YYYY-MM-DD) when naive, and
+      is compared against local `now` (or `dt.datetime.now()`). If `deadline_dt`
+      is tz-aware, both sides are normalized to UTC.
     """
     if is_pump:
         return True, "🚨 防卖飞：挂单后出现放量暴涨，立即撤单重挂高位"
 
-    def _norm_dt(val: Optional[dt.datetime]) -> Optional[dt.datetime]:
+    def _to_utc_naive(val: Optional[dt.datetime]) -> Optional[dt.datetime]:
         if val is None:
             return None
         if val.tzinfo is not None:
             return val.astimezone(dt.timezone.utc).replace(tzinfo=None)
         return val
 
-    now_ref = _norm_dt(now) or dt.datetime.utcnow()
-    listed_at = _norm_dt(listed_at)
-    deadline_dt = _norm_dt(deadline_dt)
+    def _to_local_naive(val: Optional[dt.datetime]) -> Optional[dt.datetime]:
+        if val is None:
+            return None
+        if val.tzinfo is not None:
+            return val.astimezone().replace(tzinfo=None)
+        return val
+
+    age_now_utc = (
+        _to_utc_naive(now_utc)
+        if now_utc is not None
+        else (_to_utc_naive(now) if now is not None else dt.datetime.utcnow())
+    )
+    listed_at_utc = _to_utc_naive(listed_at)
+
     if deadline_dt is not None:
-        hours_left = (deadline_dt - now_ref).total_seconds() / 3600.0
+        if deadline_dt.tzinfo is not None:
+            dl_utc = _to_utc_naive(deadline_dt)
+            hours_left = (dl_utc - age_now_utc).total_seconds() / 3600.0  # type: ignore[operator]
+        else:
+            deadline_now_local = (
+                _to_local_naive(now) if now is not None else dt.datetime.now()
+            )
+            hours_left = (deadline_dt - deadline_now_local).total_seconds() / 3600.0  # type: ignore[operator]
         if (
             0.0 < hours_left <= 12.0
             and current_ask1_cny > 0
@@ -169,9 +209,63 @@ def patrol_decision(
                 f"⏰ 临期阶梯下调：距截止日剩 {hours_left / 24.0:.1f} 天，高位阶梯单(¥{listed_buyer_cny:.2f})高于卖一超 4%，主动撤单改挂快出价",
             )
 
-    if not listed_at:
+    if current_ask1_cny > 0 and listed_buyer_cny > 0:
+        diff_cny = listed_buyer_cny - current_ask1_cny
+        age_hours = (
+            max(0.0, (age_now_utc - listed_at_utc).total_seconds() / 3600.0)
+            if listed_at_utc is not None
+            else None
+        )
+        drop_vs_7d = (
+            (1.0 - current_ask1_cny / vwap_7d_cny) if vwap_7d_cny > 0 else 0.0
+        )
+        reg = str(regime or "").upper()
+        st = str(strategy or "").upper()
+
+        if (
+            reg == "BLEED"
+            and diff_cny >= 0.05
+            and listed_buyer_cny > round(current_ask1_cny * 1.05, 2)
+            and (drop_vs_7d >= 0.07 or age_hours is None or age_hours >= 6.0)
+        ):
+            return (
+                True,
+                f"📉 阴跌防砸手里：市场进入阴跌期，挂单(¥{listed_buyer_cny:.2f})高出现卖一(¥{current_ask1_cny:.2f})超5%，主动撤单改挂快出价",
+            )
+        if (
+            drop_vs_7d >= 0.08
+            and diff_cny >= 0.05
+            and listed_buyer_cny > round(current_ask1_cny * 1.10, 2)
+        ):
+            return (
+                True,
+                f"📉 大跌防砸手里：现卖一(¥{current_ask1_cny:.2f})较7日均价已跌{drop_vs_7d*100:.1f}%，挂单(¥{listed_buyer_cny:.2f})偏高超10%，主动撤单止损跟调",
+            )
+        if st == "T1" and diff_cny >= 0.05 and (
+            listed_buyer_cny > round(current_ask1_cny * 1.12, 2)
+            or (
+                listed_buyer_cny > round(current_ask1_cny * 1.08, 2)
+                and (age_hours is None or age_hours >= 4.0)
+            )
+        ):
+            return (
+                True,
+                f"📉 T+1回落跟调：挂单(¥{listed_buyer_cny:.2f})偏离现卖一(¥{current_ask1_cny:.2f})过多，主动撤单贴近卖一快出",
+            )
+        if st == "T14" and diff_cny >= 0.05:
+            anchor_high = max(
+                round(current_ask1_cny * 1.25, 2),
+                round(t14_buyer_cny * 1.12, 2) if t14_buyer_cny > 0 else 0.0,
+            )
+            if listed_buyer_cny > anchor_high and (age_hours is None or age_hours >= 12.0):
+                return (
+                    True,
+                    f"📉 T+14高位脱节：挂单(¥{listed_buyer_cny:.2f})已明显脱离新波峰锚点(¥{anchor_high:.2f})，主动撤单下调防砸手里",
+                )
+
+    if not listed_at_utc:
         return False, "缺少挂单时间，无法判断是否滞销"
-    age = (now_ref - listed_at).total_seconds() / 86400.0
+    age = max(0.0, (age_now_utc - listed_at_utc).total_seconds() / 86400.0)
     if age >= relist_after_days:
         return True, f"⏳ 已挂单 {age:.1f} 天未成交，按新分位数重挂"
     return False, f"在售 {age:.1f} 天，尚未到重挂窗口"
@@ -301,7 +395,7 @@ class ListingPatrolMixin:
         return None
 
     def _parse_query_action_listings_response(
-        self, data: Any, category: str = "active"
+        self, data: Any, category: str = "active", cursor: int = 0
     ) -> Tuple[Optional[List[ActiveListing]], bool]:
         """Parse Steam 2026 SSR `/market/actions?q=QueryMyListings` response.
 
@@ -310,15 +404,14 @@ class ListingPatrolMixin:
         """
         if not isinstance(data, dict):
             return None, False
-        inner = (
-            data.get("data")
-            if isinstance(data.get("data"), dict)
-            and ("rgListings" in data["data"] or "eResult" in data["data"])
-            else data
-        )
-        if not isinstance(inner, dict) or (
-            "rgListings" not in inner and "eResult" not in inner
-        ):
+
+        def _has_query_keys(obj: Any) -> bool:
+            return isinstance(obj, dict) and (
+                "rgItems" in obj or "rgListings" in obj or "eResult" in obj
+            )
+
+        inner = data.get("data") if _has_query_keys(data.get("data")) else data
+        if not _has_query_keys(inner):
             return None, False
 
         e_res = inner.get("eResult")
@@ -329,6 +422,17 @@ class ListingPatrolMixin:
                 )
             raise RuntimeError(f"QueryMyListings 失败 (eResult={e_res})")
 
+        if "rgItems" in inner and isinstance(inner.get("rgItems"), list):
+            raw_rows = inner["rgItems"]
+            has_known_rows_key = True
+        elif "rgListings" in inner and isinstance(inner.get("rgListings"), list):
+            raw_rows = inner["rgListings"]
+            has_known_rows_key = True
+        else:
+            raw_rows = []
+            has_known_rows_key = False
+        self._last_query_raw_row_count = len(raw_rows)
+
         cfg_obj = getattr(self, "config", None)
         cfg_app_id = getattr(cfg_obj, "app_id", None)
         if cfg_obj is not None and hasattr(cfg_obj, "get_enabled_app_ids"):
@@ -338,7 +442,9 @@ class ListingPatrolMixin:
         else:
             allowed_app_ids = set()
         out: List[ActiveListing] = []
-        for entry in inner.get("rgListings") or []:
+        matched_app_rows = 0
+        now_ts = int(time.time())
+        for entry in raw_rows:
             if not isinstance(entry, dict):
                 continue
             listing = entry.get("listing") or entry
@@ -360,6 +466,7 @@ class ListingPatrolMixin:
                     pass
                 if allowed_app_ids and item_app_id not in allowed_app_ids:
                     continue
+            matched_app_rows += 1
 
             lid = str(listing.get("listingid") or "").strip()
             if not lid:
@@ -373,11 +480,17 @@ class ListingPatrolMixin:
                     fee_cents = int(listing.get("steam_fee_per_unit") or 0) + int(
                         listing.get("publisher_fee_per_unit") or 0
                     )
+                    if fee_cents <= 0:
+                        fee_cents = int(
+                            listing.get("fee_per_unit") or listing.get("fee") or 0
+                        )
                 else:
                     seller_cents = int(listing.get("price") or 0)
                     fee_cents = int(listing.get("steam_fee") or 0) + int(
                         listing.get("publisher_fee") or 0
                     )
+                    if fee_cents <= 0:
+                        fee_cents = int(listing.get("fee") or 0)
                 buyer_cents = seller_cents + fee_cents
                 if seller_cents > 0 and fee_cents == 0:
                     from src.models import SteamFeeCalculator
@@ -421,9 +534,13 @@ class ListingPatrolMixin:
                 market_low_cny = 0.0
 
             raw_status = int(listing.get("status") or 0)
+            try:
+                hold_until = int(listing.get("time_finish_hold") or 0)
+            except (TypeError, ValueError):
+                hold_until = 0
             if category == "pendingconfirmation" or raw_status == 17:
                 status_str = "pending_confirmation"
-            elif category == "onhold":
+            elif category == "onhold" or hold_until > now_ts:
                 status_str = "on_hold"
             else:
                 status_str = "listed"
@@ -456,18 +573,46 @@ class ListingPatrolMixin:
                     app_id=item_app_id,
                 )
             )
-        raw_rows = inner.get("rgListings") or []
-        if raw_rows and (
-            not out or all(float(getattr(x, "buyer_pays_cny", 0.0) or 0.0) <= 0 for x in out)
+        has_c_total = inner.get("cTotal") is not None
+        try:
+            c_total = int(inner.get("cTotal") or 0)
+        except (TypeError, ValueError):
+            c_total = 0
+
+        if not has_known_rows_key:
+            self.last_listings_fetch_complete = False
+            self.last_listings_error = (
+                "QueryMyListings 返回结构变更（缺少 rgItems/rgListings），已跳过对账"
+            )
+        elif has_c_total and int(cursor) < c_total and not raw_rows:
+            self.last_listings_fetch_complete = False
+            self.last_listings_error = (
+                f"QueryMyListings 返回 cTotal={c_total} 但游标 {cursor} 页为空，已跳过对账"
+            )
+        elif bool(inner.get("bMore")) and not raw_rows:
+            self.last_listings_fetch_complete = False
+            self.last_listings_error = (
+                f"QueryMyListings 游标 {cursor} 返回空页且 bMore=True，已跳过对账"
+            )
+        elif matched_app_rows > 0 and (
+            not out
+            or all(float(getattr(x, "buyer_pays_cny", 0.0) or 0.0) <= 0 for x in out)
         ):
             # Steam returned rows but none had a usable CNY price (schema/
-            # currency drift).  Never let this masquerade as a verified empty
+            # currency drift). Never let this masquerade as a verified empty
             # market or a valid 0-price listing.
             self.last_listings_fetch_complete = False
             self.last_listings_error = (
                 "QueryMyListings 返回结构或币种异常，已跳过对账"
             )
-        return out, bool(inner.get("bMore"))
+
+        if "bMore" in inner:
+            has_more = bool(inner.get("bMore"))
+        elif has_c_total:
+            has_more = len(raw_rows) > 0 and (int(cursor) + len(raw_rows) < c_total)
+        else:
+            has_more = False
+        return out, has_more
 
     def _parse_legacy_listings_page(
         self, data: Any, seen: set
@@ -555,6 +700,13 @@ class ListingPatrolMixin:
             fresh += 1
         return out, fresh, len(rows)
 
+    @staticmethod
+    def _listing_http_status(exc: Exception) -> int:
+        if isinstance(exc, urllib.error.HTTPError):
+            return exc.code
+        match = re.match(r"^HTTP(?: Error)?\s+(\d{3})\b", str(exc), re.I)
+        return int(match.group(1)) if match else 0
+
     def _query_my_listings_url(self, cursor: int, page_size: int, category: str) -> str:
         qp = json.dumps(
             [int(cursor), int(page_size), {"bGetAllData": True, "category": category}],
@@ -589,6 +741,16 @@ class ListingPatrolMixin:
             )
         try:
             return self.request_json(url, **kwargs)  # type: ignore[attr-defined]
+        except RuntimeError as exc:
+            # One fresh connection for a transient local transport failure.
+            # Only this read-only query is safe to repeat. Never retry an HTTP response.
+            cause = exc.__cause__
+            if not isinstance(cause, urllib.error.URLError) or not isinstance(
+                cause.reason, FileNotFoundError
+            ) or isinstance(cause, urllib.error.HTTPError):
+                raise
+            time.sleep(1.0)
+            return self.request_json(url, **kwargs)  # type: ignore[attr-defined]
         except TypeError:
             # Test doubles / legacy transports that only accept extra_headers.
             if fast_mode:
@@ -596,6 +758,489 @@ class ListingPatrolMixin:
                     url, extra_headers=extra_headers
                 )
             raise
+
+    def _can_use_ssr_listings_fallback(self) -> bool:
+        if not callable(getattr(self, "request_text", None)):
+            return False
+        if hasattr(self, "_listings_ssr_channel_open"):
+            return bool(self._listings_ssr_channel_open())  # type: ignore[attr-defined]
+        return True
+
+    def _request_listings_ssr_html(self, fast_mode: bool = True) -> str:
+        return self._request_market_ssr_html("activelistings", fast_mode)
+
+    def _request_market_ssr_html(self, page: str, fast_mode: bool) -> str:
+        url = f"{STEAM_COMMUNITY}/market/{page}"
+        extra_headers = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": f"{STEAM_COMMUNITY}/market/",
+        }
+        cfg = getattr(self, "config", None)
+        kwargs: Dict[str, Any] = {"extra_headers": extra_headers}
+        if fast_mode:
+            kwargs.update(
+                {
+                    "max_retries_override": max(
+                        1, int(getattr(cfg, "read_max_retries", 1) or 1)
+                    ),
+                    "timeout_override": max(
+                        8.0, float(getattr(cfg, "read_timeout_sec", 5.5) or 5.5)
+                    ),
+                    "backoff_429_override": 6.0,
+                }
+            )
+        try:
+            return self.request_text(url, **kwargs)  # type: ignore[attr-defined]
+        except RuntimeError as exc:
+            cause = exc.__cause__
+            if (
+                not isinstance(cause, urllib.error.URLError)
+                or not isinstance(cause.reason, FileNotFoundError)
+                or isinstance(cause, urllib.error.HTTPError)
+            ):
+                raise
+            time.sleep(1.0)
+            return self.request_text(url, **kwargs)  # type: ignore[attr-defined]
+        except TypeError:
+            if fast_mode:
+                return self.request_text(  # type: ignore[attr-defined]
+                    url, extra_headers=extra_headers
+                )
+            raise
+
+    def _market_ssr_queries(self, html_text: str, page: str, label: str) -> List[Any]:
+        m = re.search(
+            r'<script[^>]*\bid=["\']valve-ssr-data["\'][^>]*>(.*?)</script>',
+            str(html_text or ""),
+            re.IGNORECASE | re.DOTALL,
+        )
+        if not m:
+            low = str(html_text or "").lower()
+            if "/login" in low or "login_btn_signin" in low:
+                raise RuntimeError(f"Steam 登录态已过期 (HTTP 401)，无法读取市场{label}")
+            raise RuntimeError(f"Steam {label}页面 ({page}) 缺少 SSR 数据")
+        try:
+            ssr = json.loads(m.group(1))
+        except (ValueError, TypeError) as exc:
+            raise RuntimeError(f"Steam {label}页面 SSR 数据解析失败") from exc
+        if not isinstance(ssr, dict):
+            raise RuntimeError(f"Steam {label}页面 SSR 数据解析失败")
+
+        route = str(ssr.get("route") or "").strip().lower()
+        loader_data = ssr.get("loaderData") or []
+        ld0_raw = loader_data[0] if isinstance(loader_data, list) and loader_data else {}
+        if isinstance(ld0_raw, str):
+            try:
+                ld0 = json.loads(ld0_raw)
+            except (ValueError, TypeError):
+                ld0 = {}
+        else:
+            ld0 = ld0_raw
+        ssr_steamid = str(ld0.get("steamid") or "").strip() if isinstance(ld0, dict) else ""
+        if route.startswith("/login") or not ssr_steamid or ssr_steamid == "0":
+            raise RuntimeError(f"Steam 登录态已过期 (HTTP 401)，无法读取市场{label}")
+        cfg = getattr(self, "config", None)
+        cfg_steam_id = str(getattr(cfg, "steam_id", "") or "").strip()
+        if not cfg_steam_id:
+            cookie = str(getattr(cfg, "steam_login_secure", "") or "").strip()
+            prefix = re.match(r"([0-9]+)(?:\|\||%7C%7C)", cookie, re.IGNORECASE)
+            cfg_steam_id = prefix.group(1) if prefix else ""
+        if not cfg_steam_id or cfg_steam_id != ssr_steamid:
+            raise RuntimeError(
+                f"Steam 登录账号与当前配置不一致 (HTTP 401)，已拒绝{label}对账"
+            )
+
+        rc = ssr.get("renderContext") or {}
+        qd = rc.get("queryData") if isinstance(rc, dict) else None
+        if isinstance(qd, str):
+            try:
+                qd = json.loads(qd)
+            except (ValueError, TypeError) as exc:
+                raise RuntimeError(f"Steam {label}页面 SSR 数据解析失败") from exc
+        queries = qd.get("queries") if isinstance(qd, dict) else None
+        if not isinstance(queries, list):
+            raise RuntimeError(f"Steam {label}页面 ({page}) 缺少 SSR 数据")
+        return queries
+
+    def _extract_ssr_listings_payloads(self, html_text: str) -> Dict[str, Dict[str, Any]]:
+        queries = self._market_ssr_queries(html_text, "activelistings", "在售挂单")
+        payloads: Dict[str, Dict[str, Any]] = {}
+        for q in queries:
+            if not isinstance(q, dict):
+                continue
+            qk = q.get("queryKey")
+            if not (
+                isinstance(qk, list)
+                and len(qk) >= 3
+                and qk[0] == "listings"
+                and isinstance(qk[1], dict)
+            ):
+                continue
+            if qk[1].get("bGetAllData") is not True:
+                continue
+            try:
+                cursor_val = int(qk[2] or 0)
+            except (TypeError, ValueError):
+                continue
+            if cursor_val != 0:
+                continue
+            cat = str(qk[1].get("category") or "").strip().lower()
+            if cat not in ("active", "pendingconfirmation", "onhold"):
+                continue
+            st = q.get("state") or {}
+            if (
+                isinstance(st, dict)
+                and st.get("status") == "success"
+                and isinstance(st.get("data"), dict)
+            ):
+                payloads[cat] = st["data"]
+
+        if "active" not in payloads:
+            raise RuntimeError("Steam 挂单页面 (activelistings) 缺少在售挂单 SSR 数据")
+        return payloads
+
+    def _query_my_history_url(self, cursor: int, page_size: int) -> str:
+        qp = json.dumps([int(cursor), int(page_size)], separators=(",", ":"))
+        qs = urllib.parse.urlencode({"q": "QueryMyHistory", "qp": qp})
+        return f"{STEAM_COMMUNITY}/market/actions?{qs}"
+
+    def _extract_ssr_history_payload(self, html_text: str) -> Dict[str, Any]:
+        for query in self._market_ssr_queries(html_text, "history", "成交历史"):
+            if not isinstance(query, dict):
+                continue
+            key = query.get("queryKey")
+            state = query.get("state")
+            if (isinstance(key, list) and key and key[0] == "history"
+                    and isinstance(state, dict) and state.get("status") == "success"
+                    and isinstance(state.get("data"), dict)):
+                return state["data"]
+        raise RuntimeError("Steam 成交历史页面缺少有效的 SSR 数据")
+
+    @staticmethod
+    def _history_payload(data: Any) -> Dict[str, Any]:
+        if not isinstance(data, dict):
+            raise RuntimeError("Steam 成交历史格式异常")
+        payload = data["data"] if isinstance(data.get("data"), dict) else data
+        for result in (data.get("eResult", 1), payload.get("eResult", 1)):
+            if str(result) in ("15", "21", "24"):
+                raise RuntimeError("Steam 登录态已过期 (HTTP 401)，无法读取成交历史")
+            if str(result) != "1":
+                raise RuntimeError("Steam 成交历史请求失败，未进行核销")
+        if not isinstance(payload.get("rgItems"), list):
+            raise RuntimeError("Steam 成交历史响应无效，未进行核销")
+        return payload
+
+    def _parse_history_sale_events(self, data: Any, cursor: int = 0) -> Tuple[
+        set, set, Dict[str, Any], Dict[str, Any], float, int, bool
+    ]:
+        payload = self._history_payload(data)
+        rows = payload["rgItems"]
+        total = int(payload.get("cTotal") or 0)
+        more = bool(payload.get("bMore")) or cursor + len(rows) < total
+        by_aid: Dict[str, Any] = {}
+        by_lid: Dict[str, Any] = {}
+        oldest = 0.0
+        cfg = getattr(self, "config", None)
+        allowed = ({str(a) for a in cfg.get_enabled_app_ids()}
+                   if hasattr(cfg, "get_enabled_app_ids") else set())
+
+        def identifier(value: Any) -> str:
+            if type(value) not in (int, str):
+                return ""
+            text = str(value).strip()
+            return text if text != "0" else ""
+
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                ts = float(row.get("time_event") or 0)
+            except (TypeError, ValueError, OverflowError):
+                ts = 0.0
+            if not 0 < ts < float("inf"):
+                ts = 0.0
+            if ts >= 1e12:
+                ts /= 1000.0
+            if ts > 0 and (not oldest or ts < oldest):
+                oldest = ts
+            if row.get("event_type") != 3:
+                continue
+            listing = row.get("listing")
+            if not isinstance(listing, dict):
+                continue
+            asset = listing.get("asset") or {}
+            desc = row.get("description") or {}
+            purchase = row.get("purchase") or {}
+            if not all(isinstance(obj, dict) for obj in (asset, desc, purchase)):
+                continue
+            apps = {str(obj["appid"]) for obj in (asset, desc) if obj.get("appid") is not None}
+            if len(apps) > 1 or (allowed and apps - allowed):
+                continue
+            # Keep the original currency. Never substitute proceeds for a ledger price.
+            lid = identifier(listing.get("listingid"))
+            meta = {"listing_id": lid, "appid": asset.get("appid") or desc.get("appid"),
+                    "time_event_sec": ts, "received_amount": purchase.get("received_amount"),
+                    "received_currencyid": purchase.get("received_currencyid"),
+                    "market_hash_name": str(desc.get("market_hash_name") or "")}
+            for field in ("id", "unowned_id", "original_id"):
+                aid = identifier(asset.get(field))
+                if aid:
+                    by_aid.setdefault(aid, meta)
+            if lid:
+                by_lid.setdefault(lid, meta)
+        return set(by_aid), set(by_lid), by_aid, by_lid, oldest, total, more
+
+    def fetch_market_sale_history(
+        self, max_pages: int = 5, page_size: int = 50, min_event_ts: float = 0.0,
+        fast_mode: bool = True, force_probe: bool = False,
+    ) -> Dict[str, Any]:
+        """Read positive sale evidence. Manual probes also respect both 429 cooldowns."""
+        if max_pages < 1 or page_size < 1:
+            raise ValueError("成交历史页数和每页条数必须为正数")
+        meta_by_aid: Dict[str, Any] = {}
+        meta_by_lid: Dict[str, Any] = {}
+        scanned = 0
+        pages_scanned = 0
+        last_source = ""
+        headers = self._listing_headers()
+        headers["Referer"] = f"{STEAM_COMMUNITY}/market/history"
+        for ssr in (False, True):
+            if not self._sale_history_channel_open(ssr):
+                continue
+            if ssr and page_size == 50 and scanned > 0 and scanned % 50 == 0:
+                start_page = scanned // 50
+                cursor = scanned
+            else:
+                start_page = 0
+                cursor = 0
+            channel_pages = start_page
+            prev_page_sig = None
+            more = True
+            try:
+                for page_idx in range(start_page, max_pages):
+                    if ssr:
+                        page_path = "history" if page_idx == 0 else f"history?p={page_idx + 1}"
+                        html = self._request_market_ssr_html(page_path, fast_mode)
+                        data = self._extract_ssr_history_payload(html)
+                    else:
+                        url = self._query_my_history_url(cursor, page_size)
+                        data = self._request_listings_json(url, headers, fast_mode)
+                    _, _, by_aid, by_lid, oldest, _, more = (
+                        self._parse_history_sale_events(data, cursor)
+                    )
+                    payload = data["data"] if isinstance(data.get("data"), dict) else data
+                    rows = payload["rgItems"]
+                    count = len(rows)
+                    if not count:
+                        if cursor == 0 and more:
+                            raise RuntimeError("Steam 成交历史分页异常，未进行核销")
+                        more = False
+                        break
+                    if page_idx > start_page:
+                        first_row = rows[0] if isinstance(rows[0], dict) else {}
+                        last_row = rows[-1] if isinstance(rows[-1], dict) else {}
+                        first_lid = (
+                            (first_row.get("listing") or {}).get("listingid")
+                            if isinstance(first_row.get("listing"), dict)
+                            else None
+                        )
+                        last_lid = (
+                            (last_row.get("listing") or {}).get("listingid")
+                            if isinstance(last_row.get("listing"), dict)
+                            else None
+                        )
+                        page_sig = (
+                            count,
+                            first_row.get("time_event"),
+                            first_lid,
+                            last_row.get("time_event"),
+                            last_lid,
+                        )
+                        if prev_page_sig is not None and page_sig == prev_page_sig:
+                            more = True
+                            break
+                        prev_page_sig = page_sig
+                    else:
+                        first_row = rows[0] if isinstance(rows[0], dict) else {}
+                        last_row = rows[-1] if isinstance(rows[-1], dict) else {}
+                        first_lid = (
+                            (first_row.get("listing") or {}).get("listingid")
+                            if isinstance(first_row.get("listing"), dict)
+                            else None
+                        )
+                        last_lid = (
+                            (last_row.get("listing") or {}).get("listingid")
+                            if isinstance(last_row.get("listing"), dict)
+                            else None
+                        )
+                        prev_page_sig = (
+                            count,
+                            first_row.get("time_event"),
+                            first_lid,
+                            last_row.get("time_event"),
+                            last_lid,
+                        )
+                    for aid, meta in by_aid.items():
+                        meta_by_aid.setdefault(aid, meta)
+                    for lid, meta in by_lid.items():
+                        meta_by_lid.setdefault(lid, meta)
+                    cursor += count
+                    # SSR covers the first page again if a later JSON page hit 429.
+                    scanned = max(scanned, cursor)
+                    channel_pages += 1
+                    pages_scanned = max(pages_scanned, channel_pages)
+                    last_source = "history_ssr" if ssr else "query_my_history"
+                    if not more or (min_event_ts and oldest and oldest <= min_event_ts):
+                        break
+                return {
+                    "ok": True, "rate_limited": False, "partial_rate_limited": False,
+                    "complete": not more,
+                    "sold_asset_ids": set(meta_by_aid), "sold_listing_ids": set(meta_by_lid),
+                    "meta_by_aid": meta_by_aid, "meta_by_lid": meta_by_lid,
+                    "events_scanned": scanned, "pages_scanned": pages_scanned, "error": "",
+                    "source": "history_ssr" if ssr else "query_my_history",
+                }
+            except Exception as exc:
+                status = self._listing_http_status(exc)
+                if status in (401, 403):
+                    raise RuntimeError("Steam 登录态已过期 (HTTP 401)，无法读取成交历史") from exc
+                if status == 429:
+                    self._trip_sale_history_breaker(ssr)
+                    if ssr and scanned > 0:
+                        return {
+                            "ok": True, "rate_limited": False, "partial_rate_limited": True,
+                            "complete": False,
+                            "sold_asset_ids": set(meta_by_aid), "sold_listing_ids": set(meta_by_lid),
+                            "meta_by_aid": meta_by_aid, "meta_by_lid": meta_by_lid,
+                            "events_scanned": scanned, "pages_scanned": pages_scanned, "error": "",
+                            "source": last_source or "history_ssr",
+                        }
+                    continue
+                if ssr and scanned > 0:
+                    return {
+                        "ok": True, "rate_limited": False, "partial_rate_limited": False,
+                        "complete": False,
+                        "sold_asset_ids": set(meta_by_aid), "sold_listing_ids": set(meta_by_lid),
+                        "meta_by_aid": meta_by_aid, "meta_by_lid": meta_by_lid,
+                        "events_scanned": scanned, "pages_scanned": pages_scanned,
+                        "error": str(exc),
+                        "source": last_source or "query_my_history",
+                    }
+                raise
+
+        if scanned > 0:
+            return {
+                "ok": True, "rate_limited": False, "partial_rate_limited": True,
+                "complete": False,
+                "sold_asset_ids": set(meta_by_aid), "sold_listing_ids": set(meta_by_lid),
+                "meta_by_aid": meta_by_aid, "meta_by_lid": meta_by_lid,
+                "events_scanned": scanned, "pages_scanned": pages_scanned, "error": "",
+                "source": last_source,
+            }
+
+        return {
+            "ok": False, "rate_limited": True, "partial_rate_limited": False, "complete": False,
+            "sold_asset_ids": set(), "sold_listing_ids": set(),
+            "meta_by_aid": {}, "meta_by_lid": {}, "events_scanned": 0, "pages_scanned": 0,
+            "source": "", "error": "Steam 成交历史两个通道均被限流 (HTTP 429)，请稍后再试",
+        }
+
+    def _fetch_my_listings_from_ssr_page(
+        self,
+        fast_mode: bool = True,
+        existing_items: Optional[List[ActiveListing]] = None,
+        existing_seen: Optional[set] = None,
+        skip_categories: Optional[set] = None,
+    ) -> List[ActiveListing]:
+        try:
+            html_text = self._request_listings_ssr_html(fast_mode=fast_mode)
+        except Exception as exc:
+            status = self._listing_http_status(exc)
+            if status in (401, 403):
+                self.last_listings_fetch_complete = False
+                self.last_listings_rate_limited = False
+                self.last_listings_error = str(exc)
+                raise RuntimeError(
+                    f"Steam 登录态已过期 (HTTP {status})，无法读取市场在售挂单"
+                ) from exc
+            if status == 429:
+                if hasattr(self, "_trip_listings_ssr_breaker"):
+                    self._trip_listings_ssr_breaker(str(exc))  # type: ignore[attr-defined]
+                self.last_listings_fetch_complete = False
+                self.last_listings_error = str(exc)
+                raise RuntimeError(
+                    "HTTP 429 (activelistings SSR)，挂单接口已暂停请求"
+                ) from exc
+            self.last_listings_fetch_complete = False
+            self.last_listings_rate_limited = False
+            self.last_listings_error = str(exc)
+            raise
+
+        try:
+            payloads = self._extract_ssr_listings_payloads(html_text)
+        except Exception as exc:
+            self.last_listings_fetch_complete = False
+            self.last_listings_rate_limited = False
+            self.last_listings_error = str(exc)
+            raise
+
+        if hasattr(self, "_listings_ssr_available"):
+            self._listings_ssr_available = True  # type: ignore[attr-defined]
+            self._listings_ssr_breaker_until = 0.0  # type: ignore[attr-defined]
+        self.last_listings_rate_limited = False
+        skip = set(skip_categories or set())
+        if not isinstance(getattr(self, "last_listings_categories_ok", None), dict):
+            self.last_listings_categories_ok = {
+                "active": False,
+                "pendingconfirmation": False,
+                "onhold": False,
+            }
+        skipped_all_ok = all(
+            bool(self.last_listings_categories_ok.get(c, False)) for c in skip
+        )
+        self.last_listings_error = "" if skipped_all_ok else str(
+            getattr(self, "last_listings_error", "") or ""
+        )
+        self.last_listings_fetch_complete = skipped_all_ok
+
+        out = list(existing_items or [])
+        seen = set(existing_seen or set())
+
+        for cat in ("active", "pendingconfirmation", "onhold"):
+            if cat in skip:
+                if not self.last_listings_categories_ok.get(cat, False):
+                    self.last_listings_fetch_complete = False
+                continue
+            if cat not in payloads:
+                self.last_listings_fetch_complete = False
+                self.last_listings_categories_ok[cat] = False
+                if not self.last_listings_error:
+                    self.last_listings_error = f"挂单页面缺少 {cat} 分类数据，已跳过对账"
+                continue
+            cat_items, has_more = self._parse_query_action_listings_response(
+                payloads[cat], cat, cursor=0
+            )
+            if cat_items is None or self.last_listings_error:
+                self.last_listings_fetch_complete = False
+                self.last_listings_categories_ok[cat] = False
+                continue
+            for item in cat_items:
+                if item.listing_id not in seen:
+                    seen.add(item.listing_id)
+                    out.append(item)
+            if has_more:
+                self.last_listings_fetch_complete = False
+                self.last_listings_categories_ok[cat] = False
+                c_total = payloads[cat].get("cTotal") or len(cat_items)
+                self.last_listings_error = (
+                    f"挂单分类 {cat} 共 {c_total} 件超过首屏 50 件，分页接口限流中，已保留本地挂单不删减"
+                )
+            else:
+                self.last_listings_categories_ok[cat] = True
+
+        if not all(self.last_listings_categories_ok.values()):
+            self.last_listings_fetch_complete = False
+        return out
 
     def fetch_my_active_listings(
         self,
@@ -616,7 +1261,7 @@ class ListingPatrolMixin:
         * Respects the session-level 429 breaker (`_listings_channel_open`);
         * Uses `fast_mode` (1 attempt, 5.5s timeout, 6s 429 backoff) so a 429
           never stalls startup for ~297 seconds;
-        * Trips the 10-minute breaker immediately on HTTP 429 / retry exhaustion
+        * Trips the 10-minute breaker only on HTTP 429
           and does NOT fall back to the dead `/market/mylistings/render/` URL.
         """
         if hasattr(self, "_listings_channel_open") and not self._listings_channel_open(  # type: ignore[attr-defined]
@@ -638,9 +1283,10 @@ class ListingPatrolMixin:
             "x-valve-request-type": "queryAction",
             "Accept": "application/json",
         }
-        page_size = min(max(1, int(count or 50)), 50)
+        page_size = 50
         cursor = int(start or 0)
 
+        self.last_listings_rate_limited = False
         # First probe: Steam 2026 QueryMyListings (active)
         self.last_listings_fetch_complete = True
         self.last_listings_categories_ok = {
@@ -649,6 +1295,22 @@ class ListingPatrolMixin:
             "onhold": False,
         }
         self.last_listings_error = ""
+        query_open = (
+            self._listings_query_channel_open()  # type: ignore[attr-defined]
+            if hasattr(self, "_listings_query_channel_open")
+            else True
+        )
+        if not query_open:
+            if self._can_use_ssr_listings_fallback():
+                return self._fetch_my_listings_from_ssr_page(fast_mode=fast_mode)
+            rem = (
+                self.listings_breaker_remaining_sec()  # type: ignore[attr-defined]
+                if hasattr(self, "listings_breaker_remaining_sec")
+                else 600
+            )
+            raise RuntimeError(
+                f"Steam 挂单接口 (QueryMyListings) 处于 429 限流保护期，将在 {rem}s 后自动恢复"
+            )
         if not include_secondary_categories:
             # Not querying pending/onhold means the result is never "complete";
             # callers must not use it to delete/cancel local ledger rows.
@@ -661,7 +1323,7 @@ class ListingPatrolMixin:
                 first_url, extra_headers=query_headers, fast_mode=fast_mode
             )
             parsed_first, b_more = self._parse_query_action_listings_response(
-                first_data, "active"
+                first_data, "active", cursor=cursor
             )
             if parsed_first is None:
                 # Mocked or legacy payload shape: handle with legacy parser
@@ -669,44 +1331,63 @@ class ListingPatrolMixin:
                 legacy_first_page = first_data
                 use_legacy = True
             else:
-                self.last_listings_categories_ok["active"] = True
                 if hasattr(self, "_listings_available"):
                     self._listings_available = True  # type: ignore[attr-defined]
                     self._listings_breaker_until = 0.0  # type: ignore[attr-defined]
                     self.last_listings_rate_limited = False  # type: ignore[attr-defined]
-                    self.last_listings_error = ""  # type: ignore[attr-defined]
+                if not self.last_listings_error:
+                    self.last_listings_categories_ok["active"] = True
                 for item in parsed_first:
                     if item.listing_id not in seen:
                         seen.add(item.listing_id)
                         out.append(item)
-                # Paginate remaining active pages if bMore
+                # Paginate remaining active pages using actual raw_rows length
                 page = 1
-                next_cursor = cursor + page_size
+                first_step = int(getattr(self, "_last_query_raw_row_count", 0) or 0)
+                next_cursor = cursor + first_step
+                if b_more and first_step <= 0:
+                    self.last_listings_fetch_complete = False
+                    self.last_listings_categories_ok["active"] = False
+                    if not self.last_listings_error:
+                        self.last_listings_error = "QueryMyListings 首屏空页但 bMore=True，已跳过对账"
+                    b_more = False
                 while b_more and page < max_pages:
-                    p_url = self._query_my_listings_url(next_cursor, 25, "active")
+                    p_url = self._query_my_listings_url(next_cursor, page_size, "active")
                     p_data = self._request_listings_json(
                         p_url, extra_headers=query_headers, fast_mode=fast_mode
                     )
                     p_items, b_more = self._parse_query_action_listings_response(
-                        p_data, "active"
+                        p_data, "active", cursor=next_cursor
                     )
-                    if p_items is None:
+                    step = int(getattr(self, "_last_query_raw_row_count", 0) or 0)
+                    if p_items is None or self.last_listings_error:
                         self.last_listings_fetch_complete = False
                         self.last_listings_categories_ok["active"] = False
-                        self.last_listings_error = (
-                            "QueryMyListings 分页结构异常，已跳过对账"
-                        )
+                        if not self.last_listings_error:
+                            self.last_listings_error = (
+                                "QueryMyListings 分页结构异常，已跳过对账"
+                            )
                         break
                     for item in p_items:
                         if item.listing_id not in seen:
                             seen.add(item.listing_id)
                             out.append(item)
-                    if not p_items and not b_more:
+                    if step <= 0:
+                        if b_more:
+                            self.last_listings_fetch_complete = False
+                            self.last_listings_categories_ok["active"] = False
+                            if not self.last_listings_error:
+                                self.last_listings_error = "QueryMyListings 分页游标停滞，已跳过对账"
                         break
-                    next_cursor += 25
+                    next_cursor += step
                     page += 1
                 if b_more:
                     self.last_listings_fetch_complete = False
+                    self.last_listings_categories_ok["active"] = False
+                    if not self.last_listings_error:
+                        self.last_listings_error = (
+                            f"QueryMyListings active 超过最大分页上限 ({max_pages} 页)，已跳过对账"
+                        )
 
                 # Fetch pendingconfirmation and onhold categories
                 if include_secondary_categories:
@@ -716,7 +1397,7 @@ class ListingPatrolMixin:
                         cat_page = 0
                         cat_more = True
                         while cat_more and cat_page < max_pages:
-                            c_sz = 50 if cat_page == 0 else 25
+                            c_sz = page_size
                             c_url = self._query_my_listings_url(cat_cursor, c_sz, cat)
                             try:
                                 c_data = self._request_listings_json(
@@ -726,7 +1407,7 @@ class ListingPatrolMixin:
                                 )
                                 c_items, cat_more = (
                                     self._parse_query_action_listings_response(
-                                        c_data, cat
+                                        c_data, cat, cursor=cat_cursor
                                     )
                                 )
                             except Exception as cat_exc:
@@ -734,57 +1415,73 @@ class ListingPatrolMixin:
                                 self.last_listings_categories_ok[cat] = False
                                 self.last_listings_error = str(cat_exc)
                                 cat_msg = str(cat_exc)
-                                if "429" in cat_msg or "最大重试" in cat_msg:
+                                if self._listing_http_status(cat_exc) == 429:
                                     if hasattr(self, "_trip_listings_breaker"):
                                         self._trip_listings_breaker(cat_msg)  # type: ignore[attr-defined]
+                                    if self._can_use_ssr_listings_fallback():
+                                        skip = (
+                                            {"active"}
+                                            if self.last_listings_categories_ok.get("active")
+                                            else None
+                                        )
+                                        return self._fetch_my_listings_from_ssr_page(
+                                            fast_mode=fast_mode,
+                                            existing_items=out,
+                                            existing_seen=seen,
+                                            skip_categories=skip,
+                                        )
                                 secondary_abort = True
                                 break
-                            if c_items is None:
+                            c_step = int(getattr(self, "_last_query_raw_row_count", 0) or 0)
+                            if c_items is None or self.last_listings_error:
                                 self.last_listings_fetch_complete = False
                                 self.last_listings_categories_ok[cat] = False
-                                self.last_listings_error = (
-                                    f"QueryMyListings {cat} 分类结构异常，已跳过对账"
-                                )
+                                if not self.last_listings_error:
+                                    self.last_listings_error = (
+                                        f"QueryMyListings {cat} 分类结构异常，已跳过对账"
+                                    )
                                 secondary_abort = True
                                 break
                             for item in c_items:
                                 if item.listing_id not in seen:
                                     seen.add(item.listing_id)
                                     out.append(item)
-                            if not c_items and not cat_more:
+                            if c_step <= 0:
+                                if cat_more:
+                                    self.last_listings_fetch_complete = False
+                                    self.last_listings_categories_ok[cat] = False
+                                    if not self.last_listings_error:
+                                        self.last_listings_error = (
+                                            f"QueryMyListings {cat} 分页游标停滞，已跳过对账"
+                                        )
+                                    secondary_abort = True
                                 break
-                            cat_cursor += c_sz
+                            cat_cursor += c_step
                             cat_page += 1
                         if secondary_abort:
-                            # A 429 / parse failure on one category must stop the
-                            # whole secondary pass instead of hammering the next
-                            # category into the same rate limit.
                             break
                         if cat_more:
                             self.last_listings_fetch_complete = False
+                            self.last_listings_categories_ok[cat] = False
                         else:
                             self.last_listings_categories_ok[cat] = True
                     if secondary_abort:
                         return out
                 return out
         except Exception as exc:
-            msg = str(exc)
-            if "401" in msg or "403" in msg or "过期" in msg:
-                raise RuntimeError(
-                    f"Steam 登录态已过期 ({msg})，无法读取市场在售挂单"
-                ) from exc
-            if (
-                "429" in msg
-                or "超过最大重试次数" in msg
-                or "timed out" in msg.lower()
-                or "网络错误" in msg
-            ):
+            self.last_listings_fetch_complete = False
+            self.last_listings_error = str(exc)
+            status = self._listing_http_status(exc)
+            if status in (401, 403):
+                raise RuntimeError(f"Steam 登录态已过期 (HTTP {status})，无法读取市场在售挂单") from exc
+            if status == 429:
                 if hasattr(self, "_trip_listings_breaker"):
-                    self._trip_listings_breaker(msg)  # type: ignore[attr-defined]
-                raise RuntimeError(
-                    f"Steam 挂单接口暂时限流 (429/超时)，已启用 10 分钟熔断保护: {msg}"
-                ) from exc
-            use_legacy = True
+                    self._trip_listings_breaker(str(exc))
+                if self._can_use_ssr_listings_fallback():
+                    return self._fetch_my_listings_from_ssr_page(fast_mode=fast_mode)
+                raise RuntimeError("HTTP 429 (QueryMyListings)，挂单接口已暂停请求") from exc
+            # Do not turn transport failures into HTTP 429 or retry the retired endpoint.
+            raise
 
         if use_legacy:
             # Legacy `/market/mylistings/render/` only returns active listings
@@ -800,12 +1497,9 @@ class ListingPatrolMixin:
                 if page == 0 and legacy_first_page is not None:
                     data = legacy_first_page
                 else:
-                    qs = urllib.parse.urlencode(
-                        {"query": "", "start": cursor, "count": count, "norender": 1}
-                    )
-                    url = f"{STEAM_COMMUNITY}/market/mylistings/render/?{qs}"
+                    url = self._query_my_listings_url(cursor, page_size, "active")
                     data = self._request_listings_json(
-                        url, extra_headers=self._listing_headers(), fast_mode=fast_mode
+                        url, extra_headers=query_headers, fast_mode=fast_mode
                     )
                 page_items, fresh, row_count = self._parse_legacy_listings_page(
                     data, seen
@@ -872,10 +1566,7 @@ class ListingPatrolMixin:
                 return False, f"撤单失败 ({listing_id}): 未识别的响应字段"
             return False, f"撤单失败 ({listing_id}): Steam 返回异常结构"
         except Exception as e:  # network / HTTP 4xx-5xx
-            err_str = str(e)
-            if hasattr(self, "_mutation_action") and any(
-                code in err_str for code in ("404", "405", "400")
-            ):
+            if hasattr(self, "_mutation_action") and self._listing_http_status(e) in (400, 404, 405):
                 try:
                     res = self._mutation_action(  # type: ignore[attr-defined]
                         "/market/actions", "CancelSellListing", str(listing_id)
@@ -884,6 +1575,7 @@ class ListingPatrolMixin:
                         isinstance(res, dict) and int(res.get("eResult") or 0) == 1
                     ):
                         return True, f"已撤回挂单 {listing_id}"
+                    return False, f"撤单失败 ({listing_id}): CancelSellListing 返回异常 ({res})"
                 except Exception as mut_exc:
                     return False, f"撤单失败 ({listing_id}): {mut_exc}"
             return False, f"撤单失败 ({listing_id}): {e}"

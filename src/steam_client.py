@@ -11,7 +11,10 @@ SteamDT / CSQAQ open-platform checks, and `POST /market/sellitem/`.
 from __future__ import annotations
 
 import datetime as dt
+import http.client
+import socket
 import json
+import math
 import os
 import random
 import re
@@ -34,6 +37,11 @@ from src.models import (
     SteamFeeCalculator,
 )
 
+
+_FOREIGN_CURRENCY_RE = re.compile(
+    r"[$€£₽₩₺₴₫฿]|\b(?:USD|EUR|GBP|RUB|HKD|TWD|JPY|KRW|AUD|CAD|SGD|BRL|MXN|PLN|CHF|INR|MYR|PHP|THB|VND|IDR)\b",
+    re.IGNORECASE,
+)
 
 HOT_MARKET_CATALOG: List[Dict[str, Any]] = [
     {
@@ -135,9 +143,57 @@ HOT_MARKET_CATALOG: List[Dict[str, Any]] = [
 ]
 
 
+class _DirectConnectFailed(Exception):
+    """Direct TCP/TLS failed before any HTTP bytes were sent."""
+
+
+class _DirectHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        try:
+            super().connect()
+        except (ConnectionError, socket.timeout, socket.gaierror) as exc:
+            self.close()
+            raise _DirectConnectFailed() from exc
+
+
+class _UUFirstHandler(urllib.request.HTTPSHandler):
+    """Prefer accelerator-managed direct reads. Never replay an HTTP response."""
+
+    def __init__(self, client):
+        super().__init__()
+        self.client = client
+
+    def https_open(self, req):
+        if req.host.lower() != "steamcommunity.com":
+            return super().https_open(req)
+        proxy = self.client.community_system_proxy()
+        if not proxy:
+            return super().https_open(req)
+        is_get = req.get_method() == "GET" and req.data is None
+        if is_get:
+            if time.monotonic() >= self.client._system_read_until:
+                try:
+                    resp = self.do_open(_DirectHTTPSConnection, req)
+                    self.client._system_read_until = 0.0
+                    return resp
+                except _DirectConnectFailed:
+                    # Only a failed connect reaches here. Certificate errors, HTTP
+                    # statuses and failures after the request was sent propagate.
+                    self.client._system_read_until = time.monotonic() + 300
+            urllib.request.ProxyHandler({}).proxy_open(req, proxy, "https")
+            return super().https_open(req)
+        if self.client._system_read_until > 0:
+            # A prior safe GET already proved direct connect fails; route POST
+            # through the proven system proxy on the first attempt without replay.
+            urllib.request.ProxyHandler({}).proxy_open(req, proxy, "https")
+            return super().https_open(req)
+        return super().https_open(req)
+
+
 class SteamClient(ListingPatrolMixin):
     def __init__(self, config: AppConfig):
         self.config = config
+        self._system_read_until = 0.0
         self._last_req_ts: float = 0.0
         self._throttle_lock = threading.Lock()
         self._next_steam_slot: float = 0.0
@@ -145,14 +201,21 @@ class SteamClient(ListingPatrolMixin):
         # `None` = not probed yet, `False` = fast-fallback to priceoverview.
         self._query_action_available: Optional[bool] = None
         self._orderbook_breaker_until: float = 0.0
+        self._priceoverview_breaker_until: float = 0.0
         # v1.8: the new `QueryPriceHistory` action can be unreachable behind
         # some accelerators while the legacy `/market/pricehistory/` works.
         self._history_available: Optional[bool] = None
         self._history_breaker_until: float = 0.0
+        self._legacy_history_breaker_until: float = 0.0
+        # Personal sales history is independent of public price history and listings.
+        self._sale_history_breaker_until = 0.0
+        self._sale_history_ssr_breaker_until = 0.0
         # v2.5: dedicated session breaker for `/market/actions?q=QueryMyListings`.
         # A 429 there used to burn 4 retries x 32/64/90s backoff (~297s startup).
         self._listings_available: Optional[bool] = None
         self._listings_breaker_until: float = 0.0
+        self._listings_ssr_available: Optional[bool] = None
+        self._listings_ssr_breaker_until: float = 0.0
         self.last_listings_rate_limited: bool = False
         self.last_listings_error: str = ""
         # v1.8: adaptive read burst window (burst first, then sustained).
@@ -180,6 +243,36 @@ class SteamClient(ListingPatrolMixin):
             return False
         return any(host == s or host.endswith("." + s) for s in cls.STEAM_HOST_SUFFIXES)
 
+    @staticmethod
+    def community_system_proxy() -> str:
+        proxy = urllib.request.getproxies().get("https", "")
+        return proxy if proxy and not urllib.request.proxy_bypass("steamcommunity.com") else ""
+
+    def steam_route_label(self) -> str:
+        proxy = self.config.proxy_url
+        if proxy:
+            label = "指定代理"
+        elif self.config.steam_direct:
+            if not self.config.steam_proxy_fallback:
+                return "仅直连（不使用系统 HTTP 代理）"
+            if time.monotonic() >= self._system_read_until:
+                return "UU 优先（直连，是否接管由 UU 决定）"
+            proxy = self.community_system_proxy()
+            if not proxy:
+                return "UU 优先（直连，系统代理不可用）"
+            label = "UU 直连失败，社区请求暂用系统代理"
+        else:
+            label = "跟随系统"
+            proxy = self.community_system_proxy()
+            if not proxy:
+                return "跟随系统（当前直连）"
+        try:
+            parsed = urllib.parse.urlsplit(proxy if "://" in proxy else "//" + proxy)
+            port = f":{parsed.port}" if parsed.port else ""
+            return f"{label}（{parsed.hostname or '未知主机'}{port}）"
+        except ValueError:
+            return f"{label}（地址格式异常）"
+
     def _build_opener(self) -> urllib.request.OpenerDirector:
         class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -197,7 +290,11 @@ class SteamClient(ListingPatrolMixin):
                 return new_req
 
         handlers: List[Any] = [_SafeRedirectHandler()]
-        if self.config.proxy_url:
+        if self.config.steam_direct and not self.config.proxy_url:
+            handlers.append(urllib.request.ProxyHandler({}))
+            if self.config.steam_proxy_fallback:
+                handlers.append(_UUFirstHandler(self))
+        elif self.config.proxy_url:
             handlers.append(
                 urllib.request.ProxyHandler(
                     {
@@ -299,7 +396,7 @@ class SteamClient(ListingPatrolMixin):
                     return resp.read().decode("utf-8", errors="replace")
             except urllib.error.HTTPError as e:
                 if e.code == 429:
-                    if attempt < retries:
+                    if attempt < retries and not is_write:
                         base_backoff = (
                             float(backoff_429_override)
                             if backoff_429_override is not None
@@ -357,23 +454,53 @@ class SteamClient(ListingPatrolMixin):
         """Forget the session-level breakers (e.g. after a proxy change)."""
         self._query_action_available = None
         self._orderbook_breaker_until = 0.0
-        self._history_available = None
-        self._history_breaker_until = 0.0
+        self._priceoverview_breaker_until = 0.0
+        self.reset_history_channel_state()
         self.reset_listings_channel_state()
         self._read_req_count = 0
+
+    @staticmethod
+    def _is_429_error(exc: Exception) -> bool:
+        if isinstance(exc, urllib.error.HTTPError):
+            return int(getattr(exc, "code", 0) or 0) == 429
+        msg = str(exc or "")
+        head = msg.split("(", 1)[0]
+        return bool(
+            "HTTP 429" in msg
+            or "429 限流" in msg
+            or "too many requests" in msg.lower()
+            or re.search(r"\b429\b", head)
+        )
+
+    def is_market_rate_limited(self) -> bool:
+        now = time.time()
+        return (
+            self._priceoverview_breaker_until > now
+            or self._legacy_history_breaker_until > now
+            or self.listings_breaker_remaining_sec() > 0
+        )
 
     def reset_listings_channel_state(self) -> None:
         self._listings_available = None
         self._listings_breaker_until = 0.0
+        self._listings_ssr_available = None
+        self._listings_ssr_breaker_until = 0.0
         self.last_listings_rate_limited = False
         self.last_listings_error = ""
 
-    def _listings_channel_open(self, force_probe: bool = False) -> bool:
-        if force_probe:
-            return True
+    def _listings_query_channel_open(self) -> bool:
         if self._listings_available is False:
             return time.time() >= self._listings_breaker_until
         return True
+
+    def _listings_ssr_channel_open(self) -> bool:
+        if self._listings_ssr_available is False:
+            return time.time() >= self._listings_ssr_breaker_until
+        return True
+
+    def _listings_channel_open(self, force_probe: bool = False) -> bool:
+        # A manual refresh may request all categories, never bypass an HTTP 429.
+        return self._listings_query_channel_open() or self._listings_ssr_channel_open()
 
     def _trip_listings_breaker(self, reason: str = "") -> None:
         self._listings_available = False
@@ -385,10 +512,43 @@ class SteamClient(ListingPatrolMixin):
         if reason:
             self.last_listings_error = str(reason)
 
+    def _trip_listings_ssr_breaker(self, reason: str = "") -> None:
+        self._listings_ssr_available = False
+        cooldown = float(
+            getattr(self.config, "listings_breaker_cooldown_sec", 600.0) or 600.0
+        )
+        self._listings_ssr_breaker_until = time.time() + cooldown
+        self.last_listings_rate_limited = True
+        if reason:
+            self.last_listings_error = str(reason)
+
     def listings_breaker_remaining_sec(self) -> int:
-        if self._listings_available is False:
-            return max(0, int(round(self._listings_breaker_until - time.time())))
-        return 0
+        if self._listings_query_channel_open() or self._listings_ssr_channel_open():
+            return 0
+        return max(
+            0,
+            int(
+                round(
+                    min(self._listings_breaker_until, self._listings_ssr_breaker_until)
+                    - time.time()
+                )
+            ),
+        )
+
+    def _sale_history_channel_open(self, ssr: bool = False) -> bool:
+        until = self._sale_history_ssr_breaker_until if ssr else self._sale_history_breaker_until
+        return time.time() >= until
+
+    def _trip_sale_history_breaker(self, ssr: bool = False) -> None:
+        until = time.time() + float(self.config.history_breaker_cooldown_sec or 600.0)
+        if ssr:
+            self._sale_history_ssr_breaker_until = until
+        else:
+            self._sale_history_breaker_until = until
+
+    def history_breaker_remaining_sec(self) -> int:
+        until = min(self._sale_history_breaker_until, self._sale_history_ssr_breaker_until)
+        return max(0, math.ceil(until - time.time()))
 
     def _orderbook_channel_open(self) -> bool:
         if self._query_action_available is False:
@@ -513,6 +673,26 @@ class SteamClient(ListingPatrolMixin):
         ):
             return True
         return False
+
+    @classmethod
+    def is_market_listed_context_item(cls, desc: Dict[str, Any]) -> bool:
+        """CS2 active market listings also appear in `contextid=16` with a
+        blue owner_description (`已在 Steam 社区市场挂售`).  Exclude them from
+        the trade-protected cooldown bucket so they are tracked as `listed`,
+        not `trade_cooldown`.
+        """
+        text = cls._cooldown_text(desc).lower()
+        if not text:
+            return False
+        markers = (
+            "已在 steam 社区市场挂售",
+            "社区市场挂售",
+            "已在社区市场挂售",
+            "listed on the steam community market",
+            "currently listed on the steam community market",
+            "on the steam community market",
+        )
+        return any(m in text for m in markers)
 
     @classmethod
     def parse_cooldown_info(
@@ -796,6 +976,8 @@ class SteamClient(ListingPatrolMixin):
                 # even if Steam happened to report marketable=1.
                 marketable = False
                 if self.is_permanent_non_marketable(desc):
+                    continue
+                if self.is_market_listed_context_item(desc):
                     continue
                 is_cooldown, cooldown_until, cooldown_days, cooldown_estimated = (
                     self.parse_cooldown_info(
@@ -1141,10 +1323,20 @@ class SteamClient(ListingPatrolMixin):
             raise RuntimeError(f"订单簿为空: {market_hash_name}")
         return tiers, bid1
 
+    def _priceoverview_channel_open(self) -> bool:
+        return time.time() >= self._priceoverview_breaker_until
+
+    def _trip_priceoverview_breaker(self) -> None:
+        self._priceoverview_breaker_until = time.time() + float(
+            self.config.orderbook_breaker_cooldown_sec
+        )
+
     def fetch_price_overview(
         self, market_hash_name: str, fast_mode: bool = False, app_id: Optional[int] = None
     ) -> float:
         """Lightweight real ask1 fallback (lowest listing price) from Steam."""
+        if not self._priceoverview_channel_open():
+            raise RuntimeError("价格概览通道处于 429 限流保护期")
         target_app_id = int(app_id or self.config.app_id)
         qs = urllib.parse.urlencode(
             {
@@ -1162,13 +1354,27 @@ class SteamClient(ListingPatrolMixin):
                     "timeout_override": float(self.config.read_timeout_sec),
                 }
             )
-        data = self.request_json(
-            f"https://steamcommunity.com/market/priceoverview/?{qs}", **kwargs
-        )
+        try:
+            data = self.request_json(
+                f"https://steamcommunity.com/market/priceoverview/?{qs}", **kwargs
+            )
+        except Exception as exc:
+            if self._is_429_error(exc):
+                self._trip_priceoverview_breaker()
+            raise
         if not data.get("success"):
             raise RuntimeError(f"价格概览查询失败: {market_hash_name}")
-        raw = str(data.get("lowest_price") or data.get("median_price") or "")
-        raw = raw.replace("¥", "").replace("￥", "").replace(" ", "").strip()
+        raw_orig = str(data.get("lowest_price") or data.get("median_price") or "").strip()
+        if not raw_orig:
+            raise RuntimeError(f"价格概览无有效价格: {market_hash_name}")
+        if int(getattr(self.config, "currency", 23) or 23) == 23:
+            has_cny_symbol = ("¥" in raw_orig) or ("￥" in raw_orig)
+            has_foreign = bool(_FOREIGN_CURRENCY_RE.search(raw_orig))
+            if not has_cny_symbol or has_foreign:
+                raise RuntimeError(
+                    f"价格概览返回非 CNY 币种 ({raw_orig!r})，已拒绝以防错价: {market_hash_name}"
+                )
+        raw = raw_orig.replace("¥", "").replace("￥", "").replace(" ", "").strip()
         if "," in raw and "." in raw:
             raw = raw.replace(",", "")  # 1,234.56 -> 1234.56
         elif "," in raw:
@@ -1177,7 +1383,7 @@ class SteamClient(ListingPatrolMixin):
         if not match:
             raise RuntimeError(f"价格概览无有效价格: {market_hash_name}")
         price = float(match.group(0).replace(",", "."))
-        if price <= 0:
+        if not math.isfinite(price) or price <= 0:
             raise RuntimeError(f"价格概览价格无效: {market_hash_name}")
         return price
 
@@ -1207,6 +1413,15 @@ class SteamClient(ListingPatrolMixin):
     def reset_history_channel_state(self) -> None:
         self._history_available = None
         self._history_breaker_until = 0.0
+        self._legacy_history_breaker_until = 0.0
+
+    def _legacy_history_channel_open(self) -> bool:
+        return time.time() >= self._legacy_history_breaker_until
+
+    def _trip_legacy_history_breaker(self) -> None:
+        self._legacy_history_breaker_until = time.time() + float(
+            self.config.history_breaker_cooldown_sec
+        )
 
     def _history_channel_open(self) -> bool:
         if self._history_available is False:
@@ -1307,12 +1522,17 @@ class SteamClient(ListingPatrolMixin):
                 if rows is None:
                     # Reachable but unusable payload -> don't retry it per item.
                     self._trip_history_breaker()
-            except Exception:
+            except Exception as exc:
                 self._trip_history_breaker()
+                if self._is_429_error(exc):
+                    self._trip_legacy_history_breaker()
+                    return []
                 pts = []
 
         # Legacy endpoint fallback (kept for regions/accounts where the new
         # query-action API is not rolled out yet).
+        if not self._legacy_history_channel_open():
+            return []
         qs = urllib.parse.urlencode(
             {"appid": target_app_id, "market_hash_name": market_hash_name}
         )
@@ -1326,7 +1546,12 @@ class SteamClient(ListingPatrolMixin):
                     "timeout_override": float(self.config.read_timeout_sec),
                 }
             )
-        data = self.request_json(url, **legacy_kwargs)
+        try:
+            data = self.request_json(url, **legacy_kwargs)
+        except Exception as exc:
+            if self._is_429_error(exc):
+                self._trip_legacy_history_breaker()
+            raise
         # v2.6: 400 hourly prints only covered ~19 days; 1200 matches the new
         # endpoint and gives the engine a full 30-day window in memory.
         for row in (data.get("prices") or [])[-1200:]:
@@ -1445,28 +1670,27 @@ class SteamClient(ListingPatrolMixin):
             headers.update(extra_headers)
 
         opener = self._build_opener()
-        for attempt in range(1, max(1, int(self.config.max_retries)) + 1):
-            self._throttle(write=True, url=url)
-            req = urllib.request.Request(
-                url, data=body, headers=headers, method="POST"
-            )
-            try:
-                with opener.open(req, timeout=20) as resp:
-                    status = int(getattr(resp, "status", 200) or 200)
-                    text = resp.read().decode("utf-8", errors="replace")
-                    return status, text
-            except urllib.error.HTTPError as e:
-                status = int(e.code)
-                text = e.read().decode("utf-8", errors="replace")
-                if status == 429 and attempt < int(self.config.max_retries):
-                    time.sleep(self.config.backoff_429_sec * attempt)
-                    continue
+        self._throttle(write=True, url=url)
+        req = urllib.request.Request(
+            url, data=body, headers=headers, method="POST"
+        )
+        try:
+            with opener.open(req, timeout=20) as resp:
+                status = int(getattr(resp, "status", 200) or 200)
+                text = resp.read().decode("utf-8", errors="replace")
                 return status, text
-            except Exception as e:
-                # Never blindly replay mutating POST /market/sellitem/ on ambiguous
-                # network/timeout exceptions; surface the error for reconciliation.
-                return 0, f"网络/超时异常（未重放以防重复上架）: {e}"
-        return 0, "超过最大重试次数"
+        except urllib.error.HTTPError as e:
+            status = int(e.code)
+            try:
+                text = e.read().decode("utf-8", errors="replace")
+            except Exception:
+                text = str(e)
+            # Never replay mutating POST (even on HTTP 429 / 5xx).
+            return status, text
+        except Exception as e:
+            # Never blindly replay mutating POST /market/sellitem/ on ambiguous
+            # network/timeout exceptions; surface the error for reconciliation.
+            return 0, f"网络/超时异常（未重放以防重复上架）: {e}"
 
     def sell_item_structured(
         self,
@@ -1514,9 +1738,19 @@ class SteamClient(ListingPatrolMixin):
         status, text = self._post_form_with_status(url, form, hdr)
         result.http_status = status
 
+        if status == 0:
+            result.outcome_unknown = True
+            result.message = text or "上架请求超时或断连，结果未知，已锁定待核对"
+            return result
+
         if status in (301, 302, 303, 307, 308) or status in (401, 403):
             result.session_expired = True
             result.message = "Steam 登录态已过期，请在账号连接向导重新登录"
+            return result
+
+        if status >= 500:
+            result.outcome_unknown = True
+            result.message = f"Steam 服务异常 (HTTP {status})，上架结果未知，已锁定待核对"
             return result
 
         stripped = (text or "").lstrip()
@@ -1528,12 +1762,24 @@ class SteamClient(ListingPatrolMixin):
         try:
             data = json.loads(text)
         except Exception:
-            result.message = (
-                f"Steam 返回非 JSON 响应 (HTTP {status})，请检查登录态或加速器"
-            )
+            if 200 <= status < 300:
+                result.outcome_unknown = True
+                result.message = (
+                    f"Steam 返回 2xx 非 JSON 响应 (HTTP {status})，上架结果未知，已锁定待核对"
+                )
+            else:
+                result.message = (
+                    f"Steam 返回非 JSON 响应 (HTTP {status})，请检查登录态或加速器"
+                )
             return result
         if not isinstance(data, dict):
-            result.message = f"Steam 返回结构异常 (HTTP {status})"
+            if 200 <= status < 300:
+                result.outcome_unknown = True
+                result.message = (
+                    f"Steam 返回 2xx 异常结构 (HTTP {status})，上架结果未知，已锁定待核对"
+                )
+            else:
+                result.message = f"Steam 返回结构异常 (HTTP {status})"
             return result
 
         raw_ok = data.get("success")

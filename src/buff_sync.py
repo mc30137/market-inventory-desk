@@ -27,11 +27,16 @@ import json
 import os
 import random
 import re
+import shutil
+import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Tuple
+
+from src.storage import _atomic_write_json
 
 
 @dataclass
@@ -49,47 +54,83 @@ class PurchaseLedger:
     """Persistent local ledger of purchased items (`purchase_ledger.json`)."""
 
     def __init__(self, ledger_path: str = "purchase_ledger.json"):
+        self._lock = threading.RLock()
         self.ledger_path = ledger_path
         self.orders: Dict[str, PurchaseOrderRecord] = {}
+        self.load_corrupted: bool = False
+        self.corrupt_backup_path: str = ""
         self.load()
 
     def load(self) -> None:
-        if not os.path.exists(self.ledger_path):
-            return
-        try:
-            with open(self.ledger_path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            for oid, item in (raw.get("orders") or {}).items():
-                self.orders[str(oid)] = PurchaseOrderRecord(
-                    order_id=str(item.get("order_id", oid)),
-                    market_hash_name=str(item.get("market_hash_name", "")),
-                    market_name_cn=str(item.get("market_name_cn", "")),
-                    unit_price_cny=float(item.get("unit_price_cny", 0.0)),
-                    quantity=max(1, int(item.get("quantity", 1))),
-                    purchased_at=int(item.get("purchased_at", 0)),
-                    source=str(item.get("source", "buff_history")),
-                )
-        except Exception:
-            pass
+        with self._lock:
+            self.load_corrupted = False
+            self.corrupt_backup_path = ""
+            if not os.path.exists(self.ledger_path):
+                return
+            try:
+                with open(self.ledger_path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if not isinstance(raw, dict):
+                    raise ValueError("purchase_ledger.json 根节点不是 JSON 对象")
+            except Exception as exc:
+                self.load_corrupted = True
+                bak = f"{self.ledger_path}.corrupt.{int(time.time())}.bak"
+                try:
+                    shutil.copy2(self.ledger_path, bak)
+                    self.corrupt_backup_path = bak
+                except Exception:
+                    pass
+                try:
+                    sys.stderr.write(
+                        f"[SteamAutoFlip] WARNING: PurchaseLedger load failed ({exc})\n"
+                    )
+                except Exception:
+                    pass
+                return
+            raw_orders = raw.get("orders")
+            if not isinstance(raw_orders, dict):
+                return
+            for oid, item in raw_orders.items():
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    self.orders[str(oid)] = PurchaseOrderRecord(
+                        order_id=str(item.get("order_id", oid)),
+                        market_hash_name=str(item.get("market_hash_name", "")),
+                        market_name_cn=str(item.get("market_name_cn", "")),
+                        unit_price_cny=float(item.get("unit_price_cny", 0.0)),
+                        quantity=max(1, int(item.get("quantity", 1))),
+                        purchased_at=int(item.get("purchased_at", 0)),
+                        source=str(item.get("source", "buff_history")),
+                    )
+                except (TypeError, ValueError):
+                    continue
 
     def save(self) -> None:
-        try:
+        with self._lock:
             payload = {
                 "updated_at": int(time.time()),
                 "orders": {k: asdict(v) for k, v in self.orders.items()},
             }
-            with open(self.ledger_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
+            _atomic_write_json(self.ledger_path, payload, indent=2)
 
     def has_order(self, order_id: str) -> bool:
-        return str(order_id) in self.orders
+        with self._lock:
+            return str(order_id) in self.orders
 
     def add_order(self, rec: PurchaseOrderRecord) -> bool:
-        is_new = rec.order_id not in self.orders
-        self.orders[rec.order_id] = rec
-        return is_new
+        with self._lock:
+            is_new = rec.order_id not in self.orders
+            self.orders[rec.order_id] = rec
+            return is_new
+
+    def order_count(self) -> int:
+        with self._lock:
+            return len(self.orders)
+
+    def snapshot_orders(self) -> List[PurchaseOrderRecord]:
+        with self._lock:
+            return list(self.orders.values())
 
     def compute_weighted_unit_cost(
         self,
@@ -116,7 +157,7 @@ class PurchaseLedger:
 
         m_tag = _variant_tag(m_hash_low or m_cn_full)
         matched: List[PurchaseOrderRecord] = []
-        for rec in self.orders.values():
+        for rec in self.snapshot_orders():
             if rec.unit_price_cny <= 0:
                 continue
             r_hash = rec.market_hash_name.strip().lower()
@@ -412,9 +453,12 @@ class BuffOrderSyncClient:
                     if "SUCCESS" not in state_str:
                         continue
 
-                    price = float(row.get("price") or 0.0)
-                    qty = max(1, int(row.get("num") or 1))
-                    ts = int(row.get("created_at") or row.get("updated_at") or time.time())
+                    try:
+                        price = float(row.get("price") or 0.0)
+                        qty = max(1, int(row.get("num") or 1))
+                        ts = int(row.get("created_at") or row.get("updated_at") or time.time())
+                    except (TypeError, ValueError):
+                        continue
                     goods_id = str(row.get("goods_id", ""))
                     g_info = goods_infos.get(goods_id) or {}
                     m_hash = str(

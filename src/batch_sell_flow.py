@@ -90,6 +90,7 @@ class BatchSellCoordinator:
                 "listed": 0,
                 "failed": 0,
                 "skipped": 0,
+                "unverified": 0,
             },
             "results": [],
         }
@@ -151,7 +152,7 @@ class BatchSellCoordinator:
                     getattr(group, "cooldown_asset_ids", [])
                 )
                 continue
-            if (valuation.halted_by_circuit_breaker or valuation.below_reservation_price) and not has_override:
+            if (valuation.halted_by_circuit_breaker or valuation.reservation_blocks(strategy)) and not has_override:
                 skipped += len(group.asset_ids) + len(
                     getattr(group, "cooldown_asset_ids", [])
                 )
@@ -220,6 +221,7 @@ class BatchSellCoordinator:
                     "listed": 0,
                     "failed": 0,
                     "skipped": skipped,
+                    "unverified": 0,
                 },
                 "results": [],
             }
@@ -257,6 +259,7 @@ class BatchSellCoordinator:
             try:
                 result = self._sell_one(valuation, batch, asset_id)
             except Exception as exc:
+                err_msg = f"上架异常（结果未知，已锁定待核对）: {exc}"
                 result = {
                     "assetId": str(asset_id),
                     "hashName": valuation.group.market_hash_name,
@@ -266,21 +269,24 @@ class BatchSellCoordinator:
                     "buyerCny": float(batch.buyer_pays_cny),
                     "sellerCents": int(batch.seller_receives_cents),
                     "success": False,
-                    "status": ListedAssetLedger.STATUS_FAILED,
+                    "status": ListedAssetLedger.STATUS_UNVERIFIED,
+                    "outcomeUnknown": True,
+                    "skipped": False,
                     "requiresConfirmation": False,
                     "needsMobileConfirmation": False,
                     "needsEmailConfirmation": False,
                     "httpStatus": 0,
                     "sessionExpired": False,
-                    "message": f"上架异常: {exc}",
+                    "message": err_msg,
                 }
                 try:
-                    self.ledger.mark_failed(
+                    self.ledger.mark_unverified(
                         asset_id,
                         valuation.group.market_hash_name,
                         batch.seller_receives_cents,
                         batch.buyer_pays_cny,
-                        f"上架异常: {exc}",
+                        err_msg,
+                        source="batch_sell_exception",
                     )
                 except Exception:
                     pass
@@ -288,7 +294,9 @@ class BatchSellCoordinator:
                 self._snapshot["results"].append(result)
                 summary = self._snapshot["summary"]
                 summary["processed"] += 1
-                if result["success"]:
+                if result.get("skipped"):
+                    summary["skipped"] += 1
+                elif result["success"]:
                     summary["accepted"] += 1
                     if result["status"] == ListedAssetLedger.STATUS_PENDING_CONFIRMATION:
                         summary["pending"] += 1
@@ -296,6 +304,8 @@ class BatchSellCoordinator:
                         summary["listed"] += 1
                 else:
                     summary["failed"] += 1
+                    if result["status"] == ListedAssetLedger.STATUS_UNVERIFIED:
+                        summary["unverified"] += 1
                 if result.get("sessionExpired"):
                     self._abort_event.set()
                     self._snapshot["aborted"] = True
@@ -332,6 +342,27 @@ class BatchSellCoordinator:
         asset_id: str,
     ) -> Dict[str, Any]:
         group = valuation.group
+        if self.ledger.is_blocked(asset_id):
+            cur_status = self.ledger.get_status(asset_id)
+            return {
+                "assetId": str(asset_id),
+                "hashName": group.market_hash_name,
+                "nameCn": group.market_name_cn,
+                "tier": batch.tier_index,
+                "tierLabel": batch.tier_note,
+                "buyerCny": round(float(batch.buyer_pays_cny), 2),
+                "sellerCents": int(batch.seller_receives_cents),
+                "success": False,
+                "status": cur_status or ListedAssetLedger.STATUS_UNVERIFIED,
+                "outcomeUnknown": False,
+                "skipped": True,
+                "requiresConfirmation": False,
+                "needsMobileConfirmation": False,
+                "needsEmailConfirmation": False,
+                "httpStatus": 0,
+                "sessionExpired": False,
+                "message": f"资产已在锁仓状态 ({cur_status})，发单前二次复核已跳过",
+            }
         sell = getattr(self.client, "sell_item_structured", None)
         if callable(sell):
             extra_kwargs: Dict[str, Any] = {}
@@ -383,6 +414,7 @@ class BatchSellCoordinator:
             )
 
         status = ListedAssetLedger.STATUS_FAILED
+        outcome_unknown = bool(getattr(result, "outcome_unknown", False))
         if result.success:
             if result.requires_confirmation:
                 status = ListedAssetLedger.STATUS_PENDING_CONFIRMATION
@@ -402,6 +434,16 @@ class BatchSellCoordinator:
                     result.buyer_cny,
                     result.message,
                 )
+        elif outcome_unknown:
+            status = ListedAssetLedger.STATUS_UNVERIFIED
+            self.ledger.mark_unverified(
+                asset_id,
+                group.market_hash_name,
+                result.seller_cents,
+                result.buyer_cny,
+                result.message or "发单结果未知，已锁定待核对",
+                source="sell_unknown",
+            )
         else:
             self.ledger.mark_failed(
                 asset_id,
@@ -421,6 +463,8 @@ class BatchSellCoordinator:
             "sellerCents": int(result.seller_cents or batch.seller_receives_cents),
             "success": bool(result.success),
             "status": status,
+            "outcomeUnknown": outcome_unknown,
+            "skipped": False,
             "requiresConfirmation": bool(result.requires_confirmation),
             "needsMobileConfirmation": bool(result.needs_mobile_confirmation),
             "needsEmailConfirmation": bool(result.needs_email_confirmation),

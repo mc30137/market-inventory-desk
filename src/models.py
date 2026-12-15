@@ -134,6 +134,8 @@ class AppConfig:
     # v2.6: reuse window for the 30-day curve.  Measured against
     # `history_fetched_at` (the last REAL fetch), never against `cached_at`.
     market_cache_ttl_sec: int = 43200  # 12h reuse for 30-day history curves
+    price_cache_ttl_sec: int = 1800  # 30m for sellable inventory
+    cooldown_price_cache_ttl_sec: int = 21600  # 6h for cooldown-only inventory
     # v2.6 scheme B: even inside the TTL, a curve whose newest print is older
     # than this (and has enough points to be trustworthy) is re-pulled once.
     history_stale_tail_sec: int = 86400
@@ -166,6 +168,8 @@ class AppConfig:
     cache_file: str = "item_nameid_cache.json"
     listed_assets_file: str = "listed_assets.json"
     purchase_ledger_file: str = "purchase_ledger.json"
+    steam_direct: bool = True
+    steam_proxy_fallback: bool = True
 
     def get_enabled_app_ids(self) -> List[int]:
         """Return normalized unique positive app IDs, ensuring `self.app_id` is included."""
@@ -400,6 +404,7 @@ class SellResult:
     needs_email_confirmation: bool = False
     http_status: int = 0
     session_expired: bool = False
+    outcome_unknown: bool = False
     message: str = ""
     seller_cents: int = 0
     buyer_cny: float = 0.0
@@ -439,6 +444,14 @@ class ItemValuation:
     # `cached_at` above only means "last valuation", so it must never be used
     # to decide whether the 30-day curve is still fresh.
     history_fetched_at: float = 0.0
+
+    deadline_below_reservation: bool = False
+    pyramid_min_qty: int = 4
+
+    def reservation_blocks(self, strategy: str) -> bool:
+        return self.below_reservation_price or (
+            strategy.upper() == "DEADLINE" and self.deadline_below_reservation
+        )
 
     def _raw_active_batches(
         self, strategy: str, enable_pyramid: bool
@@ -502,7 +515,7 @@ class ItemValuation:
     def get_active_batches(self, strategy: str, enable_pyramid: bool) -> List[PyramidBatch]:
         # A market price below the user's reservation floor must never be
         # silently replaced by a fake higher listing.  Manual override wins.
-        if (self.below_reservation_price or self.halted_by_circuit_breaker) and not (
+        if (self.reservation_blocks(strategy) or self.halted_by_circuit_breaker) and not (
             self.override_buyer_cny and self.override_buyer_cny > 0
         ):
             return []
@@ -589,6 +602,8 @@ class ItemValuation:
             "deadline_buyer_cny": self.deadline_buyer_cny,
             "deadline_seller_cny": self.deadline_seller_cny,
             "deadline_reason": self.deadline_reason,
+            "deadline_below_reservation": self.deadline_below_reservation,
+            "pyramid_min_qty": self.pyramid_min_qty,
             "batches_deadline": self._batch_specs(self.batches_deadline),
         }
 
@@ -696,8 +711,20 @@ class ItemValuation:
         dl_s = float(data.get("deadline_seller_cny") or t1_s or 0.0)
         if dl_b > 0:
             _, dl_s, dl_b = SteamFeeCalculator.buyer_yuan_to_seller(dl_b)
+        min_qty = int(data.get("pyramid_min_qty") or 4)
+
+        def restore_batches(key: str, base: float, horizon: str) -> List[PyramidBatch]:
+            specs = data.get(key) or []
+            # Proportional reslicing can leave the last unit at the highest premium.
+            # Regenerate from the original base whenever the executable size changes.
+            if sum(int(row.get("count") or 0) for row in specs) != len(assets):
+                return build_pyramid_batches(group, base, metrics, horizon, cap, min_qty)
+            return cls._reslice_batches(specs, assets)
+
         return cls(
             group=group,
+            pyramid_min_qty=min_qty,
+            deadline_below_reservation=bool(data.get("deadline_below_reservation")),
             metrics=metrics,
             t1_buyer_cny=t1_b,
             t1_seller_cny=t1_s,
@@ -712,8 +739,8 @@ class ItemValuation:
             max_listings_per_item=cap,
             cached_at=float(data.get("cached_at") or 0.0),
             history_fetched_at=float(data.get("history_fetched_at") or 0.0),
-            batches_t1=cls._reslice_batches(data.get("batches_t1") or [], assets),
-            batches_t14=cls._reslice_batches(data.get("batches_t14") or [], assets),
+            batches_t1=restore_batches("batches_t1", t1_b, "T1"),
+            batches_t14=restore_batches("batches_t14", t14_b, "T14"),
             cost_source=str(data.get("cost_source") or ""),
             below_reservation_price=bool(data.get("below_reservation_price")),
             reservation_reason=str(data.get("reservation_reason") or ""),
@@ -723,8 +750,12 @@ class ItemValuation:
             deadline_buyer_cny=dl_b,
             deadline_seller_cny=dl_s,
             deadline_reason=str(data.get("deadline_reason") or ""),
-            batches_deadline=cls._reslice_batches(
-                data.get("batches_deadline") or data.get("batches_t1") or [], assets
+            # Deadline plans are recomputed against local time by the engine.
+            # Until then a changed quantity uses only the cached deadline base.
+            batches_deadline=(
+                cls._reslice_batches(data.get("batches_deadline") or [], assets)
+                if sum(int(row.get("count") or 0) for row in data.get("batches_deadline") or []) == len(assets)
+                else build_pyramid_batches(group, dl_b, metrics, "T1", cap, cap + 1)
             ),
         )
 
@@ -900,3 +931,70 @@ class SteamFeeCalculator:
 # ---------------------------------------------------------------------------
 # Persistence Manager (Config & Excluded Self-Use Items)
 # ---------------------------------------------------------------------------
+
+
+def build_pyramid_batches(
+    group: InventoryGroup, base_buyer: float, metrics: MarketMetrics,
+    horizon: str, cap: int, min_qty: int,
+) -> List[PyramidBatch]:
+    """Allocate live and restored inventory with identical price and quantity rules."""
+    assets = group.asset_ids[: max(1, int(cap or 25))]
+    tot = len(assets)
+    if tot == 0 or base_buyer <= 0:
+        return []
+    if tot < min_qty:
+        sc, sy, by = SteamFeeCalculator.buyer_yuan_to_seller(base_buyer)
+        return [PyramidBatch(1, assets, by, sy, sc, "单档基准价(100%)")]
+
+    if str(horizon or "T14").upper() == "T1":
+        if metrics.regime == "BLEED":
+            sc, sy, by = SteamFeeCalculator.buyer_yuan_to_seller(base_buyer)
+            return [PyramidBatch(1, assets, by, sy, sc, "T+1阴跌快出单档(100%)")]
+        if metrics.is_pump_alert or metrics.regime == "RALLY":
+            specs = [
+                (0.50, 1.00, "T+1阶梯1-主力快出(50%)"),
+                (0.30, 1.015, "T+1阶梯2-顺势微溢(+1.5%)"),
+                (0.20, 1.03, "T+1阶梯3-晚间波峰(+3%)"),
+            ]
+        else:
+            specs = [
+                (0.65, 1.00, "T+1阶梯1-主力快出(65%)"),
+                (0.35, 1.015, "T+1阶梯2-晚间小波峰(+1.5%)"),
+            ]
+    elif metrics.is_pump_alert or metrics.regime == "RALLY":
+        specs = [
+            (0.25, 1.00, "阶梯1-基准探路(25%)"),
+            (0.25, 1.04, "阶梯2-波段加速(+4%)"),
+            (0.20, 1.09, "阶梯3-主升浪卡位(+9%)"),
+            (0.15, 1.16, "阶梯4-突破溢价(+16%)"),
+            (0.15, 1.28, "阶梯5-防绝版天价(+28%)"),
+        ]
+    elif metrics.regime == "BLEED":
+        specs = [
+            (0.60, 1.00, "阶梯1-阴跌主力快出(60%)"),
+            (0.25, 1.01, "阶梯2-晚间波峰(+1%)"),
+            (0.15, 1.02, "阶梯3-小幅脉冲(+2%)"),
+        ]
+    else:
+        specs = [
+            (0.35, 1.00, "阶梯1-基准主力(35%)"),
+            (0.30, 1.025, "阶梯2-次档卡位(+2.5%)"),
+            (0.20, 1.06, "阶梯3-周末波峰(+6%)"),
+            (0.15, 1.12, "阶梯4-脉冲摸高(+12%)"),
+        ]
+
+    res: List[PyramidBatch] = []
+    cur = 0
+    for idx, (w, m, note) in enumerate(specs, start=1):
+        if cur >= tot:
+            break
+        cnt = (tot - cur) if idx == len(specs) else min(tot - cur, max(1, int(round(tot * w))))
+        sub = assets[cur : cur + cnt]
+        cur += cnt
+        tb = max(base_buyer + (idx - 1) * 0.01, round(base_buyer * m, 2))
+        sc, sy, by = SteamFeeCalculator.buyer_yuan_to_seller(tb)
+        if res and sc == res[-1].seller_receives_cents:
+            res[-1].asset_ids.extend(sub)
+        else:
+            res.append(PyramidBatch(idx, sub, by, sy, sc, note))
+    return res
