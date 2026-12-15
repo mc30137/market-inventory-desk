@@ -225,24 +225,29 @@
     <div id="apiStatusStrip" class="apple-card px-4 py-2.5 flex flex-wrap xl:flex-nowrap items-center justify-between gap-2.5 bg-gradient-to-r from-[#FFFBEB] to-[#FFFFFF] border-[#F59E0B]/30">
       <div class="flex flex-wrap xl:flex-nowrap items-center gap-2.5 text-xs min-w-0 flex-1">
         <span id="stripModeTag" class="whitespace-nowrap flex-shrink-0 px-2.5 py-1 rounded-full bg-[#8E8E93] text-white font-bold">⚪ 未加载库存</span>
-        <span id="stripStatusMsg" class="font-medium text-[#1D1D1F] truncate">尚未加载库存，请点击「⚡ 增量同步库存」连接你的 Steam 账号。</span>
+        <span id="stripStatusMsg" class="font-medium text-[#1D1D1F] truncate">尚未加载库存，请点击右上角「刷新」连接你的 Steam 账号。</span>
         <div class="hidden xl:flex items-center gap-2 text-[11px] text-[#515154] border-l border-black/10 pl-3 flex-shrink-0">
           <span id="pillConnSteam" class="whitespace-nowrap px-2 py-0.5 rounded-md bg-black/5">⚪ Steam库存: 待检测</span>
           <span id="pillConnBuff" class="whitespace-nowrap px-2 py-0.5 rounded-md bg-black/5">⚪ BUFF账单: 未同步</span>
           <span id="pillConnExt" class="whitespace-nowrap px-2 py-0.5 rounded-md bg-black/5">⚪ 开放比价: 可选未配</span>
         </div>
       </div>
-      <div class="flex items-center gap-2 flex-shrink-0">
-        <button id="btnStripTestConn" type="button" class="whitespace-nowrap px-3 py-1.5 rounded-full bg-white border border-black/10 hover:bg-[#F5F5F7] text-xs font-semibold text-[#1D1D1F] transition">
-          📡 检测接口连通性
-        </button>
-        <button id="btnPullRealInventory" type="button" class="whitespace-nowrap flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#34C759] hover:bg-[#2DB84E] text-white text-xs font-semibold shadow-sm transition" title="只对比与上次库存的增删变化，无新增饰品时约 1 秒完成">
-          <span id="btnPullRealText">⚡ 增量同步库存</span>
-        </button>
-        <button id="btnFullRefreshMarket" type="button" class="whitespace-nowrap flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white border border-black/10 hover:bg-[#F5F5F7] text-xs font-semibold text-[#515154] transition" title="强制重新拉取全部老库存的最新实时盘口（较慢，仅在需要时使用）">
-          <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
-          <span>全量刷新行情</span>
-        </button>
+      <div class="relative flex items-center flex-shrink-0" id="unifiedRefreshControl">
+        <div class="inline-flex items-center rounded-full bg-[#34C759] text-white shadow-sm overflow-hidden">
+          <button id="btnPullRealInventory" type="button" class="whitespace-nowrap flex items-center gap-1.5 pl-3.5 pr-2.5 py-1.5 hover:bg-[#2DB84E] text-xs font-semibold transition" title="一键智能同步：自动核对库存变化、在售挂单与过期行情">
+            <i id="btnPullRealIcon" data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+            <span id="btnPullRealText">刷新</span>
+          </button>
+          <button id="btnRefreshMenuToggle" type="button" aria-label="更多刷新选项" aria-expanded="false" class="px-2 py-1.5 border-l border-white/25 hover:bg-[#2DB84E] text-[11px] font-semibold transition">
+            ▾
+          </button>
+        </div>
+        <div id="refreshActionMenu" class="hidden absolute right-0 top-full mt-1.5 w-60 rounded-2xl bg-white border border-black/10 shadow-lg p-1.5 z-40">
+          <button id="btnFullRefreshMarket" type="button" class="w-full text-left px-3 py-2 rounded-xl hover:bg-[#F5F5F7] text-xs font-medium text-[#1D1D1F] flex items-center gap-2 transition" title="忽略 30 分钟行情缓存，强制重新拉取全部可售库存盘口">
+            <i data-lucide="rotate-cw" class="w-3.5 h-3.5 text-[#515154] flex-shrink-0"></i>
+            <span>强制重拉全部行情（忽略30分钟缓存）</span>
+          </button>
+        </div>
       </div>
     </div>
 
@@ -367,21 +372,15 @@
               <i data-lucide="search" class="w-4 h-4 text-[#86868B] absolute left-3 top-1/2 -translate-y-1/2"></i>
               <input id="inputSearch" type="text" placeholder="搜索库存或市场饰品名称..." class="w-full pl-9 pr-3 py-1.5 rounded-xl bg-[#F5F5F7] text-xs text-[#1D1D1F] placeholder-[#86868B] focus:outline-none focus:ring-2 focus:ring-[#007AFF]/30" />
             </div>
-            <button id="btnSyncMyListingsQuick" type="button" class="whitespace-nowrap px-2.5 py-1.5 rounded-xl bg-[#FFF0EE] hover:bg-[#FFE2DE] text-xs font-semibold text-[#D70015] transition" title="从 Steam 市场拉取我当前在售的挂单与挂单价格，对比当前市场卖一价">
-              🏷️ 查我在售挂单
-            </button>
             <button id="btnQuickOpenMarket" type="button" class="whitespace-nowrap px-2 py-1.5 rounded-xl bg-[#EEF5FF] hover:bg-[#DCEBFF] text-[11px] font-medium text-[#0051D5] transition" title="按名称搜索任意市场饰品">
               🔍 搜市场
             </button>
           </div>
 
           <!-- Active Banner when viewing 🏷️ 我挂在市场 -->
-          <div id="myListingsSummaryBanner" class="hidden p-3 rounded-2xl bg-[#FFF5F4] border border-[#FF3B30]/20 space-y-2">
+          <div id="myListingsSummaryBanner" class="hidden p-3 rounded-2xl bg-[#FFF5F4] border border-[#FF3B30]/20 space-y-1.5">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="text-xs font-bold text-[#D70015]" id="myListingsBannerTitle">🏷️ 我挂在 Steam 市场上的在售饰品</div>
-              <button id="btnRefreshMyListingsBanner" type="button" class="px-2.5 py-1 rounded-full bg-[#D70015] hover:bg-[#B80012] text-[11px] font-semibold text-white transition">
-                🔄 从 Steam 刷新我的挂单价
-              </button>
             </div>
             <div id="myListingsBannerSub" class="text-[11px] text-[#515154] leading-relaxed">
               点击任意在售饰品，右侧图表将用<strong>红色粗实线</strong>标出<strong>你挂上去的价格</strong>，并与当前市场卖一价、30日成交均价对比，直接诊断是否定高了。
@@ -543,7 +542,8 @@
               <span id="legendBid1Text">市场求购一 ¥--</span>
             </span>
           </div>
-          <div class="flex flex-wrap items-center gap-2.5">
+          <div class="flex flex-wrap items-center gap-2">
+            <span id="detailQuoteFreshness" class="text-[11px] text-[#86868B] whitespace-nowrap"></span>
             <span id="legendRecSellPill" class="px-2.5 py-0.5 rounded-full bg-[#007AFF]/12 text-[#0051D5] font-semibold">
               建议卖价 ¥--
             </span>
@@ -567,17 +567,22 @@
                 在售 0 件
               </span>
             </div>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
               <button id="btnRepriceAllOverpricedToAsk1" type="button" class="hidden px-3 py-1 rounded-full bg-[#D70015] hover:bg-[#B80012] text-[11px] font-semibold text-white shadow-sm transition">
                 ⚡ 一键撤回偏高挂单并改挂当前卖一
               </button>
-              <button id="btnSyncMyListingsDetail" type="button" class="px-2.5 py-1 rounded-full bg-white hover:bg-[#F5F5F7] text-[11px] font-semibold text-[#1D1D1F] border border-black/10 transition">
-                🔄 刷新挂单
-              </button>
+              <button id="btnVerifyUnverifiedHistory" type="button" class="hidden px-2.5 py-1 rounded-full bg-white hover:bg-[#F5F5F7] text-[11px] font-semibold text-[#0051D5] border border-black/10 transition disabled:opacity-50">🔎 深度核销历史</button>
             </div>
           </div>
           <div id="myListedCompareHeadline" class="text-xs text-[#515154] leading-relaxed">
             <!-- Populated dynamically -->
+          </div>
+          <div id="myRepriceNoticeBanner" class="hidden p-3 rounded-xl border text-xs flex items-start justify-between gap-3">
+            <div class="min-w-0 space-y-0.5">
+              <div id="myRepriceNoticeTitle" class="font-bold"></div>
+              <div id="myRepriceNoticeBody" class="leading-relaxed"></div>
+            </div>
+            <button id="btnCloseMyRepriceNotice" type="button" class="shrink-0 opacity-70 hover:opacity-100 px-1" aria-label="关闭提示">✕</button>
           </div>
           <div id="myListingTiersList" class="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-3 gap-2.5">
             <!-- Populated dynamically with each price the user listed at -->
@@ -847,15 +852,18 @@
       <!-- STEP 3: Accelerator Proxy Presets & Optional Open Platform Tokens -->
       <div id="wizPane3" class="hidden space-y-3.5 text-xs">
         <div class="p-3.5 rounded-2xl bg-[#F5F5F7] space-y-2">
-          <label class="block font-bold text-[#1D1D1F]">🚀 本地加速器 / 代理端口一键预设（国内连 Steam 社区必选其一）</label>
-          <p class="text-[#515154]">如果你平时用 <strong>Watt Toolkit (原 Steam++)</strong> 加速 Steam 社区，选第 1 个「免填直连」即可；如果用代理软件，点对应按钮自动填入：</p>
+          <label class="block font-bold text-[#1D1D1F]">Steam 网络连接</label>
+          <p id="steamRoute" class="text-[#515154]">正在读取当前连接方式…</p>
+          <p class="text-[#515154]">默认优先直连，能否接管取决于 UU 的加速范围。社区读取建立连接失败时，暂用系统代理 60 秒。仅直连不会切换。交易请求不自动切换线路。保存后生效。</p>
           <div class="flex flex-wrap gap-2 pt-1">
-            <button type="button" data-proxy="" class="proxy-preset-btn px-3 py-1.5 rounded-xl bg-[#007AFF] text-white font-semibold">Watt Toolkit / UU加速 (免填直连)</button>
+            <button type="button" data-proxy="" data-direct="true" class="proxy-preset-btn px-3 py-1.5 rounded-xl bg-[#007AFF] text-white font-semibold">UU 优先（默认）</button>
+            <button type="button" data-proxy="" data-direct="true" data-strict="true" class="proxy-preset-btn px-3 py-1.5 rounded-xl bg-white text-[#1D1D1F] border border-black/10 font-medium">仅直连</button>
+            <button type="button" data-proxy="" class="proxy-preset-btn px-3 py-1.5 rounded-xl bg-white text-[#1D1D1F] border border-black/10 font-medium">跟随系统</button>
             <button type="button" data-proxy="http://127.0.0.1:7890" class="proxy-preset-btn px-3 py-1.5 rounded-xl bg-white text-[#1D1D1F] border border-black/10 font-medium">Clash 默认 (7890)</button>
             <button type="button" data-proxy="http://127.0.0.1:10809" class="proxy-preset-btn px-3 py-1.5 rounded-xl bg-white text-[#1D1D1F] border border-black/10 font-medium">v2rayN 默认 (10809)</button>
             <button type="button" data-proxy="http://127.0.0.1:7897" class="proxy-preset-btn px-3 py-1.5 rounded-xl bg-white text-[#1D1D1F] border border-black/10 font-medium">Clash Verge (7897)</button>
           </div>
-          <input id="cfgProxy" type="text" placeholder="留空表示使用 Watt Toolkit / 系统直连；或输入 http://127.0.0.1:端口号" class="w-full px-3 py-1.5 rounded-xl bg-white text-[#1D1D1F] mt-1" />
+          <input id="cfgProxy" type="text" placeholder="自定义代理地址，例如 http://127.0.0.1:7897" class="w-full px-3 py-1.5 rounded-xl bg-white text-[#1D1D1F] mt-1" />
         </div>
 
         <div class="p-3.5 rounded-2xl bg-[#F5F5F7] space-y-2.5">
@@ -997,6 +1005,41 @@
 
   <script>
     // -----------------------------------------------------------------------
+    // Security & API Contract Helpers (P0-6 XSS Defense / P1-13 Strict JSON)
+    // -----------------------------------------------------------------------
+    function escapeHtml(raw) {
+      return String(raw === null || raw === undefined ? "" : raw)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function postJson(url, payload) {
+      if (typeof window.safPostJson === "function") {
+        return window.safPostJson(url, payload);
+      }
+      return fetch(url, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(payload || {})
+      }).then(async (r) => {
+        const txt = await r.text();
+        let data = null;
+        try { data = txt ? JSON.parse(txt) : {}; } catch (_e) { data = null; }
+        if (!r.ok || !data || data.ok === false) {
+          const msg = (data && (data.error || data.message)) || `HTTP ${r.status}`;
+          const err = new Error(msg);
+          err.status = r.status;
+          err.payload = data;
+          throw err;
+        }
+        return data;
+      });
+    }
+
+    // -----------------------------------------------------------------------
     // Exact Steam 15% Composite Fee Calculator (Integer Cents, CNY min=7 fen)
     // -----------------------------------------------------------------------
     function getFeeParams() {
@@ -1093,7 +1136,10 @@
       enablePyramid: true,
       patrolEnabled: true,
       dataSource: "empty",    // "empty" or "real"（演示模式已移除）
-      lastSyncMessage: "尚未加载库存，请点击「⚡ 增量同步库存」连接你的 Steam 账号。",
+      lastSyncMessage: "尚未加载库存，请点击右上角「刷新」连接你的 Steam 账号。",
+      priceCacheTtlSec: 1800,
+      backgroundMarketRefreshing: false,
+      refreshingQuoteHash: "",
       steamId: "",
       ledgerOrderCount: 0,
       sellableTotal: 0,
@@ -1102,6 +1148,7 @@
       myActiveListedTotal: 0,
       myPendingTotal: 0,
       myUnverifiedTotal: 0,
+      repriceNotice: null,
       sessionExpired: false,
       protectedContextError: "",
       feeConfig: {
@@ -1319,7 +1366,7 @@
     }
 
     let toastTimer = null;
-    function showToast(msg) {
+    function showToast(msg, durationMs = 3200) {
       const el = document.getElementById("appleToast");
       const txt = document.getElementById("appleToastText");
       txt.textContent = msg;
@@ -1327,7 +1374,7 @@
       if (toastTimer) clearTimeout(toastTimer);
       toastTimer = setTimeout(() => {
         el.classList.add("hidden");
-      }, 3200);
+      }, durationMs);
     }
 
     // -----------------------------------------------------------------------
@@ -1360,6 +1407,7 @@
     function updateDataSourceBadges() {
       const isReal = state.dataSource === "real";
       const isSnapshot = state.dataSource === "cache";
+      const hasData = state.items.some(i => !i.isMarketWatch);
       const badge = document.getElementById("dataSourceBadge");
       const dot = document.getElementById("dataSourceDot");
       const txt = document.getElementById("dataSourceText");
@@ -1367,23 +1415,46 @@
       const stripTag = document.getElementById("stripModeTag");
       const stripMsg = document.getElementById("stripStatusMsg");
       const sync = state.inventorySync || {};
+      const lSync = state.listingSync || {};
       const syncing = !!sync.inProgress;
+      const listingSyncing = !!lSync.inProgress;
+      const bgMarket = Boolean(state.backgroundMarketRefreshing);
+      const initialLoading = syncing && !hasData;
+      const bgRefreshing = (syncing && hasData) || listingSyncing || bgMarket;
       const syncPhase = sync.phaseText || "正在加载真实库存...";
       const syncProgress = sync.totalGroups
         ? ` (${sync.currentIndex || 0}/${sync.totalGroups})`
         : "";
-      const pullButtons = document.querySelectorAll(
-        "#btnPullRealInventory, #btnStripLoadReal, #btnSaveAndPullReal, #btnFullRefreshMarket, #btnStripFullRefresh"
-      );
-      pullButtons.forEach((btn) => {
-        if (!btn.dataset.idleLabel) btn.dataset.idleLabel = btn.textContent.trim();
-        btn.disabled = syncing;
-        btn.classList.toggle("opacity-60", syncing);
-        btn.classList.toggle("cursor-not-allowed", syncing);
-        btn.textContent = syncing ? "⏳ 正在加载..." : btn.dataset.idleLabel;
-      });
+      const btnPullMain = document.getElementById("btnPullRealInventory");
+      const btnPullText = document.getElementById("btnPullRealText");
+      const btnPullIcon = document.getElementById("btnPullRealIcon");
+      const btnMenuToggle = document.getElementById("btnRefreshMenuToggle");
+      if (btnPullMain) {
+        btnPullMain.disabled = syncing;
+        btnPullMain.classList.toggle("opacity-75", syncing);
+        btnPullMain.classList.toggle("cursor-not-allowed", syncing);
+      }
+      if (btnMenuToggle) {
+        btnMenuToggle.disabled = syncing;
+        btnMenuToggle.classList.toggle("opacity-75", syncing);
+        btnMenuToggle.classList.toggle("cursor-not-allowed", syncing);
+      }
+      if (btnPullText) {
+        btnPullText.textContent = syncing ? "同步中" : "刷新";
+      }
+      if (btnPullIcon) {
+        btnPullIcon.classList.toggle("animate-spin", syncing || bgRefreshing);
+      }
+      const wizardPullBtn = document.getElementById("btnSaveAndPullReal");
+      if (wizardPullBtn) {
+        if (!wizardPullBtn.dataset.idleLabel) wizardPullBtn.dataset.idleLabel = wizardPullBtn.textContent.trim();
+        wizardPullBtn.disabled = syncing;
+        wizardPullBtn.classList.toggle("opacity-60", syncing);
+        wizardPullBtn.classList.toggle("cursor-not-allowed", syncing);
+        wizardPullBtn.textContent = syncing ? "⏳ 正在同步..." : wizardPullBtn.dataset.idleLabel;
+      }
 
-      if (syncing) {
+      if (initialLoading) {
         badge.className = "whitespace-nowrap ml-1 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#007AFF]/12 border border-[#007AFF]/25 text-xs font-semibold text-[#0051D5]";
         dot.className = "w-2 h-2 rounded-full bg-[#007AFF] animate-pulse";
         txt.textContent = `正在加载库存${syncProgress}`;
@@ -1406,16 +1477,28 @@
         strip.className = "apple-card px-4 py-2.5 flex flex-wrap xl:flex-nowrap items-center justify-between gap-2.5 bg-gradient-to-r from-[#ECFDF5] to-[#FFFFFF] border-[#34C759]/30";
         stripTag.className = "whitespace-nowrap flex-shrink-0 px-2.5 py-1 rounded-full bg-[#34C759] text-white font-bold";
         stripTag.textContent = "🟢 真实账号数据";
-        stripMsg.textContent = state.lastSyncMessage || "已成功加载你的真实 Steam 库存数据。";
+        if (bgRefreshing) {
+          stripMsg.textContent = syncing
+            ? `后台按需更新行情${syncProgress || "…"}`
+            : (listingSyncing ? "后台核对在售挂单…" : "后台补齐冷却/挂单行情…");
+        } else {
+          stripMsg.textContent = state.lastSyncMessage || "已成功加载你的真实 Steam 库存数据。";
+        }
       } else if (isSnapshot) {
         // v1.7: snapshot rendered instantly while the incremental diff runs.
         badge.className = "whitespace-nowrap ml-1 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#007AFF]/12 border border-[#007AFF]/25 text-xs font-semibold text-[#0051D5]";
         dot.className = "w-2 h-2 rounded-full bg-[#007AFF] animate-pulse";
         txt.textContent = `本地快照 (${state.steamId ? state.steamId.slice(-4) : "已缓存"})`;
-        strip.className = "apple-card px-4 py-2.5 flex flex-wrap xl:flex-nowrap items-center justify-between gap-2.5 bg-gradient-to-r from-[#EEF5FF] to-[#FFFFFF] border-[#007AFF]/25";
+        strip.className = "apple-card px-4 py-2.5 flex flex-wrap xl:flex-nowrap items-center justify-between gap-2.5 bg-gradient-to-r from-[#ECFDF5] to-[#FFFFFF] border-[#34C759]/25";
         stripTag.className = "whitespace-nowrap flex-shrink-0 px-2.5 py-1 rounded-full bg-[#007AFF] text-white font-bold";
         stripTag.textContent = "🟢 本地快照已挂载";
-        stripMsg.textContent = state.lastSyncMessage || "已加载上次库存快照，正在后台核对变化...";
+        if (bgRefreshing) {
+          stripMsg.textContent = syncing
+            ? `已挂载本地快照，后台按需更新行情${syncProgress || "…"}`
+            : "已挂载本地快照，后台核对最新变化…";
+        } else {
+          stripMsg.textContent = state.lastSyncMessage || "已加载上次库存快照，正在后台核对变化...";
+        }
       } else {
         badge.className = "whitespace-nowrap ml-1 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#8E8E93]/12 border border-[#8E8E93]/25 text-xs font-semibold text-[#515154]";
         dot.className = "w-2 h-2 rounded-full bg-[#8E8E93]";
@@ -1423,7 +1506,7 @@
         strip.className = "apple-card px-4 py-2.5 flex flex-wrap xl:flex-nowrap items-center justify-between gap-2.5 bg-gradient-to-r from-[#F5F5F7] to-[#FFFFFF] border-black/10";
         stripTag.className = "whitespace-nowrap flex-shrink-0 px-2.5 py-1 rounded-full bg-[#8E8E93] text-white font-bold";
         stripTag.textContent = "⚪ 未加载库存";
-        stripMsg.textContent = state.lastSyncMessage || "尚未加载库存，请点击「⚡ 增量同步库存」连接你的 Steam 账号。";
+        stripMsg.textContent = state.lastSyncMessage || "尚未加载库存，请点击右上角「刷新」连接你的 Steam 账号。";
       }
       if (typeof updateLoginSessionUI === "function") updateLoginSessionUI();
 
@@ -1500,6 +1583,8 @@
       syncStrategyControlsUI();
       updateDataSourceBadges();
       const syncing = Boolean(state.inventorySync && state.inventorySync.inProgress);
+      const hasData = state.items.some(i => !i.isMarketWatch);
+      const showInitialLoading = syncing && !hasData;
       const strat = (state.strategy || "T1").toUpperCase();
       const stratLabel = strat === "T14" ? "T+14" : (strat === "DEADLINE" ? "截止日" : "T+1");
 
@@ -1548,10 +1633,10 @@
       const effectiveNaive = spotNaive + activeCooldownNaive;
       const effectiveCost = spotCost + activeCooldownCost;
 
-      document.getElementById("kpiNetBalance").textContent = syncing
+      document.getElementById("kpiNetBalance").textContent = showInitialLoading
         ? "加载中…"
         : `¥${effectiveNet.toFixed(2)}`;
-      document.getElementById("kpiNaiveCompare").textContent = syncing
+      document.getElementById("kpiNaiveCompare").textContent = showInitialLoading
         ? "正在读取实时盘口…"
         : (spotNet > 0 && activeCooldownNet > 0
           ? `现货 ¥${spotNet.toFixed(2)} + 冷却(${stratLabel}) ¥${activeCooldownNet.toFixed(2)}`
@@ -1559,16 +1644,16 @@
 
       const overallRatio = effectiveNet > 0 && effectiveCost > 0 ? (effectiveCost / effectiveNet) * 10.0 : 0;
       const ratioEl = document.getElementById("kpiDiscountRatio");
-      ratioEl.textContent = syncing ? "-- 折" : (overallRatio > 0 ? `${overallRatio.toFixed(2)} 折` : "-- 折");
+      ratioEl.textContent = showInitialLoading ? "-- 折" : (overallRatio > 0 ? `${overallRatio.toFixed(2)} 折` : "-- 折");
       ratioEl.className = `text-2xl font-bold tracking-tight ${overallRatio > 0 && overallRatio <= 7.6 ? "text-[#34C759]" : "text-[#007AFF]"}`;
-      document.getElementById("kpiTotalCost").textContent = syncing
+      document.getElementById("kpiTotalCost").textContent = showInitialLoading
         ? "待售购入总成本 计算中…"
         : `购入总成本 ¥${effectiveCost.toFixed(2)} (${stratLabel})`;
 
       const extraGain = effectiveNet - effectiveNaive;
       const extraPct = effectiveNaive > 0 ? (extraGain / effectiveNaive) * 100.0 : 0;
-      document.getElementById("kpiExtraGain").textContent = syncing ? "--" : `${extraGain >= 0 ? "+" : ""}¥${extraGain.toFixed(2)}`;
-      document.getElementById("kpiExtraPct").textContent = syncing ? "--" : `${extraPct >= 0 ? "+" : ""}${extraPct.toFixed(2)}%`;
+      document.getElementById("kpiExtraGain").textContent = showInitialLoading ? "--" : `${extraGain >= 0 ? "+" : ""}¥${extraGain.toFixed(2)}`;
+      document.getElementById("kpiExtraPct").textContent = showInitialLoading ? "--" : `${extraPct >= 0 ? "+" : ""}${extraPct.toFixed(2)}%`;
 
       document.getElementById("countActive").textContent = String(countActive);
       document.getElementById("countCooldown").textContent = String(countCooldown);
@@ -1639,6 +1724,7 @@
             const lSync = state.listingSync || {};
             const rateTag = lSync.rateLimited
               ? " · ⚠️ Steam挂单接口临时限流(展示缓存快照)"
+              : lSync.state === "error" ? " · ⚠️ " + lSync.phaseText
               : (lSync.inProgress ? " · 🔄 正在后台核对挂单..." : "");
             titleEl.textContent = `🏷️ 我挂在市场上的饰品：共 ${myItems.length} 款 (在售 ${totalListedUnits} 件 · 待确认 ${totalPendingUnits} 件 · 待核对 ${totalUnverifiedUnits} 件)${overpricedUnits > 0 ? ` · ⚠️ 其中 ${overpricedUnits} 件明显高于建议价` : ""}${rateTag}`;
           }
@@ -1765,7 +1851,7 @@
         }
         empty.innerHTML = state.items.length
           ? "当前筛选条件下没有饰品。"
-          : "尚未加载库存。<br>请点击顶部「⚡ 增量同步库存」或「账号连接向导」完成登录。";
+          : "尚未加载库存。<br>请点击右上角「刷新」或「账号向导」完成登录。";
         container.appendChild(empty);
         return;
       }
@@ -1856,12 +1942,12 @@
           ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#FF3B30] text-white">防卖飞锁仓</span>`
           : (item.belowReservation
             ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#FF9500] text-white">低于底价跳过</span>`
-            : (!item.isCommodity ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#E5E5EA] text-[#515154]">${Number(item.appId) === 570 ? (item.itemType || "Dota 2 饰品") : "武器皮肤"}</span>` : "")));
+            : (!item.isCommodity ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#E5E5EA] text-[#515154]">${escapeHtml(Number(item.appId) === 570 ? (item.itemType || "Dota 2 饰品") : "武器皮肤")}</span>` : "")));
 
         row.innerHTML = `
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-1.5 flex-wrap">
-              <span class="text-sm font-semibold text-[#1D1D1F] truncate ${item.excludedSelfUse ? "line-through text-[#86868B]" : ""}">${item.cnName}</span>
+              <span class="text-sm font-semibold text-[#1D1D1F] truncate ${item.excludedSelfUse ? "line-through text-[#86868B]" : ""}">${escapeHtml(item.cnName)}</span>
               ${statusTag}
             </div>
             <div class="text-xs text-[#86868B] mt-0.5 flex items-center gap-1.5 flex-wrap">
@@ -1878,25 +1964,25 @@
                 ? `<span class="text-[#86868B]">→ 参考单件到手 ¥${displayUnit.toFixed(2)} (自用保留)</span>`
                 : (item.belowReservation
                   ? `<span class="text-[#C93400]">→ 低于底价，已跳过</span>`
-                  : `<span class="text-[#0051D5] font-medium">→ ${stratTag}单件到手 ¥${displayUnit.toFixed(2)}/件</span>`)}
+                  : `<span class="text-[#0051D5] font-medium">→ ${escapeHtml(stratTag)}单件到手 ¥${displayUnit.toFixed(2)}/件</span>`)}
             </div>
             ${cooldownQty
-              ? `<div class="text-[10px] text-[#0051D5] mt-1">总买价 ¥${totalBuyCost.toFixed(2)} → ${stratTag}总到手 <strong>¥${activeTotalNet.toFixed(2)}</strong> (T+1 合计 ¥${v.cooldown.cooldownT1.toFixed(2)} / T+14 合计 ¥${v.cooldown.cooldownT14.toFixed(2)}) · ${item.cooldownRemainingText || "冷却中"}</div>`
+              ? `<div class="text-[10px] text-[#0051D5] mt-1">总买价 ¥${totalBuyCost.toFixed(2)} → ${escapeHtml(stratTag)}总到手 <strong>¥${activeTotalNet.toFixed(2)}</strong> (T+1 合计 ¥${v.cooldown.cooldownT1.toFixed(2)} / T+14 合计 ¥${v.cooldown.cooldownT14.toFixed(2)}) · ${escapeHtml(item.cooldownRemainingText || "冷却中")}</div>`
               : (!item.excludedSelfUse && !item.belowReservation && activeHoldQty > 1
-                ? `<div class="text-[10px] text-[#86868B] mt-0.5">总买价 ¥${totalBuyCost.toFixed(2)} → ${stratTag}总到手 ¥${activeTotalNet.toFixed(2)}</div>`
+                ? `<div class="text-[10px] text-[#86868B] mt-0.5">总买价 ¥${totalBuyCost.toFixed(2)} → ${escapeHtml(stratTag)}总到手 ¥${activeTotalNet.toFixed(2)}</div>`
                 : "")}
           </div>
 
           <div class="flex items-center gap-3 flex-shrink-0">
             <div class="text-right">
-              <div class="text-sm font-bold text-[#1D1D1F]">¥${displayUnit.toFixed(2)}<span class="text-[11px] font-normal text-[#86868B]">${item.excludedSelfUse ? " 参考/件" : ` ${stratTag}/件`}</span></div>
+              <div class="text-sm font-bold text-[#1D1D1F]">¥${displayUnit.toFixed(2)}<span class="text-[11px] font-normal text-[#86868B]">${item.excludedSelfUse ? " 参考/件" : ` ${escapeHtml(stratTag)}/件`}</span></div>
               <span class="inline-block mt-0.5 px-2 py-0.5 rounded-full text-[11px] font-bold ${ratioBadgeClass}">
-                ${item.haltedByPump ? "已锁仓" : (item.belowReservation ? "低于底价" : (item.excludedSelfUse ? `参考 ${displayRatio.toFixed(2)} 折` : `${stratTag} ${displayRatio.toFixed(2)} 折`))}
+                ${item.haltedByPump ? "已锁仓" : (item.belowReservation ? "低于底价" : (item.excludedSelfUse ? `参考 ${displayRatio.toFixed(2)} 折` : `${escapeHtml(stratTag)} ${displayRatio.toFixed(2)} 折`))}
               </span>
             </div>
 
             <label class="ios-switch" title="切换参与出售 / 自用保留">
-              <input type="checkbox" class="toggle-self-use" data-id="${item.id}" ${!item.excludedSelfUse ? "checked" : ""} />
+              <input type="checkbox" class="toggle-self-use" data-id="${escapeHtml(item.id)}" ${!item.excludedSelfUse ? "checked" : ""} />
               <span class="ios-slider"></span>
             </label>
           </div>
@@ -1907,6 +1993,7 @@
           state.selectedId = item.id;
           state.selectedHashName = item.hashName;
           renderAll();
+          maybeSilentRefreshItemQuote(item);
         });
 
         const toggleInput = row.querySelector(".toggle-self-use");
@@ -2078,18 +2165,18 @@
         itemRow.innerHTML = `
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-1.5 flex-wrap">
-              <span class="text-xs font-bold truncate">${entry.cnName}</span>
+              <span class="text-xs font-bold truncate">${escapeHtml(entry.cnName)}</span>
               ${entry.inInventory ? `<span class="px-1.5 py-0.2 rounded text-[10px] font-semibold ${isCurrent ? "bg-white/20 text-white" : "bg-[#34C759]/15 text-[#248A3D]"}">已持有</span>` : ""}
-              ${entry.sellListings ? `<span class="text-[10px] ${isCurrent ? "text-white/80" : "text-[#86868B]"}">在售 ${entry.sellListings} 件</span>` : ""}
+              ${entry.sellListings ? `<span class="text-[10px] ${isCurrent ? "text-white/80" : "text-[#86868B]"}">在售 ${escapeHtml(entry.sellListings)} 件</span>` : ""}
             </div>
             <div class="text-[11px] ${isCurrent ? "text-white/80" : "text-[#86868B]"} truncate">
-              ${entry.hashName} ${cost > 0 ? `· 参考买价 ¥${cost.toFixed(2)}` : ""}
+              ${escapeHtml(entry.hashName)} ${cost > 0 ? `· 参考买价 ¥${cost.toFixed(2)}` : ""}
             </div>
           </div>
           <div class="text-right flex-shrink-0">
             <div class="text-xs font-bold">市场卖一 ${ask1 > 0 ? `¥${ask1.toFixed(2)}` : "点击查价"}</div>
             <div class="text-[10px] ${isCurrent ? "text-white/90" : "text-[#0051D5]"} font-semibold">
-              ${net > 0 ? `税后 ¥${net.toFixed(2)}` : ""}${ratio !== "--" ? ` · ${ratio}折` : ""}
+              ${net > 0 ? `税后 ¥${net.toFixed(2)}` : ""}${ratio !== "--" ? ` · ${escapeHtml(ratio)}折` : ""}
             </div>
           </div>
         `;
@@ -2101,53 +2188,122 @@
     }
 
 
-    function syncMyActiveListingsFromSteam(switchToTab = false) {
-      const btnQuick = document.getElementById("btnSyncMyListingsQuick");
-      const btnBanner = document.getElementById("btnRefreshMyListingsBanner");
-      const btnDetail = document.getElementById("btnSyncMyListingsDetail");
-      [btnQuick, btnBanner, btnDetail].forEach(b => {
-        if (b) {
-          b.disabled = true;
-          b.classList.add("opacity-60");
-        }
-      });
-      showToast("🔄 正在从 Steam 市场拉取你在售的饰品与挂单价格...");
-      return fetch("/api/sync_my_listings", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({fetchMarketMetrics: true})
-      })
-        .then(r => r.json())
-        .then(res => {
-          [btnQuick, btnBanner, btnDetail].forEach(b => {
-            if (b) {
-              b.disabled = false;
-              b.classList.remove("opacity-60");
+    const quoteRefreshTriedAt = {};
+    let quoteRefreshDebounceTimer = null;
+    function formatQuoteFreshness(cachedAtSec) {
+      const ts = Number(cachedAtSec) || 0;
+      if (ts <= 0) return "";
+      const ageSec = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+      if (ageSec < 90) return "行情刚刚更新";
+      if (ageSec < 3600) return `行情 ${Math.floor(ageSec / 60)} 分钟前`;
+      if (ageSec < 86400) return `行情 ${Math.floor(ageSec / 3600)} 小时前`;
+      return `行情 ${Math.floor(ageSec / 86400)} 天前`;
+    }
+
+    function maybeSilentRefreshItemQuote(item) {
+      if (!item || !item.hashName || item.isMarketWatch) return;
+      if (state.inventorySync && state.inventorySync.inProgress) return;
+      const cs = state.configSummary || {};
+      if (!cs.has_steam_cookie) return;
+      const ttlSec = Math.max(60, Number(state.priceCacheTtlSec) || 1800);
+      const cachedAt = Number(item.priceCachedAt) || 0;
+      const nowSec = Date.now() / 1000;
+      if (cachedAt > 0 && (nowSec - cachedAt) <= ttlSec) return;
+      const lastTried = Number(quoteRefreshTriedAt[item.hashName]) || 0;
+      if ((Date.now() - lastTried) < 300000) return;
+
+      if (quoteRefreshDebounceTimer) clearTimeout(quoteRefreshDebounceTimer);
+      const targetHash = item.hashName;
+      const targetAppId = Number(item.appId) || 730;
+      quoteRefreshDebounceTimer = setTimeout(() => {
+        if (state.selectedHashName !== targetHash) return;
+        quoteRefreshTriedAt[targetHash] = Date.now();
+        state.refreshingQuoteHash = targetHash;
+        const freshEl = document.getElementById("detailQuoteFreshness");
+        if (freshEl) freshEl.textContent = "静默更新行情中…";
+        fetch("/api/refresh_item_quote", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({hashName: targetHash, appId: targetAppId})
+        })
+          .then(r => r.json())
+          .then(res => {
+            if (state.refreshingQuoteHash === targetHash) {
+              state.refreshingQuoteHash = "";
+            }
+            if (res && res.state && typeof window.applyBackendStatePayload === "function") {
+              window.applyBackendStatePayload(res.state);
+            } else {
+              renderDetailPanel();
+            }
+          })
+          .catch(() => {
+            if (state.refreshingQuoteHash === targetHash) {
+              state.refreshingQuoteHash = "";
+              renderDetailPanel();
             }
           });
+      }, 350);
+    }
+
+    function syncMyActiveListingsFromSteam(switchToTab = false, silent = false) {
+      const btnEmpty = document.getElementById("btnEmptyRefreshMyListed");
+      if (btnEmpty) {
+        btnEmpty.disabled = true;
+        btnEmpty.classList.add("opacity-60");
+      }
+      if (!silent) {
+        showToast("🔄 正在从 Steam 市场拉取你在售的饰品与挂单价格...");
+      }
+      return postJson("/api/sync_my_listings", {
+        fetchMarketMetrics: true,
+        async_mode: Boolean(silent)
+      })
+        .then(res => {
+          if (btnEmpty) {
+            btnEmpty.disabled = false;
+            btnEmpty.classList.remove("opacity-60");
+          }
           if (res && res.state && typeof window.applyBackendStatePayload === "function") {
+            state.repriceNotice = null;
             window.applyBackendStatePayload(res.state);
           }
           if (switchToTab) {
             const tabBtn = document.getElementById("filterMyListed");
             if (tabBtn) tabBtn.click();
           }
-          showToast((res && res.message) || "✅ 已同步你挂在市场上的饰品");
+          if (!silent) {
+            showToast((res && res.message) || "✅ 已同步你挂在市场上的饰品");
+          }
         })
         .catch(err => {
-          [btnQuick, btnBanner, btnDetail].forEach(b => {
-            if (b) {
-              b.disabled = false;
-              b.classList.remove("opacity-60");
-            }
-          });
-          showToast(`⚠️ 同步在售挂单失败：${err.message || err}`);
+          if (btnEmpty) {
+            btnEmpty.disabled = false;
+            btnEmpty.classList.remove("opacity-60");
+          }
+          if (err && err.payload && err.payload.state && typeof window.applyBackendStatePayload === "function") {
+            window.applyBackendStatePayload(err.payload.state);
+          }
+          if (!silent) {
+            const rawMsg = String((err && err.message) || err || "");
+            const isDisconnect = /failed to fetch|networkerror|load failed/i.test(rawMsg);
+            const friendly = isDisconnect
+              ? "本地服务连接已断开，请重新启动 SteamAutoLister"
+              : rawMsg;
+            showToast(`⚠️ 同步在售挂单失败：${friendly}`);
+          }
         });
     }
     window.syncMyActiveListingsFromSteam = syncMyActiveListingsFromSteam;
 
+    let repriceInFlight = false;
     function repriceMyListings(hashName, listingIds, action = "reprice_to_ask1", targetBuyerCny = 0) {
       if (!hashName) return;
+      if (repriceInFlight) {
+        showToast("⏳ 正在处理中，请稍候...");
+        return;
+      }
+      repriceInFlight = true;
       showToast(action === "cancel_only" ? "⏳ 正在撤回挂单回库存..." : "⏳ 正在撤回偏高挂单并按新价格重挂...");
       fetch("/api/reprice_my_listing", {
         method: "POST",
@@ -2161,16 +2317,61 @@
       })
         .then(r => r.json())
         .then(res => {
+          repriceInFlight = false;
+          if (res && res.ok && action !== "cancel_only" && Number(res.repriced || 0) > 0) {
+            state.repriceNotice = {
+              hashName: hashName,
+              message: res.message || "",
+              requiresConfirmation: Boolean(res.requiresConfirmation || Number(res.pendingConfirmation || 0) > 0),
+              pendingConfirmation: Number(res.pendingConfirmation || 0),
+              repriced: Number(res.repriced || 0),
+              newBuyerCny: Number(res.newBuyerCny || 0)
+            };
+          } else if (state.repriceNotice && state.repriceNotice.hashName === hashName) {
+            state.repriceNotice = null;
+          }
           if (res && res.state && typeof window.applyBackendStatePayload === "function") {
             window.applyBackendStatePayload(res.state);
           }
-          showToast((res && res.message) || "操作完成");
+          showToast((res && res.message) || "操作完成", (res && res.requiresConfirmation) ? 6500 : 3500);
         })
         .catch(err => {
+          repriceInFlight = false;
           showToast(`⚠️ 撤单/改价失败：${err.message || err}`);
         });
     }
     window.repriceMyListings = repriceMyListings;
+
+    let unverifiedBusy = false;
+    async function runUnverifiedAction(assetIds = null, itemName = "") {
+      if (unverifiedBusy) return;
+      const manual = assetIds !== null;
+      if (manual) {
+        if (!Array.isArray(assetIds) || !assetIds.length) return;
+        if (!window.confirm(
+          `确认「${itemName}」这一档的 ${assetIds.length} 件物品已在 Steam 售出或移出库存？\n将把它们标记为已售出，仍在背包中的物品会跳过。`
+        )) return;
+      }
+      unverifiedBusy = true;
+      const buttons = "#btnVerifyUnverifiedHistory, .btn-tier-resolve-sold";
+      document.querySelectorAll(buttons).forEach(btn => btn.disabled = true);
+      showToast(manual ? "正在核对背包并确认售出…" : "正在查询 Steam 成交历史…");
+      try {
+        const response = await fetch(manual ? "/api/resolve_unverified_listings" : "/api/verify_unverified_listings", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(manual ? {assetIds, resolution: "sold"} : {maxPages: 5})
+        });
+        const res = await response.json();
+        if (res.state) window.applyBackendStatePayload(res.state);
+        showToast(res.message || res.error || "未收到核对结果，请刷新挂单");
+      } catch (err) {
+        showToast("未能获取核对结果，请刷新挂单检查状态");
+      } finally {
+        unverifiedBusy = false;
+        document.querySelectorAll(buttons).forEach(btn => btn.disabled = false);
+      }
+    }
 
     function renderMyActiveListingsCard(item) {
       const card = document.getElementById("myActiveListingsCard");
@@ -2180,8 +2381,14 @@
       const activeCnt = Number(item.myActiveListedCount) || 0;
       const onHoldCnt = Number(item.myOnHoldCount) || 0;
       const pendingCnt = Number(item.myPendingCount) || 0;
-      const unverifiedCnt = Number(item.myUnverifiedCount) || 0;
-      if (!totalCnt && state.filterMode !== "mylisted") {
+      const unverifiedCnt = Number(item.myUnverifiedCount) || Number(item.unverifiedQuantity) || 0;
+      const unverifiedTotal = Math.max(unverifiedCnt, Number(state.myUnverifiedTotal) || 0);
+      const verifyBtn = document.getElementById("btnVerifyUnverifiedHistory");
+      verifyBtn.classList.toggle("hidden", unverifiedTotal <= 0);
+      verifyBtn.textContent = `🔎 深度核销历史（共 ${unverifiedTotal} 件待核对）`;
+      verifyBtn.disabled = unverifiedBusy;
+      const unverifiedHint = "点击顶部「刷新」或同步库存时会自动核销近期成交（冷却 5 分钟，防止 429 限流）。更早的成交可点「🔎 深度核销历史」查多页，或核实后点「✅ 手动确认已售出」。";
+      if (!totalCnt && !unverifiedTotal && state.filterMode !== "mylisted") {
         card.classList.add("hidden");
         return;
       }
@@ -2207,10 +2414,19 @@
       if (!totalCnt) {
         if (btnRepriceAll) btnRepriceAll.classList.add("hidden");
         if (headline) {
-          headline.innerHTML = `当前该饰品没有检测到在售挂单。若你刚在 Steam 上架，请点击右上角 <strong>「🔄 刷新挂单」</strong> 从 Steam 同步。`;
+          headline.textContent = "当前饰品没有在售挂单。若刚在 Steam 上架，请点击顶部「刷新」同步。";
         }
-        if (listEl) listEl.innerHTML = "";
+        if (listEl) listEl.replaceChildren();
+        document.getElementById("myRepriceNoticeBanner").classList.add("hidden");
         return;
+      }
+
+      function addText(parent, tag, classes, text) {
+        const el = document.createElement(tag);
+        el.className = classes;
+        el.textContent = text;
+        parent.appendChild(el);
+        return el;
       }
 
       const diffVsAsk1 = avgActiveBuyer - ask1;
@@ -2219,24 +2435,66 @@
       const ask1Discount = (item.unitBuyCost > 0 && ask1Net > 0) ? ((item.unitBuyCost / ask1Net) * 10).toFixed(2) : "--";
 
       if (headline) {
+        headline.replaceChildren();
         if (activeCnt <= 0) {
-          headline.innerHTML = `
-            当前没有已确认的在售挂单：<strong class="text-[#C93400]">📱 待手机确认 ${pendingCnt} 件</strong> · <strong class="text-[#515154]">⚠️ 待核对 ${unverifiedCnt} 件</strong>。
-            待确认件在手机 Steam App 确认前不会进入在售列表；待核对件暂不重复上架，点「刷新挂单」重新核对。
-          `;
-        } else if (diffVsAsk1 > 0.02) {
-          const highLevel = diffVsAsk1 > Math.max(0.05, ask1 * 0.05);
-          headline.innerHTML = `
-            你当前挂在市场上的平均卖价为 <strong class="text-[#D70015]">¥${avgActiveBuyer.toFixed(2)}</strong>（税后到手 <strong>¥${avgSeller.toFixed(2)}</strong> · <strong>${myDiscount}折</strong>），
-            比当前市场卖一价 <strong class="text-[#1D1D1F]">¥${ask1.toFixed(2)}</strong>（税后 ¥${ask1Net.toFixed(2)} · ${ask1Discount}折）
-            <strong class="text-[#D70015]">高出 +¥${diffVsAsk1.toFixed(2)} (+${diffPct.toFixed(1)}%)</strong>。
-            ${highLevel ? "👉 <strong>诊断：已超过 T+1 锚点的 5% 溢价上限，属于挂单后市场回落，若想快速成交可一键改挂卖一价。</strong>" : "👉 <strong>诊断：仍在 T+1 策略溢价区间内，不算定价过高；不急出可等晚间波峰，想快出可改挂卖一。</strong>"}
-          `;
+          headline.textContent = "当前没有已确认的在售挂单。";
+          if (pendingCnt > 0) {
+            addText(headline, "strong", "text-[#C93400]", `📱 待手机确认 ${pendingCnt} 件。`);
+            headline.append("请在手机 Steam App 确认。");
+          }
         } else {
-          headline.innerHTML = `
-            你当前挂在市场上的平均卖价为 <strong class="text-[#248A3D]">¥${avgActiveBuyer.toFixed(2)}</strong>（税后到手 <strong>¥${avgSeller.toFixed(2)}</strong> · <strong>${myDiscount}折</strong>），
-            与当前市场卖一价 <strong class="text-[#1D1D1F]">¥${ask1.toFixed(2)}</strong> 持平或更低，<strong>算法定价未偏高，处于市场最前排极易成交</strong>。
-          `;
+          const higher = diffVsAsk1 > 0.02;
+          headline.textContent = "你当前挂在市场上的平均卖价为 ";
+          addText(headline, "strong", higher ? "text-[#D70015]" : "text-[#248A3D]", `¥${avgActiveBuyer.toFixed(2)}`);
+          addText(headline, "span", "", `（税后到手 ¥${avgSeller.toFixed(2)} · ${myDiscount}折），与当前市场卖一价 `);
+          addText(headline, "strong", "text-[#1D1D1F]", `¥${ask1.toFixed(2)}`);
+          addText(headline, "span", "", `（税后 ¥${ask1Net.toFixed(2)} · ${ask1Discount}折）相比，`);
+          if (higher) {
+            addText(headline, "strong", "text-[#D70015]", `高出 +¥${diffVsAsk1.toFixed(2)} (+${diffPct.toFixed(1)}%)。`);
+            const highLevel = diffVsAsk1 > Math.max(0.05, ask1 * 0.05);
+            addText(headline, "strong", "", highLevel
+              ? "👉 诊断：已超过 T+1 锚点的 5% 溢价上限，属于挂单后市场回落，若想快速成交可一键改挂卖一价。"
+              : "👉 诊断：仍在 T+1 策略溢价区间内，不算定价过高，不急出可等晚间波峰，想快出可改挂卖一。");
+          } else {
+            headline.append("持平或更低，");
+            addText(headline, "strong", "", "算法定价未偏高，处于市场最前排极易成交。");
+          }
+        }
+        if (unverifiedCnt > 0) {
+          addText(headline, "strong", "text-[#515154]", ` ⚠️ 待核对 ${unverifiedCnt} 件，暂不重复上架。`);
+          addText(headline, "span", "", unverifiedHint);
+        }
+      }
+
+      const noticeBanner = document.getElementById("myRepriceNoticeBanner");
+      const noticeTitle = document.getElementById("myRepriceNoticeTitle");
+      const noticeBody = document.getElementById("myRepriceNoticeBody");
+      const btnCloseNotice = document.getElementById("btnCloseMyRepriceNotice");
+      if (noticeBanner) {
+        const notice = state.repriceNotice && state.repriceNotice.hashName === item.hashName
+          ? state.repriceNotice
+          : null;
+        if (notice) {
+          noticeBanner.classList.remove("hidden");
+          if (notice.requiresConfirmation) {
+            noticeBanner.className = "p-3 rounded-xl border text-xs flex items-start justify-between gap-3 bg-[#FFF7ED] border-[#FF9500]/40 text-[#9A3412]";
+            if (noticeTitle) noticeTitle.textContent = "📱 重挂操作成功，待手机 Steam App 确认";
+            if (noticeBody) {
+              noticeBody.textContent = `${notice.message} 请打开手机 Steam App「确认」页面完成上架确认，确认后点顶部「刷新」同步为在售。`;
+            }
+          } else {
+            noticeBanner.className = "p-3 rounded-xl border text-xs flex items-start justify-between gap-3 bg-[#ECFDF5] border-[#34C759]/40 text-[#166534]";
+            if (noticeTitle) noticeTitle.textContent = "✅ 重挂操作成功";
+            if (noticeBody) noticeBody.textContent = notice.message;
+          }
+          if (btnCloseNotice) {
+            btnCloseNotice.onclick = () => {
+              state.repriceNotice = null;
+              noticeBanner.classList.add("hidden");
+            };
+          }
+        } else {
+          noticeBanner.classList.add("hidden");
         }
       }
 
@@ -2257,7 +2515,7 @@
       }
 
       if (!listEl) return;
-      listEl.innerHTML = "";
+      listEl.replaceChildren();
       tiers.forEach((t, idx) => {
         const bCny = Number(t.buyerCny || 0);
         const sCny = Number(t.sellerNetCny || buyerYuanToSeller(bCny).sellerYuan);
@@ -2265,59 +2523,50 @@
         const status = String(t.status || "listed");
         const isHigh = Boolean(t.isOverpriced);
         const actionable = status === "listed" || status === "on_hold";
-        const statusBadge = status === "pending_confirmation"
-          ? '<span class="px-1.5 py-0.5 rounded bg-[#FF9500]/15 text-[#C93400] text-[10px]">📱 待手机确认</span>'
-          : (status === "unverified"
-            ? '<span class="px-1.5 py-0.5 rounded bg-[#86868B]/15 text-[#515154] text-[10px]">⚠️ 待核对</span>'
-            : (status === "on_hold"
-              ? '<span class="px-1.5 py-0.5 rounded bg-[#007AFF]/15 text-[#0051D5] text-[10px]">⏸️ 暂挂中</span>'
-              : '<span class="px-1.5 py-0.5 rounded bg-[#FF3B30]/12 text-[#D70015] text-[10px]">🏷️ 市场在售中</span>'));
+        const [label, badgeColor, textColor, borderColor] = ({
+          pending_confirmation: ["📱 待手机确认", "bg-[#FF9500]/15", "text-[#C93400]", "border-[#FF9500]/40"],
+          unverified: ["⚠️ 待核对", "bg-[#86868B]/15", "text-[#515154]", "border-[#86868B]/30"],
+          on_hold: ["⏸️ 暂挂中", "bg-[#007AFF]/15", "text-[#0051D5]", "border-[#34C759]/40"]
+        })[status] || ["🏷️ 市场在售中", "bg-[#FF3B30]/12", "text-[#D70015]", "border-[#34C759]/40"];
         const lids = Array.isArray(t.listingIds) ? t.listingIds : [];
         const cardEl = document.createElement("div");
-        cardEl.className = `p-3 rounded-xl bg-white border flex flex-col justify-between gap-2 ${
-          isHigh ? "border-[#FF3B30]/40 ring-1 ring-[#FF3B30]/15"
-            : (status === "pending_confirmation" ? "border-[#FF9500]/40"
-              : (status === "unverified" ? "border-[#86868B]/30" : "border-[#34C759]/40"))
-        }`;
-        cardEl.innerHTML = `
-          <div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-bold text-[#1D1D1F]">
-                挂单档位 #${idx + 1} ${statusBadge}
-              </span>
-              <span class="px-2 py-0.5 rounded-full bg-[#F5F5F7] text-xs font-bold text-[#1D1D1F]">${t.count} 件</span>
-            </div>
-            <div class="mt-1.5 flex items-baseline justify-between gap-2">
-              <div>
-                <span class="text-xs text-[#86868B]">我挂的价格</span>
-                <span class="text-lg font-bold ${isHigh ? "text-[#D70015]" : "text-[#248A3D]"} ml-1">¥${bCny.toFixed(2)}</span>
-              </div>
-              <div class="text-xs font-semibold text-[#515154]">
-                税后到手 <strong>¥${sCny.toFixed(2)}</strong>${tRatio !== "--" ? ` · <strong>${tRatio}折</strong>` : ""}
-              </div>
-            </div>
-            <div class="mt-1 text-[11px] ${isHigh ? "text-[#D70015]" : (status === "pending_confirmation" ? "text-[#C93400]" : (status === "unverified" ? "text-[#515154]" : "text-[#248A3D]"))} font-medium">
-              ${t.diagnosisText || ""}
-            </div>
-          </div>
-          <div class="flex items-center justify-end gap-1.5 pt-1.5 border-t border-black/5">
-            ${actionable && lids.length > 0 ? `
-              <button type="button" class="btn-tier-reprice px-2.5 py-1 rounded-lg bg-[#007AFF] hover:bg-[#0062CC] text-[11px] font-semibold text-white transition">
-                ⚡ 改挂卖一 (¥${ask1.toFixed(2)})
-              </button>
-              <button type="button" class="btn-tier-cancel px-2.5 py-1 rounded-lg bg-[#F5F5F7] hover:bg-[#E5E5EA] text-[11px] font-medium text-[#515154] transition">
-                ❌ 撤回回库存
-              </button>
-            ` : `<span class="text-[10px] text-[#86868B]">${status === "pending_confirmation" ? "手机 Steam App 确认后会随刷新自动转为在售" : (status === "unverified" ? "先刷新挂单核对状态，确认后再操作" : "点击右上角「刷新挂单」获取撤单ID")}</span>`}
-          </div>
-        `;
-        const btnRep = cardEl.querySelector(".btn-tier-reprice");
-        if (btnRep) {
-          btnRep.addEventListener("click", () => repriceMyListings(item.hashName, lids, "reprice_to_ask1", ask1));
+        cardEl.className = "p-3 rounded-xl bg-white border flex flex-col justify-between gap-2 " +
+          (isHigh ? "border-[#FF3B30]/40 ring-1 ring-[#FF3B30]/15" : borderColor);
+        const info = addText(cardEl, "div", "", "");
+        const title = addText(info, "div", "flex items-center justify-between gap-2", "");
+        const tier = addText(title, "span", "text-xs font-bold text-[#1D1D1F]", `挂单档位 #${idx + 1} `);
+        addText(tier, "span", `px-1.5 py-0.5 rounded text-[10px] ${badgeColor} ${textColor}`, label);
+        addText(title, "span", "px-2 py-0.5 rounded-full bg-[#F5F5F7] text-xs font-bold text-[#1D1D1F]", `${t.count} 件`);
+        const prices = addText(info, "div", "mt-1.5 flex items-baseline justify-between gap-2", "");
+        const price = addText(prices, "div", "text-xs text-[#86868B]", "我挂的价格");
+        const priceColor = isHigh ? "text-[#D70015]" : "text-[#248A3D]";
+        addText(price, "span", `text-lg font-bold ml-1 ${priceColor}`, `¥${bCny.toFixed(2)}`);
+        const net = addText(prices, "div", "text-xs font-semibold text-[#515154]", "税后到手 ");
+        addText(net, "strong", "", `¥${sCny.toFixed(2)}`);
+        if (tRatio !== "--") addText(net, "strong", "", ` · ${tRatio}折`);
+        addText(info, "div", `mt-1 text-[11px] font-medium ${actionable ? priceColor : textColor}`, t.diagnosisText || "");
+
+        const actions = addText(cardEl, "div", "flex flex-wrap items-center justify-end gap-1.5 pt-1.5 border-t border-black/5", "");
+        function addAction(classes, text, onClick) {
+          const btn = addText(actions, "button", classes + " px-2.5 py-1 rounded-lg text-[11px] font-semibold transition disabled:opacity-50", text);
+          btn.type = "button";
+          btn.addEventListener("click", onClick);
+          return btn;
         }
-        const btnCan = cardEl.querySelector(".btn-tier-cancel");
-        if (btnCan) {
-          btnCan.addEventListener("click", () => repriceMyListings(item.hashName, lids, "cancel_only", 0));
+        if (actionable && lids.length > 0) {
+          addAction("btn-tier-reprice bg-[#007AFF] hover:bg-[#0062CC] text-white", `⚡ 改挂卖一 (¥${ask1.toFixed(2)})`,
+            () => repriceMyListings(item.hashName, lids, "reprice_to_ask1", ask1));
+          addAction("btn-tier-cancel bg-[#F5F5F7] hover:bg-[#E5E5EA] text-[#515154]", "❌ 撤回回库存",
+            () => repriceMyListings(item.hashName, lids, "cancel_only", 0));
+        } else {
+          const hint = status === "pending_confirmation" ? "手机 Steam App 确认后会随刷新自动转为在售"
+            : (status === "unverified" ? unverifiedHint : "点击顶部「刷新」获取撤单ID");
+          addText(actions, "span", "text-[10px] text-[#86868B]", hint);
+          if (status === "unverified" && Array.isArray(t.assetIds) && t.assetIds.length > 0) {
+            const btn = addAction("btn-tier-resolve-sold bg-[#E6F6EC] hover:bg-[#D1F0DC] text-[#176B36]",
+              "✅ 手动确认已售出", () => runUnverifiedAction(t.assetIds, item.hashName));
+            btn.disabled = unverifiedBusy;
+          }
         }
         listEl.appendChild(cardEl);
       });
@@ -2330,6 +2579,7 @@
     function renderDetailPanel() {
       const item = getSelectedItem();
       if (!item) {
+        renderMyActiveListingsCard({});
         const sync = state.inventorySync || {};
         const loading = !!sync.inProgress;
         const failed = sync.state === "error" || sync.state === "rate_limited";
@@ -2344,7 +2594,7 @@
         document.getElementById("detailNetSub").innerHTML = loading
           ? `<span class="text-[#0051D5]">⏳ 正在加载真实库存，请稍候；无需重复点击拉取。</span>`
           : (failed
-            ? `<span class="text-[#D70015]">⚠️ ${sync.error || "库存加载失败，请重试"}</span>`
+            ? `<span class="text-[#D70015]">⚠️ ${escapeHtml(sync.error || "库存加载失败，请重试")}</span>`
             : `<span class="text-[#86868B]">当前没有可展示的饰品；演示模式已移除。</span>`);
         document.getElementById("askWallPreviewText").textContent = loading ? "正在读取真实盘口..." : "等待真实库存";
         document.getElementById("pyramidCardsGrid").innerHTML = "";
@@ -2429,15 +2679,15 @@
               ? `${stratTag} ${v.cooldown.activeDiscount.toFixed(2)} 折`
               : (v.sellableQty > 0 ? `${stratTag} ${v.ratio10.toFixed(2)} 折` : `${stratTag} ${activeRecRatio.toFixed(2)} 折`))));
       document.getElementById("detailNetSub").innerHTML = item.isMarketWatch
-        ? `<span class="text-[#0051D5]">🌐 <strong>市场实时看盘</strong> · 当前市场卖一 <strong>¥${item.ask1.toFixed(2)}</strong> (税后 ¥${ask1Net.toFixed(2)}) · 求购一 <strong>¥${item.bid1.toFixed(2)}</strong> · ${stratTag}建议卖价 <strong>¥${activeRecBuyer.toFixed(2)}</strong> (税后到手 <strong>¥${activeRecNet.toFixed(2)}</strong>/件 · 按买价 ¥${item.unitBuyCost.toFixed(2)} 折合 <strong>${activeRecRatio.toFixed(2)} 折</strong>)</span>`
+        ? `<span class="text-[#0051D5]">🌐 <strong>市场实时看盘</strong> · 当前市场卖一 <strong>¥${item.ask1.toFixed(2)}</strong> (税后 ¥${ask1Net.toFixed(2)}) · 求购一 <strong>¥${item.bid1.toFixed(2)}</strong> · ${escapeHtml(stratTag)}建议卖价 <strong>¥${activeRecBuyer.toFixed(2)}</strong> (税后到手 <strong>¥${activeRecNet.toFixed(2)}</strong>/件 · 按买价 ¥${item.unitBuyCost.toFixed(2)} 折合 <strong>${activeRecRatio.toFixed(2)} 折</strong>)</span>`
         : (item.excludedSelfUse
           ? `<span class="text-[#86868B]">🔒 已设为自用保留，不计入预计总余额 · 参考买家价 <strong>¥${refV.unitBuyer.toFixed(2)}</strong> · 预计税后 <strong>¥${refV.unitNet.toFixed(2)}</strong>/件</span>`
           : (item.belowReservation
-            ? `<span class="text-[#C93400]">⚠️ ${item.reservationReason || "市场可成交价低于你的心理底价，已跳过上架"}</span>`
+            ? `<span class="text-[#C93400]">⚠️ ${escapeHtml(item.reservationReason || "市场可成交价低于你的心理底价，已跳过上架")}</span>`
             : (cooldownOnly
-              ? `<span class="text-[#0051D5]">❄️ ${item.cooldownRemainingText || "7 天冷却中"} · 单件买 ¥${item.unitBuyCost.toFixed(2)} → ${stratTag}单件到手 <strong>¥${v.cooldown.activeUnit.toFixed(2)}</strong>/件 (总买价 ¥${(item.unitBuyCost * cooldownQty).toFixed(2)} → ${stratTag}总到手 <strong>¥${v.cooldown.activeTotal.toFixed(2)}</strong>)</span>`
+              ? `<span class="text-[#0051D5]">❄️ ${escapeHtml(item.cooldownRemainingText || "7 天冷却中")} · 单件买 ¥${item.unitBuyCost.toFixed(2)} → ${escapeHtml(stratTag)}单件到手 <strong>¥${v.cooldown.activeUnit.toFixed(2)}</strong>/件 (总买价 ¥${(item.unitBuyCost * cooldownQty).toFixed(2)} → ${escapeHtml(stratTag)}总到手 <strong>¥${v.cooldown.activeTotal.toFixed(2)}</strong>)</span>`
               : (v.sellableQty <= 0
-                ? `<span class="text-[#86868B]">${item.notSellableText || "当前没有可售数量；请刷新挂单接口核对状态"} · 当前市场卖一 ¥${item.ask1.toFixed(2)}</span>`
+                ? `<span class="text-[#86868B]">${escapeHtml(item.notSellableText || "当前没有可售数量；请刷新挂单接口核对状态")} · 当前市场卖一 ¥${item.ask1.toFixed(2)}</span>`
                 : `单件买 ¥${item.unitBuyCost.toFixed(2)} → 扣 15% 税后单件到手 <strong class="text-[#1D1D1F]">¥${v.unitNet.toFixed(2)}</strong> · 本项合计可换 <strong class="text-[#007AFF]">¥${v.totalNet.toFixed(2)}</strong> · 当前市场卖一 ¥${item.ask1.toFixed(2)}`))));
 
       const cdCard = document.getElementById("cooldownForecastCard");
@@ -2469,16 +2719,19 @@
       // Populate hidden algorithm diagnostics popover
       const diagBox = document.getElementById("algoDiagnosticsContent");
       const firstBatchCents = v.batches[0] ? v.batches[0].sellerCents : (refBatches[0] ? refBatches[0].sellerCents : 0);
+      const diagReason = state.strategy === "T14"
+        ? item.t14Reason
+        : (state.strategy === "DEADLINE" ? (item.deadlineReason || item.t1Reason) : item.t1Reason);
       diagBox.innerHTML = `
         <div class="p-2 rounded-xl bg-white">7日均价 (VWAP): <strong>¥${item.vwap7d.toFixed(2)}</strong></div>
         <div class="p-2 rounded-xl bg-white">14日P85波峰: <strong>¥${item.p85_14d.toFixed(2)}</strong></div>
         <div class="p-2 rounded-xl bg-white">7日趋势斜率: <strong>${item.slope7dPct >= 0 ? "+" : ""}${item.slope7dPct.toFixed(2)}%/日</strong></div>
         <div class="p-2 rounded-xl bg-white">趋势拟合度 R²: <strong>${item.r2.toFixed(2)}</strong></div>
-        <div class="p-2 rounded-xl bg-white">晚间黄金档吞吐: <strong>${formatVolume(item.eveningVol)} 件/晚</strong></div>
-        <div class="p-2 rounded-xl bg-white">API 实收参数: <strong>price=${firstBatchCents} 分</strong></div>
+        <div class="p-2 rounded-xl bg-white">晚间黄金档吞吐: <strong>${escapeHtml(formatVolume(item.eveningVol))} 件/晚</strong></div>
+        <div class="p-2 rounded-xl bg-white">API 实收参数: <strong>price=${Number(firstBatchCents) || 0} 分</strong></div>
         <div class="col-span-2 sm:col-span-3 p-2 rounded-xl bg-white text-[#1D1D1F]">
-          <strong>策略决策原因：</strong>${state.strategy === "T14" ? item.t14Reason : (state.strategy === "DEADLINE" ? (item.deadlineReason || item.t1Reason) : item.t1Reason)}
-          ${item.haltedByPump ? `<br><span class="text-[#D70015] font-semibold">拦截原因：${item.haltReason}</span>` : ""}
+          <strong>策略决策原因：</strong>${escapeHtml(diagReason)}
+          ${item.haltedByPump ? `<br><span class="text-[#D70015] font-semibold">拦截原因：${escapeHtml(item.haltReason)}</span>` : ""}
         </div>
       `;
 
@@ -2505,12 +2758,12 @@
         card.className = "p-3.5 rounded-2xl bg-[#F5F5F7] border border-black/[0.03] flex flex-col justify-between";
         card.innerHTML = `
           <div class="flex items-center justify-between gap-2 text-[11px] font-semibold text-[#86868B]">
-            <span>${b.label}</span>
-            <span class="whitespace-nowrap flex-shrink-0 px-2 py-0.5 rounded-full bg-white text-[#1D1D1F]">${b.count} 件</span>
+            <span>${escapeHtml(b.label)}</span>
+            <span class="whitespace-nowrap flex-shrink-0 px-2 py-0.5 rounded-full bg-white text-[#1D1D1F]">${Number(b.count) || 0} 件</span>
           </div>
           <div class="my-2">
             <div class="text-base font-bold text-[#1D1D1F]">¥${b.buyerYuan.toFixed(2)} <span class="text-[11px] font-normal text-[#86868B]">买家价</span></div>
-            <div class="text-xs text-[#248A3D] font-semibold mt-0.5 whitespace-nowrap">实收 ¥${b.sellerYuan.toFixed(2)} · ${bRatio} 折</div>
+            <div class="text-xs text-[#248A3D] font-semibold mt-0.5 whitespace-nowrap">实收 ¥${b.sellerYuan.toFixed(2)} · ${escapeHtml(bRatio)} 折</div>
           </div>
           <div class="w-full h-1.5 rounded-full bg-[#E5E5EA] overflow-hidden">
             <div class="h-full bg-[#007AFF]" style="width: ${Math.min(100, Math.round((b.count / Math.max(1, item.quantity)) * 100))}%"></div>
@@ -2520,6 +2773,14 @@
       });
 
       renderMyActiveListingsCard(item);
+      const freshEl = document.getElementById("detailQuoteFreshness");
+      if (freshEl) {
+        if (state.refreshingQuoteHash && state.refreshingQuoteHash === item.hashName) {
+          freshEl.textContent = "静默更新行情中…";
+        } else {
+          freshEl.textContent = formatQuoteFreshness(item.priceCachedAt);
+        }
+      }
       renderMarketOrderTiersAndLegend(item, activeRecBuyer, activeRecNet, activeRecRatio, stratTag);
       drawAppleStocksChart(item);
     }
@@ -2561,27 +2822,18 @@
       const tiersGrid = document.getElementById("marketOrderTiersGrid");
       if (!tiersGrid) return;
       tiersGrid.innerHTML = "";
-      let tiers = Array.isArray(item.orderTiers) && item.orderTiers.length
+      const tiers = Array.isArray(item.orderTiers) && item.orderTiers.length
         ? item.orderTiers.slice(0, 5)
         : [];
-      if (!tiers.length && item.ask1 > 0) {
-        const step = Math.max(0.01, Number((item.ask1 * 0.015).toFixed(2)));
-        const labels = ["卖一", "卖二", "卖三", "卖四", "卖五"];
-        let cum = 0;
-        for (let i = 0; i < 5; i++) {
-          const p = Number((item.ask1 + i * step).toFixed(2));
-          const net = buyerYuanToSeller(p).sellerYuan;
-          const vol = (i + 1) * 12;
-          cum += vol;
-          tiers.push({
-            rank: i + 1,
-            label: labels[i],
-            priceCny: p,
-            sellerNetCny: net,
-            tierVolume: vol,
-            cumulativeVolume: cum
-          });
-        }
+      if (!tiers.length) {
+        const notice = document.createElement("div");
+        notice.className = "col-span-full p-3 rounded-xl bg-[#F5F5F7] border border-black/[0.05] text-xs text-[#515154]";
+        const askVal = Number(item.ask1 || 0);
+        notice.textContent = askVal > 0
+          ? `实时五档深度暂不可用，当前仅获取到市场卖一 ¥${askVal.toFixed(2)}（未做模拟估算，请以实际盘口为准）。`
+          : "实时五档深度暂不可用，当前暂无可用市场盘口数据。";
+        tiersGrid.appendChild(notice);
+        return;
       }
       const maxCum = Math.max(1, ...tiers.map(t => Number(t.cumulativeVolume) || 1));
       tiers.forEach(t => {
@@ -2598,12 +2850,12 @@
         const pctW = Math.min(100, Math.max(12, Math.round(((Number(t.cumulativeVolume) || 1) / maxCum) * 100)));
         box.innerHTML = `
           <div class="flex items-center justify-between gap-1 text-[11px]">
-            <span class="font-bold ${t.rank === 1 ? "text-[#1D1D1F]" : "text-[#515154]"}">${t.label}${t.rank === 1 ? " · 最低" : ""}</span>
-            <span class="px-1.5 py-0.2 rounded bg-[#F5F5F7] text-[10px] font-semibold text-[#515154]">${t.tierVolume} 件 (累 ${t.cumulativeVolume})</span>
+            <span class="font-bold ${t.rank === 1 ? "text-[#1D1D1F]" : "text-[#515154]"}">${escapeHtml(t.label)}${t.rank === 1 ? " · 最低" : ""}</span>
+            <span class="px-1.5 py-0.2 rounded bg-[#F5F5F7] text-[10px] font-semibold text-[#515154]">${Number(t.tierVolume) || 0} 件 (累 ${Number(t.cumulativeVolume) || 0})</span>
           </div>
           <div class="my-1.5">
             <div class="text-sm font-bold text-[#1D1D1F]">¥${p.toFixed(2)} <span class="text-[10px] font-normal text-[#86868B]">卖价</span></div>
-            <div class="text-[11px] text-[#248A3D] font-semibold">税后 ¥${net.toFixed(2)}${ratio !== "--" ? ` · ${ratio}折` : ""}</div>
+            <div class="text-[11px] text-[#248A3D] font-semibold">税后 ¥${net.toFixed(2)}${ratio !== "--" ? ` · ${escapeHtml(ratio)}折` : ""}</div>
           </div>
           <div class="w-full h-1.5 rounded-full bg-[#E5E5EA] overflow-hidden">
             <div class="h-full ${isNearRec ? "bg-[#007AFF]" : "bg-[#34C759]"}" style="width: ${pctW}%"></div>
@@ -2637,12 +2889,19 @@
       if (hoverIdx === null && readout) readout.textContent = CHART_HINT;
       if (!item) return;
 
-      const pts = item.history;
-      if (!pts || pts.length < 2) {
+      const rawPts = Array.isArray(item.history) ? item.history : [];
+      const pts = rawPts
+        .map(p => ({
+          label: p && p.label !== undefined ? String(p.label) : "",
+          price: Number(p && p.price),
+          volume: Number(p && p.volume) || 0
+        }))
+        .filter(p => Number.isFinite(p.price) && p.price > 0);
+      if (pts.length < 2) {
         ctx.fillStyle = "#86868B";
         ctx.font = "12px -apple-system, BlinkMacSystemFont, sans-serif";
         ctx.textAlign = "center";
-        ctx.fillText("暂无 30 天历史成交曲线", w / 2, h / 2);
+        ctx.fillText("暂无有效 30 天历史成交曲线", w / 2, h / 2);
         return;
       }
 
@@ -2651,10 +2910,10 @@
         const start = Math.max(0, idx - 6);
         let sum = 0, cnt = 0;
         for (let k = start; k <= idx; k++) {
-          sum += Number(pts[k].price) || 0;
+          sum += pts[k].price;
           cnt++;
         }
-        return cnt > 0 ? sum / cnt : Number(pts[idx].price) || 0;
+        return cnt > 0 ? sum / cnt : pts[idx].price;
       });
 
       const padT = 18, padB = 28;
@@ -2703,26 +2962,30 @@
       }
       const validRefs = refs.filter(r => Number.isFinite(Number(r.p)) && Number(r.p) > 0);
 
-      const allPrices = pts.map(p => p.price).concat(ma7Series).concat(validRefs.map(r => Number(r.p)));
-      let pMin = Math.min(...allPrices) * 0.965;
+      const allPrices = pts.map(p => p.price)
+        .concat(ma7Series)
+        .concat(validRefs.map(r => Number(r.p)))
+        .filter(v => Number.isFinite(v) && v > 0);
+      let pMin = Math.max(0, Math.min(...allPrices) * 0.965);
       let pMax = Math.max(...allPrices) * 1.035;
       if (pMax - pMin < 0.04) {
         const mid = (pMax + pMin) / 2;
-        pMin = mid - 0.02;
-        pMax = mid + 0.02;
+        pMin = Math.max(0, mid - 0.02);
+        pMax = pMin + 0.04;
       }
 
       ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
-      const padL = Math.max(52, Math.ceil(ctx.measureText(`¥${pMax.toFixed(2)}`).width) + 12);
+      const padL = Math.min(Math.floor(w * 0.25), Math.max(52, Math.ceil(ctx.measureText(`¥${pMax.toFixed(2)}`).width) + 12));
       ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
       let maxRef = 0;
       validRefs.forEach(r => {
         maxRef = Math.max(maxRef, ctx.measureText(`${r.label} ¥${Number(r.p).toFixed(2)}`).width);
       });
-      const padR = Math.max(96, Math.ceil(maxRef) + 16);
-      lastChartPad = {padL, padR};
-      const plotW = w - padL - padR;
-      const plotH = h - padT - padB;
+      const maxAllowedPadR = Math.max(60, Math.min(Math.floor(w * 0.38), w - padL - 40));
+      const padR = Math.min(maxAllowedPadR, Math.max(82, Math.ceil(maxRef) + 16));
+      const plotW = Math.max(40, w - padL - padR);
+      const plotH = Math.max(40, h - padT - padB);
+      lastChartPad = {padL, padR, plotW, validCount: pts.length};
 
       const xOf = (i) => padL + (i / (pts.length - 1)) * plotW;
       const yOf = (p) => padT + (1 - (p - pMin) / Math.max(0.01, pMax - pMin)) * plotH;
@@ -2734,10 +2997,10 @@
       for (let s = 0; s <= 3; s++) {
         const frac = s / 3;
         const gy = padT + frac * plotH;
-        const gp = pMax - frac * (pMax - pMin);
+        const gp = Math.max(0, pMax - frac * (pMax - pMin));
         ctx.beginPath();
         ctx.moveTo(padL, gy);
-        ctx.lineTo(w - padR, gy);
+        ctx.lineTo(padL + plotW, gy);
         ctx.stroke();
         ctx.textAlign = "right";
         ctx.fillText(`¥${gp.toFixed(2)}`, padL - 6, gy + 4);
@@ -2901,7 +3164,7 @@
         const diffTxt = `${diffVsSell >= 0 ? "+" : ""}¥${diffVsSell.toFixed(2)}`;
         if (readout) {
           readout.innerHTML =
-            `<strong class="text-[#1D1D1F]">${hp.label}</strong> · 市场成交均价 <strong class="text-[#007AFF]">¥${hp.price.toFixed(2)}</strong> (7日均线 ¥${ma7Val.toFixed(2)} · 较建议卖价 <strong>${diffTxt}</strong> · 税后 ¥${fee.sellerYuan.toFixed(2)} / <strong>${r10}折</strong>) · 成交量 ${hp.volume}`;
+            `<strong class="text-[#1D1D1F]">${escapeHtml(hp.label)}</strong> · 市场成交均价 <strong class="text-[#007AFF]">¥${hp.price.toFixed(2)}</strong> (7日均线 ¥${ma7Val.toFixed(2)} · 较建议卖价 <strong>${escapeHtml(diffTxt)}</strong> · 税后 ¥${fee.sellerYuan.toFixed(2)} / <strong>${escapeHtml(r10)}折</strong>) · 成交量 ${escapeHtml(hp.volume)}`;
         }
       }
     }
@@ -2913,25 +3176,28 @@
       if (window.lucide) window.lucide.createIcons();
 
       // Strategy segmented control & Target Sell-By Deadline Picker
-      const persistStrategyAndDeadline = (newStrat, newDate) => {
+      const persistStrategyAndDeadline = (newStrat, newDate, successMsg) => {
+        const prevStrat = state.strategy;
+        const prevDate = state.targetSellByDate;
         if (newStrat) state.strategy = newStrat;
         if (newDate !== undefined) state.targetSellByDate = newDate;
         renderAll();
-        fetch("/api/save_config", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({
-            strategy: state.strategy,
-            target_sell_by_date: state.targetSellByDate || ""
-          })
+        return postJson("/api/save_config", {
+          strategy: state.strategy,
+          target_sell_by_date: state.targetSellByDate || ""
         })
-          .then(r => r.json())
           .then(res => {
             if (res && res.state && typeof window.applyBackendStatePayload === "function") {
               window.applyBackendStatePayload(res.state);
             }
+            if (successMsg) showToast(successMsg);
           })
-          .catch(() => {});
+          .catch(err => {
+            state.strategy = prevStrat;
+            state.targetSellByDate = prevDate;
+            renderAll();
+            showToast(`⚠️ 保存策略/截止日失败：${(err && err.message) || err}`);
+          });
       };
 
       const segT1 = document.getElementById("segT1");
@@ -2940,12 +3206,10 @@
       const inputGlobalDate = document.getElementById("inputGlobalSellByDate");
 
       segT1.addEventListener("click", () => {
-        persistStrategyAndDeadline("T1", state.targetSellByDate);
-        showToast("⚡ 已切换至 T+1 (24h快出) 策略，预估到手与折数已同步更新");
+        persistStrategyAndDeadline("T1", state.targetSellByDate, "⚡ 已切换至 T+1 (24h快出) 策略，预估到手与折数已同步更新");
       });
       segT14.addEventListener("click", () => {
-        persistStrategyAndDeadline("T14", state.targetSellByDate);
-        showToast("📈 已切换至 T+14 (双周波峰) 策略，预估到手与折数已同步更新");
+        persistStrategyAndDeadline("T14", state.targetSellByDate, "📈 已切换至 T+14 (双周波峰) 策略，预估到手与折数已同步更新");
       });
       if (segDeadline) {
         segDeadline.addEventListener("click", () => {
@@ -2955,15 +3219,15 @@
             inputGlobalDate.value = iso;
             state.targetSellByDate = iso;
           }
-          persistStrategyAndDeadline("DEADLINE", state.targetSellByDate);
-          showToast(`📅 已切换至「截止日必出 (${state.targetSellByDate || "未设日期"})」定价模式`);
+          persistStrategyAndDeadline("DEADLINE", state.targetSellByDate, `📅 已切换至「截止日必出 (${state.targetSellByDate || "未设日期"})」定价模式`);
         });
       }
       if (inputGlobalDate) {
         inputGlobalDate.addEventListener("change", (e) => {
           const picked = (e.target.value || "").trim();
-          persistStrategyAndDeadline(picked ? "DEADLINE" : state.strategy, picked);
-          showToast(
+          persistStrategyAndDeadline(
+            picked ? "DEADLINE" : state.strategy,
+            picked,
             picked
               ? `📅 已设定目标卖出截止日：${picked}（已按剩余天数重新计算每件饰品定价）`
               : "已清除全局卖出截止日"
@@ -2978,9 +3242,13 @@
           (res && res.message) || "巡检完成";
         const list = document.getElementById("patrolResultList");
         const actions = (res && Array.isArray(res.actions)) ? res.actions.slice(0, 8) : [];
-        list.innerHTML = actions.map(a =>
-          `<div>${a.cancelled ? "✅" : "❌"} ${a.hashName || a.listingId} · ${a.message || a.reason || ""}</div>`
-        ).join("");
+        list.textContent = "";
+        actions.forEach(a => {
+          const row = document.createElement("div");
+          const icon = a.requiresConfirmation ? "📱" : (a.cancelled ? "✅" : "❌");
+          row.textContent = `${icon} ${a.hashName || a.listingId} · ${a.message || a.reason || ""}`;
+          list.appendChild(row);
+        });
         patrolBanner.classList.remove("hidden");
       };
       const btnClosePatrolBanner = document.getElementById("btnClosePatrolBanner");
@@ -2998,47 +3266,49 @@
             btnRunPatrolNow.disabled = false;
             btnRunPatrolNow.innerHTML = idleLabel;
           };
-          fetch("/api/run_patrol", {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({relist_after_cancel: true})
-          })
-            .then(r => r.json())
+          postJson("/api/run_patrol", {relist_after_cancel: true})
             .then(res => {
               restore();
               if (res && res.state && typeof window.applyBackendStatePayload === "function") {
                 window.applyBackendStatePayload(res.state);
               }
               renderPatrolBanner(res);
-              showToast((res && res.message) || "✅ 临期巡检改价已完成");
+              showToast((res && res.message) || "✅ 临期巡检改价已完成", (res && res.requiresConfirmation) ? 6500 : 3500);
             })
             .catch(err => {
               restore();
-              showToast("巡检请求异常: " + err);
+              if (err && err.payload && err.payload.state && typeof window.applyBackendStatePayload === "function") {
+                window.applyBackendStatePayload(err.payload.state);
+              }
+              showToast(`⚠️ 巡检失败：${(err && err.message) || err}`);
             });
         });
       }
 
       // Pyramid checkbox
-      const persistConfigPatch = (patch) => {
-        fetch("/api/save_config", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify(patch)
-        })
-          .then(r => r.json())
+      const persistConfigPatch = (patch, onRollback, successMsg) => {
+        return postJson("/api/save_config", patch)
           .then(res => {
             if (res && res.state && typeof window.applyBackendStatePayload === "function") {
               window.applyBackendStatePayload(res.state);
             }
+            if (successMsg) showToast(successMsg);
           })
-          .catch(() => {});
+          .catch(err => {
+            if (typeof onRollback === "function") onRollback();
+            showToast(`⚠️ 配置保存失败：${(err && err.message) || err}`);
+          });
       };
 
       document.getElementById("chkPyramid").addEventListener("change", (e) => {
+        const prevVal = state.enablePyramid;
         state.enablePyramid = e.target.checked;
         renderAll();
-        persistConfigPatch({enable_pyramid: state.enablePyramid});
+        persistConfigPatch({enable_pyramid: state.enablePyramid}, () => {
+          state.enablePyramid = prevVal;
+          e.target.checked = prevVal;
+          renderAll();
+        });
       });
 
       // Filter pills (including ❄️ 7天冷却 & 🏷️ 我挂在市场)
@@ -3115,23 +3385,19 @@
         btnFilterMyListed.addEventListener("click", () => {
           setFilter("mylisted", "filterMyListed");
           const hasAnyListed = state.items.some(i => (Number(i.myListedCount) || 0) > 0);
-          if (!hasAnyListed) {
-            syncMyActiveListingsFromSteam(false);
+          const lSync = state.listingSync || {};
+          const updatedAt = Number(lSync.updatedAt) || 0;
+          const staleListings = updatedAt <= 0 || ((Date.now() / 1000) - updatedAt) > 300;
+          const cs = state.configSummary || {};
+          if (cs.has_steam_cookie && !lSync.inProgress && !lSync.rateLimited && (!hasAnyListed || staleListings)) {
+            syncMyActiveListingsFromSteam(false, true);
           }
         });
       }
       document.getElementById("filterSelfUse").addEventListener("click", () => setFilter("selfuse", "filterSelfUse"));
-      const btnSyncQuick = document.getElementById("btnSyncMyListingsQuick");
-      if (btnSyncQuick) {
-        btnSyncQuick.addEventListener("click", () => syncMyActiveListingsFromSteam(true));
-      }
-      const btnRefreshBanner = document.getElementById("btnRefreshMyListingsBanner");
-      if (btnRefreshBanner) {
-        btnRefreshBanner.addEventListener("click", () => syncMyActiveListingsFromSteam(false));
-      }
-      const btnSyncDetail = document.getElementById("btnSyncMyListingsDetail");
-      if (btnSyncDetail) {
-        btnSyncDetail.addEventListener("click", () => syncMyActiveListingsFromSteam(false));
+      const btnVerifyHist = document.getElementById("btnVerifyUnverifiedHistory");
+      if (btnVerifyHist) {
+        btnVerifyHist.addEventListener("click", () => runUnverifiedAction());
       }
       const btnFilterMarket = document.getElementById("filterMarket");
       if (btnFilterMarket) {
@@ -3216,12 +3482,14 @@
       const canvas = document.getElementById("stocksChartCanvas");
       canvas.addEventListener("mousemove", (e) => {
         const item = getSelectedItem();
-        if (!item || !item.history.length) return;
+        if (!item || !Array.isArray(item.history) || item.history.length < 2) return;
+        const validCount = Number(lastChartPad.validCount) || item.history.length;
+        if (validCount < 2) return;
         const rect = canvas.getBoundingClientRect();
-        const padL = lastChartPad.padL, padR = lastChartPad.padR;
-        const plotW = Math.max(1, rect.width - padL - padR);
+        const padL = lastChartPad.padL;
+        const plotW = Math.max(40, Number(lastChartPad.plotW) || (rect.width - padL - lastChartPad.padR));
         const relX = e.clientX - rect.left - padL;
-        const idx = Math.max(0, Math.min(item.history.length - 1, Math.round((relX / plotW) * (item.history.length - 1))));
+        const idx = Math.max(0, Math.min(validCount - 1, Math.round((relX / plotW) * (validCount - 1))));
         lastHoverIndex = idx;
         drawAppleStocksChart(item, idx);
       });
@@ -3292,6 +3560,15 @@
         const cVal = parseFloat(document.getElementById("inputEditCost").value);
         const oVal = parseFloat(document.getElementById("inputEditOverride").value);
         const sDate = (document.getElementById("inputEditSellByDate") || {}).value || "";
+
+        const prevSnapshot = {
+          unitBuyCost: item.unitBuyCost,
+          costSource: item.costSource,
+          overrideBuyer: item.overrideBuyer,
+          haltedByPump: item.haltedByPump,
+          itemSellByDate: item.itemSellByDate
+        };
+
         if (!isNaN(cVal) && cVal >= 0) {
           item.unitBuyCost = cVal;
           item.costSource = "手动校准";
@@ -3305,24 +3582,24 @@
         item.itemSellByDate = sDate.trim();
         closeEdit();
         renderAll();
-        fetch("/api/update_cost", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({
-            hashName: item.hashName,
-            unitCost: !isNaN(cVal) && cVal >= 0 ? cVal : item.unitBuyCost,
-            overrideBuyer: !isNaN(oVal) && oVal > 0 ? oVal : null,
-            sellByDate: sDate.trim()
-          })
+
+        postJson("/api/update_cost", {
+          hashName: item.hashName,
+          unitCost: !isNaN(cVal) && cVal >= 0 ? cVal : prevSnapshot.unitBuyCost,
+          overrideBuyer: !isNaN(oVal) && oVal > 0 ? oVal : null,
+          sellByDate: sDate.trim()
         })
-          .then(r => r.json())
           .then(res => {
             if (res && res.state && typeof window.applyBackendStatePayload === "function") {
               window.applyBackendStatePayload(res.state);
             }
             showToast(`✅ 已保存「${item.cnName}」的买价与专属卖出截止日`);
           })
-          .catch(() => showToast(`✅ 已更新「${item.cnName}」的成本与定价参数`));
+          .catch(err => {
+            Object.assign(item, prevSnapshot);
+            renderAll();
+            showToast(`⚠️ 保存成本失败（已回滚）：${(err && err.message) || err}`);
+          });
       });
 
       // Settings Modal & 3-Step Foolproof Guided Wizard
@@ -3519,18 +3796,28 @@
         showToast("🔗 已触发 Steam OpenID 免密关联 BUFF 并同步最近买单！");
       });
 
-      // Proxy preset buttons
-      document.querySelectorAll(".proxy-preset-btn").forEach((btn) => {
+      const proxyInput = document.getElementById("cfgProxy");
+      const presets = document.querySelectorAll(".proxy-preset-btn");
+      window.setSteamProxyForm = (url, direct, strict = false) => {
+        proxyInput.dataset.strict = String(direct && strict);
+        proxyInput.value = url;
+        proxyInput.dataset.direct = String(direct);
+        presets.forEach(btn => {
+          const selected = btn.dataset.proxy === url && (btn.dataset.direct === "true") === direct
+            && (btn.dataset.strict === "true") === (direct && strict);
+          btn.setAttribute("aria-pressed", String(selected));
+          btn.className = "proxy-preset-btn px-3 py-1.5 rounded-xl " + (selected
+            ? "bg-[#007AFF] text-white font-semibold"
+            : "bg-white text-[#1D1D1F] border border-black/10 font-medium");
+        });
+      };
+      presets.forEach(btn => {
         btn.addEventListener("click", () => {
-          const pVal = btn.getAttribute("data-proxy") || "";
-          document.getElementById("cfgProxy").value = pVal;
-          document.querySelectorAll(".proxy-preset-btn").forEach((b) => {
-            b.className = "proxy-preset-btn px-3 py-1.5 rounded-xl bg-white text-[#1D1D1F] border border-black/10 font-medium";
-          });
-          btn.className = "proxy-preset-btn px-3 py-1.5 rounded-xl bg-[#007AFF] text-white font-semibold";
-          showToast(pVal ? `🚀 已填入本地代理端口: ${pVal}` : "🚀 已设为 Watt Toolkit / 系统直连模式");
+          window.setSteamProxyForm(btn.dataset.proxy, btn.dataset.direct === "true", btn.dataset.strict === "true");
+          showToast("已选择 " + btn.textContent + "，保存后生效");
         });
       });
+      proxyInput.addEventListener("input", () => window.setSteamProxyForm(proxyInput.value, false));
 
       document.getElementById("btnSaveSettings").addEventListener("click", () => {
         modalSettings.classList.add("hidden");
@@ -3550,15 +3837,31 @@
 
       const btnPullEl = document.getElementById("btnPullRealInventory");
       if (btnPullEl) btnPullEl.addEventListener("click", handlePullRealTrigger);
-      const btnStripLoadEl = document.getElementById("btnStripLoadReal");
-      if (btnStripLoadEl) btnStripLoadEl.addEventListener("click", handlePullRealTrigger);
-      ["btnFullRefreshMarket", "btnStripFullRefresh"].forEach((id) => {
-        const el = document.getElementById(id);
-        if (el) el.addEventListener("click", () => { if (!window.__safDesktopBridge) showToast("🔄 正在请求全量刷新所有老库存盘口..."); });
-      });
-      document.getElementById("btnStripTestConn").addEventListener("click", () => {
-        modalSettings.classList.remove("hidden");
-      });
+      const refreshMenu = document.getElementById("refreshActionMenu");
+      const btnRefreshMenuToggle = document.getElementById("btnRefreshMenuToggle");
+      if (btnRefreshMenuToggle && refreshMenu) {
+        btnRefreshMenuToggle.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const willOpen = refreshMenu.classList.contains("hidden");
+          refreshMenu.classList.toggle("hidden", !willOpen);
+          btnRefreshMenuToggle.setAttribute("aria-expanded", willOpen ? "true" : "false");
+        });
+        document.addEventListener("click", (e) => {
+          const wrap = document.getElementById("unifiedRefreshControl");
+          if (wrap && !wrap.contains(e.target)) {
+            refreshMenu.classList.add("hidden");
+            btnRefreshMenuToggle.setAttribute("aria-expanded", "false");
+          }
+        });
+      }
+      const btnFullRefreshEl = document.getElementById("btnFullRefreshMarket");
+      if (btnFullRefreshEl) {
+        btnFullRefreshEl.addEventListener("click", () => {
+          if (refreshMenu) refreshMenu.classList.add("hidden");
+          if (btnRefreshMenuToggle) btnRefreshMenuToggle.setAttribute("aria-expanded", "false");
+          if (!window.__safDesktopBridge) showToast("🔄 正在请求全量刷新所有老库存盘口...");
+        });
+      }
       document.getElementById("btnTestAllConnections").addEventListener("click", () => {
         if (window.__safDesktopBridge) return;
         const curCookie = document.getElementById("cfgSteamLoginSecure").value.trim();
@@ -3569,6 +3872,9 @@
         showToast("📡 已执行四路接口连通性自检，请查看诊断面板状态灯");
       });
       document.getElementById("btnSaveAndPullReal").addEventListener("click", () => {
+        // In desktop bridge mode, DESKTOP_BRIDGE_JS owns the save + pull lifecycle
+        // and only closes modalSettings after /api/save_config & /api/fetch_inventory succeed.
+        if (window.__safDesktopBridge) return;
         const curCookie = document.getElementById("cfgSteamLoginSecure").value.trim();
         if (!curCookie && !(state.configSummary && state.configSummary.has_steam_cookie)) {
           showToast("⚠️ 请先在第 ① 步粘贴你的 steamLoginSecure！");
@@ -3581,7 +3887,7 @@
       // Batch Sell Modal: real backend queue (POST /api/batch_sell)
       const modalBatch = document.getElementById("modalBatchSell");
       let batchPollTimer = null;
-      let batchActive = false;
+      let batchActive = false; window.__safBatchActive = false;
 
       function batchQty(item) {
         return Number(item.sellableQuantity !== undefined ? item.sellableQuantity : item.quantity) || 0;
@@ -3614,9 +3920,10 @@
             const suffix = r.status === "pending_confirmation"
               ? "待手机确认"
               : (r.success ? "已上架" : (r.message || "失败"));
+            const displayName = r.nameCn || r.hashName || r.assetId || "";
             return `<div class="flex justify-between gap-2 ${r.success ? "text-[#1D1D1F]" : "text-[#D70015]"}">
-              <span class="truncate">${icon} ${r.nameCn || r.hashName || r.assetId}</span>
-              <span class="whitespace-nowrap font-medium">¥${Number(r.buyerCny || 0).toFixed(2)} · ${suffix}</span>
+              <span class="truncate">${icon} ${escapeHtml(displayName)}</span>
+              <span class="whitespace-nowrap font-medium">¥${Number(r.buyerCny || 0).toFixed(2)} · ${escapeHtml(suffix)}</span>
             </div>`;
           }).join("");
         } else {
@@ -3625,28 +3932,50 @@
         }
       }
 
+      let batchPollFailCount = 0;
+      const MAX_BATCH_POLL_FAILURES = 5;
+
       function stopBatchPoll() {
         if (batchPollTimer) clearTimeout(batchPollTimer);
         batchPollTimer = null;
       }
 
+      function _resetBatchButtons() {
+        batchActive = false;
+        window.__safBatchActive = false;
+        document.getElementById("btnStartQueuePush").disabled = false;
+        document.getElementById("btnStartQueuePush").classList.remove("opacity-50");
+        document.getElementById("btnAbortBatch").classList.add("hidden");
+      }
+
       function pollBatchStatus() {
         stopBatchPoll();
         fetch("/api/batch_sell/status")
-          .then(r => r.json())
+          .then(r => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return r.json();
+          })
           .then(status => {
+            batchPollFailCount = 0;
             renderBatchStatus(status);
             if (status.running) {
+              batchActive = true;
+              window.__safBatchActive = true;
               batchPollTimer = setTimeout(pollBatchStatus, 800);
             } else {
-              batchActive = false;
-              document.getElementById("btnStartQueuePush").disabled = false;
-              document.getElementById("btnStartQueuePush").classList.remove("opacity-50");
-              document.getElementById("btnAbortBatch").classList.add("hidden");
+              _resetBatchButtons();
               if (status.message) showToast(status.message);
             }
           })
-          .catch(() => {
+          .catch(err => {
+            batchPollFailCount += 1;
+            if (batchPollFailCount >= MAX_BATCH_POLL_FAILURES) {
+              _resetBatchButtons();
+              document.getElementById("batchProgressText").textContent =
+                `⚠️ 连续 ${MAX_BATCH_POLL_FAILURES} 次获取上架进度失败，已停止轮询：${(err && err.message) || err}`;
+              showToast("⚠️ 本地服务连接中断，已停止批量上架进度轮询");
+              return;
+            }
             batchPollTimer = setTimeout(pollBatchStatus, 1500);
           });
       }
@@ -3662,7 +3991,7 @@
         const listedQty = state.items.reduce((acc, i) => acc + Number(i.listedQuantity || 0), 0);
 
         document.getElementById("batchSummaryBox").innerHTML = `
-          <div class="flex justify-between"><span>当前启用策略:</span><strong>${state.strategy} (${state.enablePyramid ? "金字塔阶梯分批" : "单档基准"})</strong></div>
+          <div class="flex justify-between"><span>当前启用策略:</span><strong>${escapeHtml(state.strategy)} (${state.enablePyramid ? "金字塔阶梯分批" : "单档基准"})</strong></div>
           <div class="flex justify-between"><span>待推送上架总件数:</span><strong>${totalQty} 件 (${activeItems.length} 个品种)</strong></div>
           <div class="flex justify-between"><span>已自动排除:</span><strong>${excludedQty} 件自用 · ${haltedQty} 件锁仓 · ${belowQty} 件低于底价</strong></div>
           <div class="flex justify-between"><span>台账已有记录:</span><strong>${listedQty} 件已上架 · ${pendingQty} 件待确认</strong></div>
@@ -3675,14 +4004,24 @@
         document.getElementById("batchResults").innerHTML = "";
         modalBatch.classList.remove("hidden");
         // Show a queue that is already running after a page refresh.
-        fetch("/api/batch_sell/status").then(r => r.json()).then(status => {
-          if (status.running) {
-            batchActive = true;
-            document.getElementById("btnAbortBatch").classList.remove("hidden");
-            renderBatchStatus(status);
-            pollBatchStatus();
-          }
-        }).catch(() => {});
+        fetch("/api/batch_sell/status")
+          .then(r => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return r.json();
+          })
+          .then(status => {
+            if (status.running) {
+              batchActive = true;
+              window.__safBatchActive = true;
+              batchPollFailCount = 0;
+              document.getElementById("btnStartQueuePush").disabled = true;
+              document.getElementById("btnStartQueuePush").classList.add("opacity-50");
+              document.getElementById("btnAbortBatch").classList.remove("hidden");
+              renderBatchStatus(status);
+              pollBatchStatus();
+            }
+          })
+          .catch(() => {});
       }
 
       document.getElementById("btnBatchSell").addEventListener("click", openBatchModal);
@@ -3695,6 +4034,7 @@
       document.getElementById("btnStartQueuePush").addEventListener("click", () => {
         if (batchActive) return;
         batchActive = true;
+        window.__safBatchActive = true;
         document.getElementById("btnStartQueuePush").disabled = true;
         document.getElementById("btnStartQueuePush").classList.add("opacity-50");
         document.getElementById("btnAbortBatch").classList.remove("hidden");
@@ -3714,7 +4054,7 @@
           .then(res => {
             renderBatchStatus(res);
             if (!res.ok) {
-              batchActive = false;
+              batchActive = false; window.__safBatchActive = false;
               document.getElementById("btnStartQueuePush").disabled = false;
               document.getElementById("btnStartQueuePush").classList.remove("opacity-50");
               document.getElementById("btnAbortBatch").classList.add("hidden");
@@ -3722,7 +4062,7 @@
               return;
             }
             if (!res.running) {
-              batchActive = false;
+              batchActive = false; window.__safBatchActive = false;
               document.getElementById("btnStartQueuePush").disabled = false;
               document.getElementById("btnStartQueuePush").classList.remove("opacity-50");
               document.getElementById("btnAbortBatch").classList.add("hidden");
@@ -3732,7 +4072,7 @@
             pollBatchStatus();
           })
           .catch(err => {
-            batchActive = false;
+            batchActive = false; window.__safBatchActive = false;
             document.getElementById("btnStartQueuePush").disabled = false;
             document.getElementById("btnStartQueuePush").classList.remove("opacity-50");
             document.getElementById("btnAbortBatch").classList.add("hidden");
@@ -3754,6 +4094,8 @@
       });
       document.addEventListener("keydown", (e) => {
         if (e.key !== "Escape") return;
+        if (refreshMenu) refreshMenu.classList.add("hidden");
+        if (btnRefreshMenuToggle) btnRefreshMenuToggle.setAttribute("aria-expanded", "false");
         dismissibleModals.forEach((id) => {
           const el = document.getElementById(id);
           if (el) el.classList.add("hidden");

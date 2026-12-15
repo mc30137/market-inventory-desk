@@ -63,12 +63,15 @@ _BACKGROUND_WORKERS: List[Any] = []
 _BACKGROUND_WORKERS_LOCK = threading.Lock()
 
 DESKTOP_BRIDGE_JS = r"""
-<script>
+<script nonce="__SAF_CSP_NONCE__">
 (function() {
   if (window.location.hostname !== "127.0.0.1" && window.location.hostname !== "localhost") {
     return;
   }
+  // Private closure CSRF token (never exposed on window)
+  var _csrfToken = __SAF_CSRF_TOKEN_JSON__;
   window.__safDesktopBridge = true;
+
   if (typeof window.fetch === "function" && !window.__safFetchWrapped) {
     window.__safFetchWrapped = true;
     var _origFetch = window.fetch.bind(window);
@@ -76,11 +79,15 @@ DESKTOP_BRIDGE_JS = r"""
       try {
         var urlStr = typeof input === "string" ? input : ((input && input.url) || "");
         var method = ((init && init.method) || "GET").toUpperCase();
-        if (method !== "GET" && method !== "HEAD" && urlStr.indexOf("/api/") !== -1 && window.__SAF_CSRF_TOKEN__) {
+        var isSameOriginApi = (
+          urlStr.indexOf("/api/") === 0 ||
+          urlStr.indexOf(window.location.origin + "/api/") === 0
+        );
+        if (method !== "GET" && method !== "HEAD" && isSameOriginApi && _csrfToken) {
           init = Object.assign({}, init || {});
           var hdrs = new Headers(init.headers || {});
           if (!hdrs.has("X-CSRF-Token")) {
-            hdrs.set("X-CSRF-Token", window.__SAF_CSRF_TOKEN__);
+            hdrs.set("X-CSRF-Token", _csrfToken);
           }
           init.headers = hdrs;
         }
@@ -88,7 +95,31 @@ DESKTOP_BRIDGE_JS = r"""
       return _origFetch(input, init);
     };
   }
-  // 1. Unthrottled Web Worker Heartbeat + pagehide Beacon
+
+  function bridgePostJson(url, payload) {
+    return fetch(url, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload || {})
+    }).then(function(r) {
+      return r.text().then(function(txt) {
+        var data = null;
+        try { data = txt ? JSON.parse(txt) : {}; } catch (e) { data = null; }
+        if (!r.ok || !data || data.ok === false) {
+          var msg = (data && (data.error || data.message)) || ("HTTP " + r.status);
+          var err = new Error(msg);
+          err.status = r.status;
+          err.payload = data;
+          throw err;
+        }
+        return data;
+      });
+    });
+  }
+  window.safPostJson = bridgePostJson;
+
+  // 1. Single-path Web Worker Heartbeat (fallback to main-thread only if Worker unavailable)
+  var _workerHeartbeatActive = false;
   function sendHeartbeat() {
     fetch("/api/heartbeat", {
       method: "POST",
@@ -97,10 +128,25 @@ DESKTOP_BRIDGE_JS = r"""
       keepalive: true
     }).catch(function() {});
   }
+
+  function _parseStateRevSeq(rev) {
+    if (typeof rev !== "string") return -1;
+    var idx = rev.indexOf(":");
+    if (idx <= 0) return -1;
+    var n = parseInt(rev.slice(0, idx), 10);
+    return isNaN(n) ? -1 : n;
+  }
+
+  var _statePollInFlight = false;
+  var _lastAppliedStateSeq = -1;
   function pollAutoLoginState() {
-    if (typeof state === "undefined") return;
+    if (typeof state === "undefined" || _statePollInFlight) return;
+    _statePollInFlight = true;
     fetch("/api/state")
-      .then(function(r) { return r.json(); })
+      .then(function(r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
       .then(function(res) {
         if (!res || !res.ok || !res.data) return;
         var d = res.data;
@@ -132,20 +178,53 @@ DESKTOP_BRIDGE_JS = r"""
           (d.listingSync && d.listingSync.rateLimited) ? "1" : "0",
           d.backgroundMarketRefreshing ? "1" : "0"
         ].join("|");
-        // Avoid re-rendering every 1.5s; only apply real changes (e.g. the
-        // background startup pull finishing and replacing the empty state).
+        var revSeq = _parseStateRevSeq(d.dataRevision);
+        if (revSeq >= 0 && revSeq < _lastAppliedStateSeq) {
+          // Drop stale out-of-order poll response
+          return;
+        }
+        // Avoid re-rendering every 1.5s; only apply real changes.
         if (sig !== window.__safLastStateSig) {
+          if (revSeq >= 0) _lastAppliedStateSeq = revSeq;
           window.__safLastStateSig = sig;
           window.applyBackendStatePayload(d);
         }
       })
-      .catch(function() {});
+      .catch(function() {})
+      .finally(function() {
+        _statePollInFlight = false;
+      });
   }
+
+  try {
+    var workerBlob = new Blob([
+      "var cfg = null;" +
+      "onmessage = function(e) { if (e && e.data && e.data.origin) cfg = e.data; };" +
+      "setInterval(function() {" +
+      "  if (cfg && typeof fetch === 'function') {" +
+      "    var h = {'Content-Type': 'application/json'};" +
+      "    if (cfg.csrf) h['X-CSRF-Token'] = cfg.csrf;" +
+      "    fetch(cfg.origin + '/api/heartbeat', {method: 'POST', headers: h, body: '{}'}).catch(function() {});" +
+      "  }" +
+      "}, 1500);"
+    ], {type: "application/javascript"});
+    var workerUrl = URL.createObjectURL(workerBlob);
+    var hbWorker = new Worker(workerUrl);
+    hbWorker.onerror = function() { _workerHeartbeatActive = false; };
+    hbWorker.postMessage({origin: window.location.origin, csrf: _csrfToken || ""});
+    _workerHeartbeatActive = true;
+  } catch (e) {
+    _workerHeartbeatActive = false;
+  }
+
   sendHeartbeat();
   setInterval(function() {
-    sendHeartbeat();
+    if (!_workerHeartbeatActive) {
+      sendHeartbeat();
+    }
     pollAutoLoginState();
   }, 1500);
+
   document.addEventListener("visibilitychange", function() {
     if (!document.hidden) {
       sendHeartbeat();
@@ -161,27 +240,10 @@ DESKTOP_BRIDGE_JS = r"""
     }
   });
   window.addEventListener("focus", sendHeartbeat);
-  try {
-    var workerBlob = new Blob([
-      "var cfg = null;" +
-      "onmessage = function(e) { if (e && e.data && e.data.origin) cfg = e.data; };" +
-      "setInterval(function() {" +
-      "  if (cfg && typeof fetch === 'function') {" +
-      "    var h = {'Content-Type': 'application/json'};" +
-      "    if (cfg.csrf) h['X-CSRF-Token'] = cfg.csrf;" +
-      "    fetch(cfg.origin + '/api/heartbeat', {method: 'POST', headers: h, body: '{}'}).catch(function() {});" +
-      "  }" +
-      "  postMessage('tick');" +
-      "}, 1500);"
-    ], {type: "application/javascript"});
-    var hbWorker = new Worker(URL.createObjectURL(workerBlob));
-    hbWorker.postMessage({origin: window.location.origin, csrf: window.__SAF_CSRF_TOKEN__ || ""});
-    hbWorker.onmessage = function() { sendHeartbeat(); };
-  } catch (e) {}
 
   window.addEventListener("pagehide", function() {
     if (navigator.sendBeacon) {
-      var payload = JSON.stringify({csrfToken: window.__SAF_CSRF_TOKEN__ || ""});
+      var payload = JSON.stringify({csrfToken: _csrfToken || ""});
       navigator.sendBeacon("/api/window_closed", new Blob([payload], {type: "application/json"}));
     }
   });
@@ -189,6 +251,13 @@ DESKTOP_BRIDGE_JS = r"""
   // 2. Apply backend state payload (including real inventory and empty state)
   window.applyBackendStatePayload = function(data) {
     if (!data || typeof state === "undefined") return;
+    var revSeq = _parseStateRevSeq(data.dataRevision);
+    if (revSeq >= 0 && revSeq > _lastAppliedStateSeq) {
+      _lastAppliedStateSeq = revSeq;
+    }
+    if (data.dataRevision) {
+      window.__safLastStateSig = data.dataRevision;
+    }
     if (data.feeConfig && typeof state !== "undefined") {
       state.feeConfig = data.feeConfig;
     }
@@ -253,7 +322,13 @@ DESKTOP_BRIDGE_JS = r"""
         state.selectedHashName = state.items.length ? state.items[0].hashName : "";
       }
     }
-    var wasAutoLoginRunning = Boolean(state.autoLoginInProgress);
+    // Decouple modal auto-close from background inventorySync.inProgress:
+    // only close modalSettings when an actual auto-login flow finishes.
+    var wasAutoLoginOnly = Boolean(state.autoLoginOnlyInProgress);
+    var nextAutoLoginOnly = data.autoLoginOnlyInProgress !== undefined
+      ? Boolean(data.autoLoginOnlyInProgress)
+      : Boolean(data.autoLoginInProgress && !(state.inventorySync && state.inventorySync.inProgress));
+    state.autoLoginOnlyInProgress = nextAutoLoginOnly;
     state.autoLoginInProgress = Boolean(data.autoLoginInProgress || (state.inventorySync && state.inventorySync.inProgress));
     state.autoLoginStatus = data.autoLoginStatus || "";
     var bannerEl = document.getElementById("autoLoginLiveBanner");
@@ -266,7 +341,7 @@ DESKTOP_BRIDGE_JS = r"""
         bannerEl.classList.add("hidden");
       }
     }
-    if (wasAutoLoginRunning && !state.autoLoginInProgress && state.dataSource === "real" && document.getElementById("modalSettings")) {
+    if (wasAutoLoginOnly && !nextAutoLoginOnly && state.dataSource === "real" && document.getElementById("modalSettings")) {
       document.getElementById("modalSettings").classList.add("hidden");
     }
     if (typeof updateDataSourceBadges === "function") {
@@ -281,26 +356,43 @@ DESKTOP_BRIDGE_JS = r"""
   };
 
   function collectConfigFormPayload() {
-    return {
+    var proxyEl = document.getElementById("cfgProxy");
+    var payload = {
       smart_cookie_paste: (document.getElementById("inputSmartCookiePaste") || {}).value || "",
       steam_login_secure: (document.getElementById("cfgSteamLoginSecure") || {}).value || "",
       session_id: (document.getElementById("cfgSessionId") || {}).value || "",
-      proxy_url: (document.getElementById("cfgProxy") || {}).value || "",
-      steam_direct: document.getElementById("cfgProxy").dataset.direct === "true",
-      steam_proxy_fallback: document.getElementById("cfgProxy").dataset.strict !== "true",
-      buff_session: (document.getElementById("cfgBuffSession") || {}).value || "",
-      steamdt_api_key: (document.getElementById("cfgSteamDtKey") || {}).value || "",
-      csqaq_api_token: (document.getElementById("cfgCsqaqToken") || {}).value || "",
+      proxy_url: (proxyEl || {}).value || "",
+      steam_direct: proxyEl ? proxyEl.dataset.direct === "true" : true,
+      steam_proxy_fallback: proxyEl ? proxyEl.dataset.strict !== "true" : true,
       remember_login: !!(document.getElementById("chkRememberLogin") || {}).checked
     };
+    // Only include secret fields when non-empty, or pass explicit clear_* flag.
+    var secretFieldMap = [
+      {elId: "cfgBuffSession", key: "buff_session", clearKey: "clear_buff_session"},
+      {elId: "cfgSteamDtKey", key: "steamdt_api_key", clearKey: "clear_steamdt_api_key"},
+      {elId: "cfgCsqaqToken", key: "csqaq_api_token", clearKey: "clear_csqaq_api_token"}
+    ];
+    secretFieldMap.forEach(function(item) {
+      var el = document.getElementById(item.elId);
+      if (!el) return;
+      var val = String(el.value || "").trim();
+      if (val) {
+        payload[item.key] = val;
+      } else if (el.dataset && el.dataset.explicitClear === "true") {
+        payload[item.clearKey] = true;
+      }
+    });
+    return payload;
   }
 
   function saveConfigToBackend() {
-    return fetch("/api/save_config", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(collectConfigFormPayload())
-    }).then(function(r) { return r.json(); });
+    return bridgePostJson("/api/save_config", collectConfigFormPayload()).then(function(res) {
+      ["cfgBuffSession", "cfgSteamDtKey", "cfgCsqaqToken"].forEach(function(id) {
+        var el = document.getElementById(id);
+        if (el && el.dataset) delete el.dataset.explicitClear;
+      });
+      return res;
+    });
   }
   window.saveConfigToBackend = saveConfigToBackend;
 
@@ -352,30 +444,29 @@ DESKTOP_BRIDGE_JS = r"""
       : saveConfigToBackend();
     return reqPromise
       .then(function() {
-        return fetch("/api/fetch_inventory", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({async_mode: true, mode: syncMode})
-        });
+        return bridgePostJson("/api/fetch_inventory", {async_mode: true, mode: syncMode});
       })
-      .then(function(r) { return r.json(); })
       .then(function(res) {
         if (res && res.state) window.applyBackendStatePayload(res.state);
-        if (!silent && res && !res.ok) {
-          if (res.message && typeof showToast === "function") showToast(res.message);
-          if (document.getElementById("modalSettings")) {
-            document.getElementById("modalSettings").classList.remove("hidden");
-          }
+        if (!silent && document.getElementById("modalSettings")) {
+          document.getElementById("modalSettings").classList.add("hidden");
         }
       })
       .catch(function(err) {
+        var errPayload = err && err.payload;
+        if (errPayload && errPayload.state) window.applyBackendStatePayload(errPayload.state);
         if (typeof state !== "undefined" && state.inventorySync) {
           state.inventorySync.inProgress = false;
           state.inventorySync.state = "error";
-          state.inventorySync.phaseText = "拉取库存请求异常: " + err;
+          state.inventorySync.phaseText = "拉取库存请求异常: " + ((err && err.message) || err);
           if (typeof renderAll === "function") renderAll();
         }
-        if (!silent && typeof showToast === "function") showToast("拉取库存请求异常: " + err);
+        if (!silent && typeof showToast === "function") {
+          showToast("⚠️ 拉取库存失败: " + ((err && err.message) || err));
+        }
+        if (!silent && document.getElementById("modalSettings")) {
+          document.getElementById("modalSettings").classList.remove("hidden");
+        }
       });
   }
   window.triggerLivePullRealInventory = triggerLivePullRealInventory;
@@ -384,13 +475,8 @@ DESKTOP_BRIDGE_JS = r"""
     if (typeof showToast === "function") showToast("📡 正在实测四路接口连通性...");
     return saveConfigToBackend()
       .then(function() {
-        return fetch("/api/test_connections", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: "{}"
-        });
+        return bridgePostJson("/api/test_connections", {});
       })
-      .then(function(r) { return r.json(); })
       .then(function(res) {
         if (res && res.state) window.applyBackendStatePayload(res.state);
         var st = (res && res.connectionStatus && res.connectionStatus.steam) || {};
@@ -399,13 +485,16 @@ DESKTOP_BRIDGE_JS = r"""
         }
       })
       .catch(function(err) {
-        if (typeof showToast === "function") showToast("接口诊断异常: " + err);
+        if (typeof showToast === "function") showToast("⚠️ 接口诊断异常: " + ((err && err.message) || err));
       });
   }
 
   window.addEventListener("DOMContentLoaded", function() {
     fetch("/api/state")
-      .then(function(r) { return r.json(); })
+      .then(function(r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
       .then(function(res) {
         if (res && res.ok && res.data) {
           window.applyBackendStatePayload(res.data);
@@ -463,7 +552,7 @@ DESKTOP_BRIDGE_JS = r"""
             if (typeof showToast === "function") showToast("💾 账号配置已保存；登录状态按「记住登录」设置处理");
           })
           .catch(function(err) {
-            if (typeof showToast === "function") showToast("配置保存失败: " + err);
+            if (typeof showToast === "function") showToast("⚠️ 配置保存失败: " + ((err && err.message) || err));
           });
       });
     }
@@ -473,19 +562,14 @@ DESKTOP_BRIDGE_JS = r"""
       btnSaveLogin.addEventListener("click", function() {
         saveConfigToBackend()
           .then(function() {
-            return fetch("/api/save_login_session", {
-              method: "POST",
-              headers: {"Content-Type": "application/json"},
-              body: "{}"
-            });
+            return bridgePostJson("/api/save_login_session", {});
           })
-          .then(function(r) { return r.json(); })
           .then(function(res) {
             if (res && res.state) window.applyBackendStatePayload(res.state);
             if (res && res.message && typeof showToast === "function") showToast(res.message);
           })
           .catch(function(err) {
-            if (typeof showToast === "function") showToast("保存登录状态失败: " + err);
+            if (typeof showToast === "function") showToast("⚠️ 保存登录状态失败: " + ((err && err.message) || err));
           });
       });
     }
@@ -494,18 +578,13 @@ DESKTOP_BRIDGE_JS = r"""
     if (btnClearLogin) {
       btnClearLogin.addEventListener("click", function() {
         if (!window.confirm("确定清除已保存的 Steam 登录状态？下次启动需要重新登录。")) return;
-        fetch("/api/clear_login_session", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: "{}"
-        })
-          .then(function(r) { return r.json(); })
+        bridgePostJson("/api/clear_login_session", {})
           .then(function(res) {
             if (res && res.state) window.applyBackendStatePayload(res.state);
             if (res && res.message && typeof showToast === "function") showToast(res.message);
           })
           .catch(function(err) {
-            if (typeof showToast === "function") showToast("清除登录状态失败: " + err);
+            if (typeof showToast === "function") showToast("⚠️ 清除登录状态失败: " + ((err && err.message) || err));
           });
       });
     }
@@ -516,19 +595,17 @@ DESKTOP_BRIDGE_JS = r"""
         var u = (document.getElementById("inputSteamUsername") || {}).value || "";
         var p = (document.getElementById("inputSteamPassword") || {}).value || "";
         var g = (document.getElementById("inputSteamGuardCode") || {}).value || "";
-        saveConfigToBackend().then(function() {
-          return fetch("/api/auto_login", {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({username: u, password: p, guardCode: g})
+        saveConfigToBackend()
+          .then(function() {
+            return bridgePostJson("/api/auto_login", {username: u, password: p, guardCode: g});
+          })
+          .then(function(res) {
+            if (res && res.state) window.applyBackendStatePayload(res.state);
+            if (res && res.message && typeof showToast === "function") showToast(res.message);
+          })
+          .catch(function(err) {
+            if (typeof showToast === "function") showToast("⚠️ 启动自动登录失败: " + ((err && err.message) || err));
           });
-        })
-        .then(function(r) { return r.json(); })
-        .then(function(res) {
-          if (res && res.state) window.applyBackendStatePayload(res.state);
-          if (res && res.message && typeof showToast === "function") showToast(res.message);
-        })
-        .catch(function() {});
       });
     }
 
@@ -536,19 +613,17 @@ DESKTOP_BRIDGE_JS = r"""
       var el = document.getElementById(id);
       if (el) {
         el.addEventListener("click", function() {
-          saveConfigToBackend().then(function() {
-            return fetch("/api/sync_buff", {
-              method: "POST",
-              headers: {"Content-Type": "application/json"},
-              body: JSON.stringify({pastedText: ""})
+          saveConfigToBackend()
+            .then(function() {
+              return bridgePostJson("/api/sync_buff", {pastedText: ""});
+            })
+            .then(function(res) {
+              if (res && res.state) window.applyBackendStatePayload(res.state);
+              if (res && res.message && typeof showToast === "function") showToast(res.message);
+            })
+            .catch(function(err) {
+              if (typeof showToast === "function") showToast("⚠️ 同步 BUFF 买单失败: " + ((err && err.message) || err));
             });
-          })
-          .then(function(r) { return r.json(); })
-          .then(function(res) {
-            if (res && res.state) window.applyBackendStatePayload(res.state);
-            if (res && res.message && typeof showToast === "function") showToast(res.message);
-          })
-          .catch(function() {});
         });
       }
     });
@@ -558,17 +633,14 @@ DESKTOP_BRIDGE_JS = r"""
       btnParseOrders.addEventListener("click", function() {
         var txt = (document.getElementById("txtPasteOrders") || {}).value || "";
         if (txt.trim()) {
-          fetch("/api/sync_buff", {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({pastedText: txt})
-          })
-          .then(function(r) { return r.json(); })
-          .then(function(res) {
-            if (res && res.state) window.applyBackendStatePayload(res.state);
-            if (res && res.message && typeof showToast === "function") showToast(res.message);
-          })
-          .catch(function() {});
+          bridgePostJson("/api/sync_buff", {pastedText: txt})
+            .then(function(res) {
+              if (res && res.state) window.applyBackendStatePayload(res.state);
+              if (res && res.message && typeof showToast === "function") showToast(res.message);
+            })
+            .catch(function(err) {
+              if (typeof showToast === "function") showToast("⚠️ 解析 BUFF 账单失败: " + ((err && err.message) || err));
+            });
         }
       });
     }
@@ -751,10 +823,12 @@ class AppleDesktopBackend:
         self.cdp_port: int = DEFAULT_CDP_PORT
         self.auto_login_in_progress: bool = False
         self.auto_login_status: str = ""
-        self.started_at: float = time.time()
-        self.last_active_ts: float = time.time()
+        self.started_at: float = time.monotonic()
+        self.last_active_ts: float = time.monotonic()
         self.has_connected: bool = False
         self.close_requested_ts: Optional[float] = None
+        self._state_seq: int = 0
+        self._state_seq_lock = threading.Lock()
 
 
     def _restore_my_listings_from_ledger_on_startup(self) -> None:
@@ -828,12 +902,17 @@ class AppleDesktopBackend:
         )
 
     def touch_heartbeat(self) -> None:
-        self.last_active_ts = time.time()
+        self.last_active_ts = time.monotonic()
         self.has_connected = True
         self.close_requested_ts = None
 
     def mark_window_closed(self) -> None:
-        self.close_requested_ts = time.time()
+        self.close_requested_ts = time.monotonic()
+
+    def _next_state_seq(self) -> int:
+        with self._state_seq_lock:
+            self._state_seq += 1
+            return self._state_seq
 
     @staticmethod
     def _batch_to_payload(batch: Any, unit_cost: float) -> Dict[str, Any]:
@@ -3625,9 +3704,15 @@ class AppleDesktopBackend:
                 for it in items_out
             ],
         }
-        data_revision = hashlib.sha1(
+        rev_hash = hashlib.sha1(
             json.dumps(rev_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()[:16]
+        with self._state_seq_lock:
+            if getattr(self, "_last_rev_hash", None) != rev_hash:
+                self._state_seq += 1
+                self._last_rev_hash = rev_hash
+            seq_num = self._state_seq
+        data_revision = f"{seq_num}:{rev_hash}"
         return {
             "strategy": strat,
             "targetSellByDate": getattr(self.config, "target_sell_by_date", "") or "",
@@ -3653,6 +3738,7 @@ class AppleDesktopBackend:
                 if key in self.last_diff
             },
             "autoLoginInProgress": bool(self.auto_login_in_progress or sync_in_progress),
+            "autoLoginOnlyInProgress": bool(self.auto_login_in_progress),
             "autoLoginStatus": auto_login_status,
             "inventorySync": sync,
             "listingSync": copy.deepcopy(self.listing_sync_state),
@@ -3819,6 +3905,39 @@ class AppleDesktopBackend:
                 out["session_id"] = "".join(random.choice("0123456789abcdef") for _ in range(24))
         return out
 
+    def _clear_account_runtime_state(self, new_steam_id: str = "") -> None:
+        """Reset all in-memory account-scoped valuations, active listings, and snapshot caches.
+
+        Called on explicit logout (`clear_login_session`) and whenever `steam_id`
+        changes to a different account, preventing cross-account state leakage.
+        """
+        with self._valuations_lock:
+            self._tier2_generation = getattr(self, "_tier2_generation", 0) + 1
+            self.valuations = []
+            self.market_watch_valuations = []
+            self.active_market_listings = []
+            self.data_source = "empty"
+            self.last_sync_message = "账号已切换或已登出，等待拉取新账号库存"
+            self.last_diff = {}
+            self.last_patrol_report = None
+            self.session_expired = False
+            self.protected_context_error = ""
+            self._settings_revision += 1
+        self._set_listing_sync_state(
+            state="idle",
+            inProgress=False,
+            rateLimited=False,
+            usingCachedSnapshot=False,
+            phaseText="",
+            lastError="",
+            updatedAt=0.0,
+        )
+        self.snapshot_cache = InventorySnapshotCache(
+            getattr(self.config, "inventory_cache_file", "inventory_cache.json"),
+            str(new_steam_id or ""),
+        )
+        self._reset_auth_and_channel_state()
+
     def save_config_dict(self, payload: Dict[str, Any]) -> None:
         self.touch_heartbeat()
         if "steam_direct" in payload and not isinstance(payload["steam_direct"], bool):
@@ -3865,16 +3984,21 @@ class AppleDesktopBackend:
                 pass
 
         prev_sec = str(self.config.steam_login_secure or "")
+        prev_sid = str(self.config.steam_id or "")
+        smart_parsed_sec = False
         raw_smart = str(payload.get("smart_cookie_paste") or payload.get("steam_login_secure") or "").strip()
         if raw_smart:
             parsed = self.smart_parse_cookie_input(raw_smart)
             if parsed["steam_login_secure"]:
                 self.config.steam_login_secure = parsed["steam_login_secure"]
+                smart_parsed_sec = True
             if parsed["session_id"] and not payload.get("session_id"):
                 self.config.session_id = parsed["session_id"]
             if parsed["steam_id"]:
                 self.config.steam_id = parsed["steam_id"]
 
+        # P1-12: Only proxy_url may be cleared by an empty string; secrets require
+        # non-empty values or an explicit `clear_<key>: true` flag.
         for key in (
             "steam_login_secure",
             "session_id",
@@ -3883,10 +4007,21 @@ class AppleDesktopBackend:
             "steamdt_api_key",
             "csqaq_api_token",
         ):
+            # P1-17: Never let raw multi-cookie paste overwrite smart_parse_cookie_input().
+            if key == "steam_login_secure" and smart_parsed_sec:
+                continue
             if key in payload and payload[key] is not None:
                 val = str(payload[key]).strip()
-                if key in ("proxy_url", "buff_session", "steamdt_api_key", "csqaq_api_token") or val:
+                if key == "proxy_url" or val:
                     setattr(self.config, key, val)
+
+        for secret_key, clear_flag in (
+            ("buff_session", "clear_buff_session"),
+            ("steamdt_api_key", "clear_steamdt_api_key"),
+            ("csqaq_api_token", "clear_csqaq_api_token"),
+        ):
+            if payload.get(clear_flag) is True and not str(payload.get(secret_key) or "").strip():
+                setattr(self.config, secret_key, "")
 
         if "steam_direct" in payload:
             self.config.steam_direct = payload["steam_direct"]
@@ -3944,8 +4079,13 @@ class AppleDesktopBackend:
                 )
         if not self.config.remember_login:
             self.config.login_session_saved_at = ""
-        if str(self.config.steam_login_secure or "") != prev_sec:
+
+        new_sid = str(self.config.steam_id or "")
+        if prev_sid and new_sid and new_sid != prev_sid:
+            self._clear_account_runtime_state(new_steam_id=new_sid)
+        elif str(self.config.steam_login_secure or "") != prev_sec:
             self._reset_auth_and_channel_state()
+
         PersistenceManager.save_config(
             self.config, include_secrets=self.config.remember_login
         )
@@ -3975,7 +4115,7 @@ class AppleDesktopBackend:
         return True, "已保存登录状态，下次启动无需重复登录。"
 
     def clear_login_session(self) -> Tuple[bool, str]:
-        """Remove persisted and in-memory Steam/BUFF cookies."""
+        """Remove persisted and in-memory Steam/BUFF cookies and clear account runtime state."""
         self.touch_heartbeat()
         self.config.steam_login_secure = ""
         self.config.session_id = ""
@@ -3988,6 +4128,7 @@ class AppleDesktopBackend:
         self.buff_client.steam_login_secure = ""
         self.buff_client.buff_session = ""
         self.buff_client.buff_device_id = ""
+        self._clear_account_runtime_state(new_steam_id="")
         self.connection_status["steam"] = {
             "ok": False,
             "configured": False,
@@ -4000,7 +4141,7 @@ class AppleDesktopBackend:
             if len(self.purchase_ledger.orders) > 0
             else "未配置 BUFF 会话或账单",
         }
-        return True, "已清除登录状态；当前会话的 Cookie 也已从内存移除。"
+        return True, "已清除登录状态；当前会话的 Cookie 与内存缓存均已移除。"
 
     def sync_buff_orders(self, pasted_text: str = "") -> Tuple[int, str]:
         self.touch_heartbeat()
@@ -4946,9 +5087,14 @@ class AppleDesktopBackend:
             self.last_sync_message = f"拉取真实库存失败: {e}"
             return False, f"拉取真实库存失败: {e}"
 
-    def try_sync_cookies_from_cdp(self, allow_refresh: bool = False) -> bool:
+    def try_sync_cookies_from_cdp(
+        self,
+        allow_refresh: bool = False,
+        allow_account_switch: bool = False,
+        force_extract: bool = False,
+    ) -> bool:
         """Attempts to pull logged-in Steam & BUFF cookies directly from Edge memory via CDP."""
-        if not allow_refresh and not self.config.remember_login:
+        if not allow_refresh and not force_extract and not self.config.remember_login:
             return False
         extracted = (
             refresh_steam_session_via_cdp(self.cdp_port)
@@ -4958,22 +5104,39 @@ class AppleDesktopBackend:
         changed = False
         new_sec = str(extracted.get("steam_login_secure") or "")
         extracted_sid = str(extracted.get("steam_id") or "")
+        prev_sid = str(self.config.steam_id or "")
+
+        # P0-8: Enforce same-account steam_id validation on ALL paths unless
+        # caller explicitly allows switching accounts (e.g. interactive login).
         if (
-            allow_refresh
-            and self.config.steam_id
+            prev_sid
             and extracted_sid
-            and extracted_sid != self.config.steam_id
+            and extracted_sid != prev_sid
+            and not allow_account_switch
         ):
             return False
+
+        account_switched = bool(
+            allow_account_switch and prev_sid and extracted_sid and extracted_sid != prev_sid
+        )
+
         if new_sec:
             cur_sec = str(self.config.steam_login_secure or "")
-            # Never overwrite a valid non-expired cookie with an expired one.
-            if not cur_sec or is_steam_cookie_expired(cur_sec) or not is_steam_cookie_expired(new_sec):
+            # Never overwrite a valid non-expired cookie with an expired one
+            # (unless explicitly switching to a different account with a valid cookie).
+            if (
+                account_switched
+                or not cur_sec
+                or is_steam_cookie_expired(cur_sec)
+                or not is_steam_cookie_expired(new_sec)
+            ):
+                if account_switched:
+                    self._clear_account_runtime_state(new_steam_id=extracted_sid)
                 self.config.steam_login_secure = new_sec
-                self.config.steam_id = extracted.get("steam_id") or self.config.steam_id
+                self.config.steam_id = extracted_sid or self.config.steam_id
                 if extracted.get("session_id"):
                     self.config.session_id = extracted["session_id"]
-                if new_sec != cur_sec:
+                if new_sec != cur_sec and not account_switched:
                     self._reset_auth_and_channel_state()
                 changed = True
         if extracted.get("buff_session"):
@@ -5073,12 +5236,13 @@ class AppleDesktopBackend:
         """
         Zero-manual-cookie login pipeline:
         1. Opens Steam official login tab in the same Edge profile via CDP.
-        2. Injects username, password, and optional 5-digit guard code automatically.
-        3. Polls CDP `Network.getAllCookies` until `steamLoginSecure` appears.
+        2. Injects username, password, and optional 5-digit guard code automatically
+           (only on verified official Steam HTTPS origin; stops sending password once submitted).
+        3. Polls CDP `Network.getAllCookies` until a fresh `steamLoginSecure` appears.
         4. Automatically navigates the tab to `buff.163.com/account/login/steam` and
            auto-clicks `#imageLogin` on Steam OpenID to capture BUFF `session`.
-        5. Closes the auxiliary login tab and triggers `sync_buff_orders()` +
-           `fetch_real_inventory()` automatically!
+        5. Always closes the auxiliary login tab in `finally` and triggers
+           `sync_buff_orders()` + `fetch_real_inventory()` automatically.
         """
         self.touch_heartbeat()
         if self.auto_login_in_progress:
@@ -5091,11 +5255,14 @@ class AppleDesktopBackend:
             tab_id = ""
             ws_url = ""
             try:
+                prev_sec = str(self.config.steam_login_secure or "")
+                has_explicit_creds = bool(username.strip() and password)
+
                 # 1. Open Steam login page in CDP (retry while Edge finishes booting)
                 login_url = "https://steamcommunity.com/login/home/?goto=my%2Finventory%2F"
                 tab_info = None
-                cdp_deadline = time.time() + 8.0
-                while time.time() < cdp_deadline:
+                cdp_deadline = time.monotonic() + 8.0
+                while time.monotonic() < cdp_deadline:
                     tab_info = open_cdp_tab(self.cdp_port, login_url)
                     if tab_info:
                         break
@@ -5105,7 +5272,6 @@ class AppleDesktopBackend:
                         "⚠️ 未检测到内置浏览器的调试端口 (127.0.0.1:%d)。"
                         "请关闭残留的 SteamAutoLister 窗口后重新打开软件再试。" % self.cdp_port
                     )
-                    self.auto_login_in_progress = False
                     return
                 tab_id = str(tab_info.get("id", ""))
                 ws_url = str(tab_info.get("webSocketDebuggerUrl", ""))
@@ -5115,27 +5281,52 @@ class AppleDesktopBackend:
                     password=password,
                     two_factor_code=guard_code.strip(),
                 )
+                guard_only_js = build_steam_autofill_js(
+                    username="",
+                    password="",
+                    two_factor_code=guard_code.strip(),
+                )
 
                 # 2. Poll up to 90s for steamLoginSecure to appear in browser memory
-                deadline = time.time() + 90.0
+                deadline = time.monotonic() + 90.0
                 steam_logged_in = False
-                while time.time() < deadline:
-                    if ws_url and username.strip() and password:
-                        step_res = evaluate_js_on_tab(ws_url, autofill_js)
-                        if step_res == "CREDENTIALS_SUBMITTED":
-                            self.auto_login_status = (
-                                "📱 已自动提交账号密码！若有手机令牌提示，请在手机 Steam App 点击「批准」..."
-                            )
-                    if self.try_sync_cookies_from_cdp():
-                        steam_logged_in = True
-                        break
+                credentials_submitted = False
+                while time.monotonic() < deadline:
+                    if ws_url:
+                        if has_explicit_creds and not credentials_submitted:
+                            step_res = evaluate_js_on_tab(ws_url, autofill_js)
+                            if step_res == "CREDENTIALS_SUBMITTED":
+                                credentials_submitted = True
+                                self.auto_login_status = (
+                                    "📱 已自动提交账号密码！若有手机令牌提示，请在手机 Steam App 点击「批准」..."
+                                )
+                            elif step_res == "UNSAFE_ORIGIN":
+                                self.auto_login_status = (
+                                    "⚠️ 登录页已跳转至非 Steam 官方域名，已停止自动填表以保护账号安全"
+                                )
+                        elif guard_code.strip():
+                            evaluate_js_on_tab(ws_url, guard_only_js)
+
+                    synced = self.try_sync_cookies_from_cdp(
+                        allow_refresh=False,
+                        allow_account_switch=True,
+                        force_extract=True,
+                    )
+                    cur_sec = str(self.config.steam_login_secure or "")
+                    if synced and cur_sec:
+                        # If user submitted explicit credentials while a previous session existed,
+                        # require the cookie to actually change so an old Edge session cannot short-circuit.
+                        if has_explicit_creds and prev_sec and cur_sec == prev_sec:
+                            pass
+                        else:
+                            steam_logged_in = True
+                            break
                     time.sleep(1.0)
 
                 if not steam_logged_in:
                     self.auto_login_status = (
-                        "⚠️ 登录等待超时（90秒），若窗口仍在请完成登录，程序会自动继续捕获"
+                        "⚠️ 登录等待超时（90秒），请重新点击登录并在弹出页完成验证"
                     )
-                    self.auto_login_in_progress = False
                     return
 
                 # 3. Chain automatic BUFF Steam OpenID login
@@ -5149,12 +5340,14 @@ class AppleDesktopBackend:
                     )
                     openid_js = build_steam_autofill_js("", "", "")
                     session_before = self.config.buff_session
-                    buff_deadline = time.time() + 10.0
-                    while time.time() < buff_deadline:
+                    buff_deadline = time.monotonic() + 10.0
+                    while time.monotonic() < buff_deadline:
                         evaluate_js_on_tab(ws_url, openid_js)
-                        self.try_sync_cookies_from_cdp()
-                        # Only stop early when this run actually refreshed the session;
-                        # a stale saved session must not short-circuit the OpenID dance.
+                        self.try_sync_cookies_from_cdp(
+                            allow_refresh=False,
+                            allow_account_switch=False,
+                            force_extract=True,
+                        )
                         if (
                             self.config.buff_session
                             and self.config.buff_session != session_before
@@ -5164,6 +5357,7 @@ class AppleDesktopBackend:
 
                 if tab_id:
                     close_cdp_tab(self.cdp_port, tab_id)
+                    tab_id = ""
 
                 # 4. Automatically pull BUFF orders and real Steam inventory!
                 self.auto_login_status = "📦 正在全自动拉取 BUFF 历史买单与 Steam 真实库存（约 1-3 分钟）..."
@@ -5186,11 +5380,12 @@ class AppleDesktopBackend:
             except Exception as e:
                 self.auto_login_status = f"⚠️ 自动登录流程异常: {e}"
             finally:
+                if tab_id:
+                    close_cdp_tab(self.cdp_port, tab_id)
                 self.auto_login_in_progress = False
 
         threading.Thread(target=_worker, daemon=True).start()
         return True, self.auto_login_status
-
 
 
 def create_apple_http_server(
@@ -5224,17 +5419,26 @@ def create_apple_http_server(
 
         def _validate_host_header(self) -> Tuple[bool, int, str]:
             exp_port = self._expected_port()
-            host_hdr = str(self.headers.get("Host") or "").strip()
-            if host_hdr:
-                try:
-                    parsed_host = urllib.parse.urlparse(f"http://{host_hdr}")
-                    hh = (parsed_host.hostname or "").lower()
-                    if hh not in ("127.0.0.1", "localhost"):
-                        return False, 403, "Forbidden Host"
-                    if parsed_host.port is not None and exp_port > 0 and parsed_host.port != exp_port:
-                        return False, 403, "Forbidden Host Port"
-                except Exception:
+            raw_host = self.headers.get("Host")
+            if raw_host is None:
+                return False, 403, "Missing Host"
+            host_hdr = str(raw_host).strip()
+            if not host_hdr or "@" in host_hdr or any(ch.isspace() for ch in host_hdr):
+                return False, 403, "Invalid Host"
+            if "/" in host_hdr or "\\" in host_hdr or "?" in host_hdr or "#" in host_hdr:
+                return False, 403, "Invalid Host"
+            try:
+                parsed_host = urllib.parse.urlparse(f"http://{host_hdr}")
+                if parsed_host.username is not None or parsed_host.password is not None:
                     return False, 403, "Invalid Host"
+                hh = (parsed_host.hostname or "").lower()
+                if hh not in ("127.0.0.1", "localhost"):
+                    return False, 403, "Forbidden Host"
+                if exp_port > 0:
+                    if parsed_host.port is None or parsed_host.port != exp_port:
+                        return False, 403, "Forbidden Host Port"
+            except Exception:
+                return False, 403, "Invalid Host"
             return True, 200, ""
 
         def _validate_post_security(self, body: Dict[str, Any]) -> Tuple[bool, int, str]:
@@ -5255,18 +5459,13 @@ def create_apple_http_server(
             if ref_hdr and not self._is_valid_local_host_port(ref_hdr):
                 return False, 403, "Forbidden Referer"
 
-            has_browser_context = bool(
-                origin_hdr
-                or sec_site
-                or ref_hdr
-                or self.headers.get("Sec-Fetch-Mode")
-            )
-            if has_browser_context:
-                req_tok = str(self.headers.get("X-CSRF-Token") or "").strip()
-                if not req_tok and self.path == "/api/window_closed" and isinstance(body, dict):
-                    req_tok = str(body.get("csrfToken") or "").strip()
-                if not req_tok or not secrets.compare_digest(req_tok, csrf_token):
-                    return False, 403, "Invalid or missing CSRF token"
+            # P0-10: Unconditionally require X-CSRF-Token on all POST endpoints
+            # (with JSON body fallback solely for sendBeacon on /api/window_closed).
+            req_tok = str(self.headers.get("X-CSRF-Token") or "").strip()
+            if not req_tok and self.path == "/api/window_closed" and isinstance(body, dict):
+                req_tok = str(body.get("csrfToken") or "").strip()
+            if not req_tok or not secrets.compare_digest(req_tok, csrf_token):
+                return False, 403, "Invalid or missing CSRF token"
             return True, 200, ""
 
         def _send_json(self, data: Dict[str, Any], status: int = 200) -> None:
@@ -5274,6 +5473,9 @@ def create_apple_http_server(
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -5285,23 +5487,47 @@ def create_apple_http_server(
                 return
             backend.touch_heartbeat()
             if self.path in ("/", "/index.html") or self.path.startswith("/?"):
+                csp_nonce = secrets.token_urlsafe(16)
                 if os.path.exists(html_path):
                     with open(html_path, "r", encoding="utf-8") as f:
                         html_str = f.read()
-                    csrf_script = f"<script>window.__SAF_CSRF_TOKEN__ = {json.dumps(csrf_token)};</script>"
-                    if "</body>" in html_str:
-                        inject = (
-                            csrf_script + DESKTOP_BRIDGE_JS
-                            if "/api/heartbeat" not in html_str
-                            else csrf_script
-                        )
-                        html_str = html_str.replace("</body>", inject + "</body>", 1)
+                    # Attach per-request nonce to inline <script> blocks (leaving external <script src=...> intact)
+                    html_str = re.sub(
+                        r"<script(?=\s*>)",
+                        f'<script nonce="{csp_nonce}"',
+                        html_str,
+                    )
+                    bridge_script = (
+                        DESKTOP_BRIDGE_JS
+                        .replace("__SAF_CSP_NONCE__", csp_nonce)
+                        .replace("__SAF_CSRF_TOKEN_JSON__", json.dumps(csrf_token))
+                    )
+                    if "</body>" in html_str and "/api/heartbeat" not in html_str:
+                        html_str = html_str.replace("</body>", bridge_script + "</body>", 1)
                     content = html_str.encode("utf-8")
                 else:
                     content = b"<h1>Apple UI HTML not found</h1>"
+                csp_header = (
+                    "default-src 'none'; "
+                    f"script-src 'self' 'nonce-{csp_nonce}' https://cdn.tailwindcss.com https://unpkg.com; "
+                    "style-src 'self' 'unsafe-inline'; "
+                    "img-src 'self' data:; "
+                    "font-src 'self' data:; "
+                    "connect-src 'self'; "
+                    "worker-src blob:; "
+                    "child-src blob:; "
+                    "object-src 'none'; "
+                    "base-uri 'self'; "
+                    "form-action 'self'; "
+                    "frame-ancestors 'none'"
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Content-Security-Policy", csp_header)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Content-Length", str(len(content)))
                 self.end_headers()
                 self.wfile.write(content)
@@ -5636,30 +5862,43 @@ def wait_for_window_lifecycle(
     heartbeat_timeout_sec: float = 45.0,
     close_grace_sec: float = 2.0,
     poll_interval_sec: float = 0.25,
+    sleep_resume_grace_sec: float = 25.0,
 ) -> None:
     """
     Keeps the local HTTP server alive even when msedge.exe delegates the window
-    to a background Edge process and exits in 0.1s!
-    1. Waits up to `startup_grace_sec` (25s) for the browser window to make its
-       first connection (`backend.has_connected`).
-    2. Once connected, stays alive as long as `/api/heartbeat` pings arrive within
-       `heartbeat_timeout_sec` (8s).
-    3. Exits cleanly `close_grace_sec` (2s) after `/api/window_closed` is received
-       (if no F5 refresh heartbeat arrived in the meantime).
+    to a background Edge process and exits in 0.1s.
+
+    Uses `time.monotonic()` exclusively and detects OS sleep/hibernation resume
+    jumps (`tick_gap > max(5.0, poll_interval_sec * 10)`) to grant a recovery
+    grace window so waking a laptop never prematurely kills the local backend.
     """
-    start_wait = time.time()
+    start_wait = time.monotonic()
+    prev_tick = start_wait
+    resume_grace_until = 0.0
+    sleep_jump_threshold = max(5.0, float(poll_interval_sec) * 10.0)
+    effective_resume_grace = min(
+        float(sleep_resume_grace_sec),
+        max(5.0, float(heartbeat_timeout_sec) * 0.6),
+    )
+
     while True:
-        now = time.time()
+        now = time.monotonic()
+        tick_gap = now - prev_tick
+        prev_tick = now
+        if tick_gap > sleep_jump_threshold:
+            resume_grace_until = max(resume_grace_until, now + effective_resume_grace)
+            if not backend.has_connected:
+                # Shift startup deadline forward by the sleep gap so startup never times out across sleep.
+                start_wait += tick_gap
+
         if not backend.has_connected:
             if (now - start_wait) >= startup_grace_sec:
                 break
         else:
-            if (
-                backend.close_requested_ts is not None
-                and (now - backend.close_requested_ts) >= close_grace_sec
-            ):
+            close_ts = backend.close_requested_ts
+            if close_ts is not None and (now - close_ts) >= close_grace_sec:
                 break
-            if (now - backend.last_active_ts) >= heartbeat_timeout_sec:
+            if now >= resume_grace_until and (now - backend.last_active_ts) >= heartbeat_timeout_sec:
                 break
         time.sleep(poll_interval_sec)
 

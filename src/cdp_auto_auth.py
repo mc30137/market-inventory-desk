@@ -269,6 +269,34 @@ def is_steam_cookie_expired(
     return cur >= (exp - float(leeway_sec))
 
 
+def _domain_matches(domain: str, root: str) -> bool:
+    """Strict RFC-style domain suffix match (blocks substring spoofing like `steamcommunity.com.evil.tld`)."""
+    d = str(domain or "").strip().lower().lstrip(".")
+    r = str(root or "").strip().lower().lstrip(".")
+    if not d or not r:
+        return False
+    return d == r or d.endswith("." + r)
+
+
+def _is_cdp_cookie_expired(ck: Dict[str, Any], now: Optional[float] = None) -> bool:
+    """Return True when a CDP Network.Cookie has a positive `expires` timestamp in the past.
+
+    In CDP, session cookies use `expires == -1` (or `0` / omitted) and must not be
+    rejected as expired.
+    """
+    raw_exp = ck.get("expires")
+    if raw_exp is None:
+        return False
+    try:
+        exp_val = float(raw_exp)
+    except (TypeError, ValueError):
+        return False
+    if exp_val <= 0:
+        return False
+    cur = float(now) if now is not None else time.time()
+    return exp_val < cur
+
+
 def extract_cookies_from_cdp(cdp_port: int) -> Dict[str, str]:
     """
     Connects to the first available CDP page target on `127.0.0.1:cdp_port`,
@@ -295,9 +323,14 @@ def extract_cookies_from_cdp(cdp_port: int) -> Dict[str, str]:
 
     ws_url = ""
     for t in targets:
-        if t.get("webSocketDebuggerUrl"):
+        if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
             ws_url = str(t["webSocketDebuggerUrl"])
             break
+    if not ws_url:
+        for t in targets:
+            if t.get("webSocketDebuggerUrl"):
+                ws_url = str(t["webSocketDebuggerUrl"])
+                break
     if not ws_url:
         return out
 
@@ -306,30 +339,51 @@ def extract_cookies_from_cdp(cdp_port: int) -> Dict[str, str]:
         ws = CdpWebSocket(ws_url, timeout=3.0)
         res = ws.call_method("Network.getAllCookies", call_id=1)
         cookies = res.get("cookies") or []
-        best_steam_exp: float = -1.0
+        now_ts = time.time()
+        best_steam_rank: Tuple[int, float] = (-1, -1.0)
+        best_session_exact: bool = False
+        best_buff_exact: bool = False
+        best_buff_dev_exact: bool = False
         for ck in cookies:
-            domain = str(ck.get("domain", "")).lower()
+            if not isinstance(ck, dict):
+                continue
+            domain = str(ck.get("domain", "")).strip().lower()
             name = str(ck.get("name", ""))
             val = str(ck.get("value", ""))
             if not val:
                 continue
-            if "steamcommunity.com" in domain:
+            if _is_cdp_cookie_expired(ck, now=now_ts):
+                continue
+
+            if _domain_matches(domain, "steamcommunity.com"):
+                is_exact = domain.lstrip(".") == "steamcommunity.com"
                 if name == "steamLoginSecure":
+                    if is_steam_cookie_expired(val, now=now_ts):
+                        continue
                     cand_exp = parse_steam_jwt_expiry(val)
                     score = cand_exp if cand_exp is not None else 0.0
-                    if not out["steam_login_secure"] or score > best_steam_exp:
+                    # Prefer exact apex domain over subdomains to prevent subdomain poisoning.
+                    rank = (1 if is_exact else 0, score)
+                    if not out["steam_login_secure"] or rank > best_steam_rank:
                         out["steam_login_secure"] = val
-                        best_steam_exp = score
+                        best_steam_rank = rank
                 elif name == "sessionid":
-                    out["session_id"] = val
-            elif "steampowered.com" in domain and name == "steamRefresh_steam":
-                if not is_steam_cookie_expired(val):
+                    if not out["session_id"] or (is_exact and not best_session_exact):
+                        out["session_id"] = val
+                        best_session_exact = is_exact
+            elif _domain_matches(domain, "steampowered.com") and name == "steamRefresh_steam":
+                if not is_steam_cookie_expired(val, now=now_ts):
                     out["has_steam_refresh"] = "1"
-            elif "buff.163.com" in domain:
+            elif _domain_matches(domain, "buff.163.com"):
+                is_exact_buff = domain.lstrip(".") == "buff.163.com"
                 if name == "session":
-                    out["buff_session"] = val
+                    if not out["buff_session"] or (is_exact_buff and not best_buff_exact):
+                        out["buff_session"] = val
+                        best_buff_exact = is_exact_buff
                 elif name == "Device-Id":
-                    out["buff_device_id"] = val
+                    if not out["buff_device_id"] or (is_exact_buff and not best_buff_dev_exact):
+                        out["buff_device_id"] = val
+                        best_buff_dev_exact = is_exact_buff
 
         if out["steam_login_secure"]:
             decoded = urllib.parse.unquote(out["steam_login_secure"])
@@ -395,6 +449,10 @@ def build_steam_autofill_js(
     Generates a safe DOM injection script for Steam's React login form
     (`https://steamcommunity.com/login/home/`) and Steam OpenID confirmation page
     (`https://steamcommunity.com/openid/login`).
+
+    Hardened origin guard: refuses execution unless the active tab is served over
+    `https:` from an official Steam login hostname (`steamcommunity.com` or
+    `login.steampowered.com`).
     """
     u_json = json.dumps(username)
     p_json = json.dumps(password)
@@ -402,11 +460,26 @@ def build_steam_autofill_js(
     return f"""
 (function() {{
   try {{
+    var proto = String(window.location && window.location.protocol || "").toLowerCase();
+    var host = String(window.location && window.location.hostname || "").toLowerCase();
+    var path = String(window.location && window.location.pathname || "").toLowerCase();
+    var isOfficialSteamHost = (
+      host === "steamcommunity.com" ||
+      host.endsWith(".steamcommunity.com") ||
+      host === "login.steampowered.com" ||
+      host === "store.steampowered.com"
+    );
+    if (proto !== "https:" || !isOfficialSteamHost) {{
+      return "UNSAFE_ORIGIN";
+    }}
+
     // 1. If on Steam OpenID authorization page for BUFF, auto-click Sign In (#imageLogin)
-    var openidBtn = document.getElementById("imageLogin") || document.querySelector("input[type='submit'][name='action']");
-    if (openidBtn) {{
-      openidBtn.click();
-      return "OPENID_CLICKED";
+    if ((host === "steamcommunity.com" || host.endsWith(".steamcommunity.com")) && path.indexOf("/openid") === 0) {{
+      var openidBtn = document.getElementById("imageLogin") || document.querySelector("input[type='submit'][name='action']");
+      if (openidBtn) {{
+        openidBtn.click();
+        return "OPENID_CLICKED";
+      }}
     }}
 
     // 2. Helper to set React controlled input value
@@ -433,7 +506,7 @@ def build_steam_autofill_js(
         setReactInput(userInput, uVal);
         setReactInput(passInput, pVal);
         window.__steamAutoFilled = true;
-        var submitBtn = document.querySelector("button[type='submit']");
+        var submitBtn = formScope.querySelector("button[type='submit']") || document.querySelector("button[type='submit']");
         if (submitBtn) {{
           setTimeout(function() {{ submitBtn.click(); }}, 250);
         }}

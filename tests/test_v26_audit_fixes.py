@@ -153,7 +153,7 @@ class TestBatch1SecurityAndStorage(unittest.TestCase):
                 req2 = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/update_cost",
                     data=b'{"hashName":"X","unitCost":"not-a-number"}',
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": server.csrf_token},
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx2:
@@ -178,7 +178,7 @@ class TestBatch2PricingAndFees(unittest.TestCase):
         ]
         g = InventoryGroup("Rally Case", "上涨箱", 730, 2, True, "武器箱", ["a1"])
         tiers = [OrderTier(1.31, 5, 5), OrderTier(1.35, 20, 25)]
-        val = SmartPricingEngine(AppConfig()).evaluate_item(g, tiers, 1.25, history)
+        val = SmartPricingEngine(AppConfig()).evaluate_item(g, tiers, 1.25, history, now=now)
         self.assertEqual(val.metrics.regime, "RALLY")
 
     def test_missing_orderbook_blocks_listing_without_fake_ask1(self) -> None:
@@ -388,7 +388,7 @@ class TestReacceptanceRegressions(unittest.TestCase):
                     req_bad = urllib.request.Request(
                         f"http://127.0.0.1:{port}/api/batch_sell",
                         data=raw_data,
-                        headers={"Content-Type": "application/json"},
+                        headers={"Content-Type": "application/json", "X-CSRF-Token": server.csrf_token},
                         method="POST",
                     )
                     with self.assertRaises(urllib.error.HTTPError) as ctx_b:
@@ -399,7 +399,7 @@ class TestReacceptanceRegressions(unittest.TestCase):
                 req_str = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/save_config",
                     data=b'{"remember_login":"false"}',
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": server.csrf_token},
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx_s:

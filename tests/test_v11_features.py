@@ -171,7 +171,7 @@ class TestV11Features(unittest.TestCase):
                 req = urllib.request.Request(
                     f"{base_url}/api/toggle_self_use",
                     data=json.dumps({"hashName": "Kilowatt Case", "excluded": True}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": server.csrf_token},
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=5) as resp2:
@@ -225,6 +225,7 @@ class TestV13LiveApiDiagnosticsAndInventorySwitch(unittest.TestCase):
         cfg.inventory_cache_file = os.path.join(
             tempfile.mkdtemp(prefix="saf_cache_"), "inventory_cache.json"
         )
+        cfg.listed_assets_file = os.path.join(os.path.dirname(cfg.inventory_cache_file), "listed_assets.json")
         backend = gui_mod.AppleDesktopBackend(cfg)
         self.assertEqual(backend.data_source, "empty")
         self.assertEqual(backend.get_state_payload()["items"], [])
@@ -253,6 +254,7 @@ class TestV13LiveApiDiagnosticsAndInventorySwitch(unittest.TestCase):
         cfg.inventory_cache_file = os.path.join(
             tempfile.mkdtemp(prefix="saf_cache_"), "inventory_cache.json"
         )
+        cfg.listed_assets_file = os.path.join(os.path.dirname(cfg.inventory_cache_file), "listed_assets.json")
         backend = gui_mod.AppleDesktopBackend(cfg)
         fake_group = InventoryGroup(
             market_hash_name="Gallery Case",

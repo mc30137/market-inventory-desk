@@ -151,6 +151,14 @@ class TestV20DeadlineAndPatrol(unittest.TestCase):
                 mock_sell.assert_called_once()
                 self.assertLess(rep["actions"][0]["newBuyerCny"], 8.00)
 
+                # A tighter floor must stop the undercut, never raise its price.
+                cfg.min_price_cny = 8.00
+                mock_sell.reset_mock()
+                rep = backend.run_deadline_and_pump_patrol(relist_after_cancel=True, now=now)
+                self.assertEqual(rep["cancelled"], 1)
+                self.assertEqual(rep["repriced"], 0)
+                mock_sell.assert_not_called()
+
     def test_state_payload_exposes_deadline_matrix_and_forecast(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = AppConfig(
@@ -275,7 +283,7 @@ class TestV20Regressions(unittest.TestCase):
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/run_patrol",
                     data=b'{"relist_after_cancel": true}',
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": server.csrf_token},
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=5) as resp:

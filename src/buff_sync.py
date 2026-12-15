@@ -363,10 +363,29 @@ class BuffOrderSyncClient:
             with opener.open(req2, timeout=20) as _resp2:
                 pass
 
+            now_ts = time.time()
+            best_buff_session = ""
+            best_is_exact = False
             for ck in self.cookie_jar:
-                if "buff.163.com" in ck.domain and ck.name == "session" and ck.value:
-                    self.buff_session = ck.value
-                    return True, "已通过 Steam OpenID 免密换取 BUFF 长效会话"
+                ck_domain = str(getattr(ck, "domain", "") or "").strip().lower().lstrip(".")
+                if not (ck_domain == "buff.163.com" or ck_domain.endswith(".buff.163.com")):
+                    continue
+                if ck.name != "session" or not ck.value:
+                    continue
+                ck_exp = getattr(ck, "expires", None)
+                if ck_exp is not None:
+                    try:
+                        if float(ck_exp) > 0 and float(ck_exp) < now_ts:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                is_exact = ck_domain == "buff.163.com"
+                if not best_buff_session or (is_exact and not best_is_exact):
+                    best_buff_session = ck.value
+                    best_is_exact = is_exact
+            if best_buff_session:
+                self.buff_session = best_buff_session
+                return True, "已通过 Steam OpenID 免密换取 BUFF 长效会话"
 
             return False, "Steam OpenID 重定向完成但未获取到 BUFF session（可能需首次手机短信绑定）"
         except Exception as e:

@@ -324,7 +324,7 @@ class TestBackendBatchApi(TempLedgerMixin, unittest.TestCase):
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/batch_sell",
                 data=json.dumps({"async_mode": False}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-CSRF-Token": server.csrf_token},
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=5) as resp:

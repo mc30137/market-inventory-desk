@@ -93,7 +93,7 @@ class TestAppleWindowLaunch(unittest.TestCase):
             req_hb = urllib.request.Request(
                 f"{base_url}/api/heartbeat",
                 data=b"{}",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-CSRF-Token": server.csrf_token},
                 method="POST",
             )
             with urllib.request.urlopen(req_hb, timeout=3) as resp_hb:
@@ -104,7 +104,7 @@ class TestAppleWindowLaunch(unittest.TestCase):
             req_close = urllib.request.Request(
                 f"{base_url}/api/window_closed",
                 data=b"{}",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-CSRF-Token": server.csrf_token},
                 method="POST",
             )
             with urllib.request.urlopen(req_close, timeout=3) as _resp_c:

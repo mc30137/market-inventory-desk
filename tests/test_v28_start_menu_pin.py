@@ -344,7 +344,7 @@ class TestBackendAndHttpRoutes(unittest.TestCase):
                     req = urllib.request.Request(
                         base + path,
                         data=b"{}",
-                        headers={"Content-Type": "application/json"},
+                        headers={"Content-Type": "application/json", "X-CSRF-Token": server.csrf_token},
                         method="POST",
                     )
                     with urllib.request.urlopen(req, timeout=5) as resp:

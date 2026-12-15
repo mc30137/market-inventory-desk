@@ -157,7 +157,7 @@ class TestV21MarketExplorerAndChart(unittest.TestCase):
                 req_search = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/market_search",
                     data=json.dumps({"query": "变革"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": server.csrf_token},
                     method="POST",
                 )
                 with urllib.request.urlopen(req_search, timeout=3) as resp:
@@ -177,7 +177,7 @@ class TestV21MarketExplorerAndChart(unittest.TestCase):
                             "unitBuyCost": 2.45,
                         }
                     ).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": server.csrf_token},
                     method="POST",
                 )
                 with urllib.request.urlopen(req_inspect, timeout=3) as resp:
