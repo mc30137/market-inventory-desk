@@ -1914,7 +1914,7 @@
           ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#FF9500] text-white" title="来源于 contextid=16 的受到交易保护库存">🛡️ 受保护</span>`
           : "";
         const dlTag = item.deadlineDate
-          ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold ${item.deadlineMissedByCooldown ? "bg-[#FF3B30] text-white" : "bg-[#AF52DE]/15 text-[#8944AB]"}" title="${item.deadlineReason || ""}">📅 ${item.deadlineDate.slice(5)}${item.deadlineMissedByCooldown ? " 晚于截止" : ""}</span>`
+          ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold ${item.deadlineMissedByCooldown ? "bg-[#FF3B30] text-white" : "bg-[#AF52DE]/15 text-[#8944AB]"}" title="${escapeHtml(item.deadlineReason || "")}">📅 ${escapeHtml(String(item.deadlineDate || "").slice(5))}${item.deadlineMissedByCooldown ? " 晚于截止" : ""}</span>`
           : "";
         const marketWatchTag = item.isMarketWatch
           ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#007AFF]/15 text-[#0051D5]">🌐 市场看盘</span>`
@@ -3476,10 +3476,15 @@
 
       // Patrol Toggle
       document.getElementById("btnPatrolToggle").addEventListener("click", () => {
+        const prevVal = state.patrolEnabled;
         state.patrolEnabled = !state.patrolEnabled;
         syncStrategyControlsUI();
-        persistConfigPatch({patrol_enabled: state.patrolEnabled});
-        showToast(
+        persistConfigPatch(
+          {patrol_enabled: state.patrolEnabled},
+          () => {
+            state.patrolEnabled = prevVal;
+            syncStrategyControlsUI();
+          },
           state.patrolEnabled
             ? "🛡 已开启每 15 分钟在售挂单防卖飞巡检"
             : "已暂停后台在售挂单巡检"

@@ -232,6 +232,64 @@ class TestWave2CdpAndSessionGuards(unittest.TestCase):
                 self.assertTrue(backend.try_sync_cookies_from_cdp(force_extract=True))
                 self.assertEqual(backend.config.steam_login_secure, "76561198000000002||tokB2")
 
+    def test_p08_clear_account_runtime_state_resets_dicts_and_valuations(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AppConfig()
+            cfg.config_file = os.path.join(tmpdir, "config.json")
+            cfg.exclusion_file = os.path.join(tmpdir, "excluded.json")
+            cfg.inventory_cache_file = os.path.join(tmpdir, "inv_cache.json")
+            cfg.purchase_ledger_file = os.path.join(tmpdir, "ledger.json")
+            cfg.listed_assets_file = os.path.join(tmpdir, "listed_assets.json")
+            cfg.listed_ledger_file = os.path.join(tmpdir, "listed.json")
+            cfg.steam_id = "76561198000000001"
+            cfg.steam_login_secure = "76561198000000001||tokA"
+            cfg.remember_login = True
+            backend = apple_server.AppleDesktopBackend(cfg)
+
+            def seed_stale_account_state():
+                backend.market_watch_valuations = {"stale_watch": object()}
+                backend.my_listing_valuations = {"stale_listing": object()}
+                backend._last_real_inventory_synced_at = 1700000000.0
+
+            # Explicit logout must reset dict caches and expose an empty payload.
+            seed_stale_account_state()
+            ok, _msg = backend.clear_login_session()
+            self.assertTrue(ok)
+            self.assertIsInstance(backend.market_watch_valuations, dict)
+            self.assertEqual(backend.market_watch_valuations, {})
+            self.assertEqual(backend.my_listing_valuations, {})
+            self.assertEqual(backend._last_real_inventory_synced_at, 0.0)
+            payload = backend.get_state_payload()
+            self.assertEqual(payload["items"], [])
+
+            # Account switch must apply the same reset before the new account loads.
+            cfg.steam_id = "76561198000000001"
+            cfg.steam_login_secure = "76561198000000001||tokA"
+            seed_stale_account_state()
+            foreign_cookies = {
+                "steam_id": "76561198000000002",
+                "steam_login_secure": "76561198000000002||tokB",
+                "session_id": "sessB",
+                "buff_session": "",
+                "buff_device_id": "",
+                "has_steam_refresh": "",
+            }
+            with mock.patch("src.apple_server.extract_cookies_from_cdp", return_value=foreign_cookies):
+                self.assertTrue(
+                    backend.try_sync_cookies_from_cdp(
+                        allow_refresh=False,
+                        allow_account_switch=True,
+                        force_extract=True,
+                    )
+                )
+            self.assertEqual(backend.config.steam_id, "76561198000000002")
+            self.assertIsInstance(backend.market_watch_valuations, dict)
+            self.assertEqual(backend.market_watch_valuations, {})
+            self.assertEqual(backend.my_listing_valuations, {})
+            self.assertEqual(backend._last_real_inventory_synced_at, 0.0)
+            payload2 = backend.get_state_payload()
+            self.assertEqual(payload2["items"], [])
+
     def test_p118_watchdog_sleep_resume_grace(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg = AppConfig()
@@ -284,6 +342,9 @@ class TestWave2FrontendStaticContracts(unittest.TestCase):
         self.assertIn("escapeHtml(entry.hashName)", html)
         self.assertIn("escapeHtml(item.haltReason)", html)
         self.assertIn("escapeHtml(suffix)", html)
+        # P0-6 dlTag: deadlineReason and deadlineDate must both be escaped before entering innerHTML
+        self.assertIn('title="${escapeHtml(item.deadlineReason || "")}"', html)
+        self.assertIn('escapeHtml(String(item.deadlineDate || "").slice(5))', html)
 
         # P0-7
         self.assertNotIn("(i + 1) * 12", html)
@@ -293,6 +354,14 @@ class TestWave2FrontendStaticContracts(unittest.TestCase):
         # P1-13
         self.assertIn("function postJson(", html)
         self.assertIn("if (window.__safDesktopBridge) return;", html)
+        # P1-13 btnPatrolToggle must roll back on persist failure instead of optimistic toast
+        patrol_idx = html.index('document.getElementById("btnPatrolToggle")')
+        patrol_snippet = html[patrol_idx:patrol_idx + 700]
+        self.assertIn("const prevVal = state.patrolEnabled;", patrol_snippet)
+        self.assertIn("persistConfigPatch(", patrol_snippet)
+        self.assertIn("state.patrolEnabled = prevVal;", patrol_snippet)
+        self.assertIn("syncStrategyControlsUI();", patrol_snippet)
+        self.assertNotIn("persistConfigPatch({patrol_enabled: state.patrolEnabled});", html)
 
         # P1-14
         self.assertIn("Number.isFinite(p.price) && p.price > 0", html)

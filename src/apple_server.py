@@ -3918,8 +3918,9 @@ class AppleDesktopBackend:
         with self._valuations_lock:
             self._tier2_generation = getattr(self, "_tier2_generation", 0) + 1
             self.valuations = []
-            self.market_watch_valuations = []
-            self.active_market_listings = []
+            self.market_watch_valuations = {}
+            self.my_listing_valuations = {}
+            self._last_real_inventory_synced_at = 0.0
             self.data_source = "empty"
             self.last_sync_message = "账号已切换或已登出，等待拉取新账号库存"
             self.last_diff = {}
@@ -3927,6 +3928,9 @@ class AppleDesktopBackend:
             self.session_expired = False
             self.protected_context_error = ""
             self._settings_revision += 1
+        with self._active_listings_lock:
+            self.active_market_listings = []
+            self._active_listings_revision += 1
         self._set_listing_sync_state(
             state="idle",
             inProgress=False,
