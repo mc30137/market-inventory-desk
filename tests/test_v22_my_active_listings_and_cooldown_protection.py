@@ -11,6 +11,7 @@ Unit tests for v2.2:
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import tempfile
@@ -20,6 +21,7 @@ import urllib.request
 from unittest import mock
 
 from src.apple_server import AppleDesktopBackend, create_apple_http_server
+from src.listing_patrol_mixin import ActiveListing
 from src.models import AppConfig, InventoryGroup, OrderTier, SellResult
 from src.steam_client import SteamClient
 
@@ -288,6 +290,145 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
         self.assertEqual(item["hashName"], "Kilowatt Case")
         self.assertAlmostEqual(item["ask1"], 7.50, places=2)
         self.assertAlmostEqual(item["bid1"], 7.35, places=2)
+
+    def test_reprice_requires_confirmation_returns_mobile_confirm_prompt(self) -> None:
+        backend = AppleDesktopBackend(self.cfg)
+        backend.active_market_listings = [
+            ActiveListing(
+                listing_id="88002",
+                asset_id="99002",
+                market_hash_name="Kilowatt Case",
+                buyer_pays_cny=8.63,
+                listed_at=dt.datetime.utcnow(),
+                market_name_cn="千瓦武器箱",
+                seller_receives_cny=7.51,
+                status="listed",
+                app_id=730,
+            )
+        ]
+        with mock.patch.object(
+            backend.client, "cancel_market_listing", return_value=(True, "ok")
+        ), mock.patch.object(
+            backend.client,
+            "sell_item_structured",
+            return_value=SellResult(
+                asset_id="99002",
+                market_hash_name="Kilowatt Case",
+                success=True,
+                requires_confirmation=True,
+                message="待手机 Steam App 确认",
+                seller_cents=653,
+                buyer_cny=7.50,
+            ),
+        ):
+            rep = backend.reprice_or_cancel_my_listings(
+                hash_name="Kilowatt Case",
+                listing_ids=["88002"],
+                action="reprice_custom",
+                target_buyer_cny=7.50,
+            )
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["cancelled"], 1)
+        self.assertEqual(rep["repriced"], 1)
+        self.assertEqual(rep["pendingConfirmation"], 1)
+        self.assertTrue(rep["requiresConfirmation"])
+        self.assertEqual(backend.listed_ledger.get_status("99002"), "pending_confirmation")
+        self.assertIn("重挂操作成功", rep["message"])
+        self.assertIn("待手机 Steam App 确认", rep["message"])
+
+    def test_reprice_without_confirmation_sets_requires_confirmation_false(self) -> None:
+        backend = AppleDesktopBackend(self.cfg)
+        backend.active_market_listings = [
+            ActiveListing(
+                listing_id="88003",
+                asset_id="99003",
+                market_hash_name="Kilowatt Case",
+                buyer_pays_cny=8.63,
+                listed_at=dt.datetime.utcnow(),
+                market_name_cn="千瓦武器箱",
+                seller_receives_cny=7.51,
+                status="listed",
+                app_id=730,
+            )
+        ]
+        with mock.patch.object(
+            backend.client, "cancel_market_listing", return_value=(True, "ok")
+        ), mock.patch.object(
+            backend.client,
+            "sell_item_structured",
+            return_value=SellResult(
+                asset_id="99003",
+                market_hash_name="Kilowatt Case",
+                success=True,
+                requires_confirmation=False,
+                message="已上架",
+                seller_cents=653,
+                buyer_cny=7.50,
+            ),
+        ):
+            rep = backend.reprice_or_cancel_my_listings(
+                hash_name="Kilowatt Case",
+                listing_ids=["88003"],
+                action="reprice_custom",
+                target_buyer_cny=7.50,
+            )
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["pendingConfirmation"], 0)
+        self.assertFalse(rep["requiresConfirmation"])
+        self.assertNotIn("待手机", rep["message"])
+
+    def test_patrol_relist_requires_confirmation_and_ui_banner_markers(self) -> None:
+        backend = AppleDesktopBackend(self.cfg)
+        old_listing = ActiveListing(
+            listing_id="88004",
+            asset_id="99004",
+            market_hash_name="Kilowatt Case",
+            buyer_pays_cny=9.00,
+            listed_at=dt.datetime.utcnow() - dt.timedelta(days=10),
+            market_name_cn="千瓦武器箱",
+            seller_receives_cny=7.83,
+            status="listed",
+            market_low_cny=7.50,
+            app_id=730,
+        )
+        with mock.patch.object(
+            backend.client, "fetch_my_active_listings", return_value=[old_listing]
+        ), mock.patch.object(
+            backend.client, "cancel_market_listing", return_value=(True, "ok")
+        ), mock.patch.object(
+            backend.client,
+            "sell_item_structured",
+            return_value=SellResult(
+                asset_id="99004",
+                market_hash_name="Kilowatt Case",
+                success=True,
+                requires_confirmation=True,
+                message="待手机 Steam App 确认",
+                seller_cents=652,
+                buyer_cny=7.49,
+            ),
+        ):
+            report = backend.run_deadline_and_pump_patrol(relist_after_cancel=True)
+
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["cancelled"], 1)
+        self.assertEqual(report["repriced"], 1)
+        self.assertEqual(report["pendingConfirmation"], 1)
+        self.assertTrue(report["requiresConfirmation"])
+        self.assertIn("待手机 Steam App 确认", report["message"])
+        self.assertTrue(report["actions"][0]["requiresConfirmation"])
+        self.assertIn("待手机 Steam App 确认", report["actions"][0]["message"])
+
+        ui_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "ui",
+            "apple_stocks_ui.html",
+        )
+        with open(ui_path, "r", encoding="utf-8") as f:
+            ui_html = f.read()
+        self.assertIn("myRepriceNoticeBanner", ui_html)
+        self.assertIn("requiresConfirmation", ui_html)
+        self.assertIn("重挂操作成功，待手机 Steam App 确认", ui_html)
 
 
 if __name__ == "__main__":

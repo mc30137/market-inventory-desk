@@ -24,10 +24,13 @@ import os
 import tempfile
 import time
 import unittest
+import urllib.error
+import http.client
 from typing import Any, List
 from unittest import mock
 
 from src.apple_server import AppleDesktopBackend
+from src.storage import PersistenceManager
 from src.listing_patrol_mixin import ActiveListing
 from src.models import (
     AppConfig,
@@ -89,6 +92,181 @@ class TestV25StartupAnd429Optimization(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp_dir.cleanup()
 
+    def test_steam_proxy_selection_and_persistence(self):
+        backend = AppleDesktopBackend(self.cfg)
+        target = "https://steamcommunity.com/market/"
+        with mock.patch("urllib.request.getproxies", return_value={"https": "http://127.0.0.1:7897"}), \
+                mock.patch("urllib.request.proxy_bypass", return_value=False), \
+                mock.patch.object(http.client.HTTPSConnection, "connect", autospec=True,
+                                  side_effect=RuntimeError("offline")) as connect:
+            for payload, expected in [
+                ({}, ("steamcommunity.com", 443)),
+                ({"steam_direct": False}, ("127.0.0.1", 7897)),
+                ({"steam_direct": True}, ("steamcommunity.com", 443)),
+                ({"steam_direct": False, "proxy_url": "http://127.0.0.1:7890"}, ("127.0.0.1", 7890)),
+                ({"proxy_url": ""}, ("127.0.0.1", 7897)),
+            ]:
+                backend.save_config_dict(payload)
+                saved = PersistenceManager.load_config(self.cfg.config_file)
+                self.assertEqual(saved.steam_direct, self.cfg.steam_direct)
+                with self.assertRaisesRegex(RuntimeError, "offline"):
+                    backend.client._build_opener().open(target)
+                conn = connect.call_args.args[0]
+                self.assertEqual((conn.host, conn.port), expected)
+        with self.assertRaises(ValueError):
+            backend.save_config_dict({"steam_direct": "false"})
+
+    def test_uu_fallback_only_for_community_read_connect_failure(self):
+        import ssl
+        import urllib.request
+        from src.steam_client import SteamClient
+        client = SteamClient(self.cfg)
+        target = "https://steamcommunity.com/market/"
+        with mock.patch("urllib.request.getproxies", return_value={"https": "http://127.0.0.1:7897"}), \
+                mock.patch("urllib.request.proxy_bypass", return_value=False), \
+                mock.patch.object(http.client.HTTPSConnection, "connect", autospec=True) as conn:
+            conn.side_effect = [ConnectionResetError(), RuntimeError("offline"), RuntimeError("offline")]
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "offline"):
+                    client._build_opener().open(target)
+            self.assertEqual([c.args[0].host for c in conn.call_args_list],
+                             ["steamcommunity.com", "127.0.0.1", "127.0.0.1"])
+            self.assertIn("7897", client.steam_route_label())
+            for url, data, error, allow in [
+                (target, b"post", ConnectionResetError(), True),
+                (target, None, ssl.SSLCertVerificationError(), True),
+                (target, None, ConnectionResetError(), False),
+                ("https://example.org/", None, ConnectionResetError(), True),
+            ]:
+                conn.reset_mock()
+                conn.side_effect = error
+                client._system_read_until = 0
+                self.cfg.steam_proxy_fallback = allow
+                with self.assertRaises(urllib.error.URLError):
+                    client._build_opener().open(urllib.request.Request(url, data=data))
+                self.assertEqual(conn.call_count, 1)
+                self.assertEqual(client._system_read_until, 0)
+
+    def test_uu_fallback_reuses_proven_proxy_for_post_without_replay(self):
+        import urllib.request
+        from src.steam_client import SteamClient
+
+        client = SteamClient(self.cfg)
+        target = "https://steamcommunity.com/market/removelisting/123"
+        with mock.patch("urllib.request.getproxies", return_value={"https": "http://127.0.0.1:7897"}), \
+                mock.patch("urllib.request.proxy_bypass", return_value=False), \
+                mock.patch.object(http.client.HTTPSConnection, "connect", autospec=True) as conn:
+            # 1. GET direct fails -> switches to system proxy; _system_read_until > 0
+            conn.side_effect = [ConnectionResetError(), RuntimeError("proxy_hit")]
+            with self.assertRaisesRegex(RuntimeError, "proxy_hit"):
+                client._build_opener().open("https://steamcommunity.com/market/")
+            self.assertGreater(client._system_read_until, 0)
+            self.assertEqual([c.args[0].host for c in conn.call_args_list], ["steamcommunity.com", "127.0.0.1"])
+
+            # 2. POST reuses proven proxy in 1 call (zero direct attempt, zero replay)
+            conn.reset_mock()
+            conn.side_effect = RuntimeError("proxy_post_hit")
+            with self.assertRaisesRegex(RuntimeError, "proxy_post_hit"):
+                client._build_opener().open(urllib.request.Request(target, data=b"sessionid=1"))
+            self.assertEqual([c.args[0].host for c in conn.call_args_list], ["127.0.0.1"])
+
+            # 3. Even after _system_read_until expires, POST still uses proven proxy (> 0)
+            client._system_read_until = time.monotonic() - 1.0
+            conn.reset_mock()
+            conn.side_effect = RuntimeError("proxy_post_hit2")
+            with self.assertRaisesRegex(RuntimeError, "proxy_post_hit2"):
+                client._build_opener().open(urllib.request.Request(target, data=b"sessionid=1"))
+            self.assertEqual([c.args[0].host for c in conn.call_args_list], ["127.0.0.1"])
+
+            # 4. When a subsequent GET succeeds directly, _system_read_until resets to 0.0 and POST returns to direct
+            fake_resp = mock.Mock(code=200, status=200, msg="OK")
+            with mock.patch.object(urllib.request.HTTPSHandler, "do_open", return_value=fake_resp):
+                client._build_opener().open("https://steamcommunity.com/market/")
+            self.assertEqual(client._system_read_until, 0.0)
+            conn.reset_mock()
+            conn.side_effect = RuntimeError("direct_post")
+            with self.assertRaisesRegex(RuntimeError, "direct_post"):
+                client._build_opener().open(urllib.request.Request(target, data=b"sessionid=1"))
+            self.assertEqual([c.args[0].host for c in conn.call_args_list], ["steamcommunity.com"])
+
+    def test_reprice_cancel_failure_surfaces_error_instead_of_green_zero(self):
+        backend = AppleDesktopBackend(self.cfg)
+        backend.active_market_listings = [
+            ActiveListing(
+                listing_id="L1",
+                asset_id="A1",
+                market_hash_name="2020 RMR Contenders",
+                buyer_pays_cny=1.99,
+                seller_receives_cny=1.74,
+                status="listed",
+                app_id=730,
+            )
+        ]
+        with mock.patch.object(
+            backend.client,
+            "cancel_market_listing",
+            return_value=(False, "撤单失败 (L1): 网络错误: WinError 10054"),
+        ), mock.patch.object(backend, "_ensure_wallet_fee_synced"):
+            rep = backend.reprice_or_cancel_my_listings(
+                hash_name="2020 RMR Contenders",
+                listing_ids=["L1"],
+                action="reprice_to_ask1",
+                target_buyer_cny=1.81,
+            )
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["cancelled"], 0)
+        self.assertEqual(rep["repriced"], 0)
+        self.assertNotIn("✅", rep["message"])
+        self.assertIn("WinError 10054", rep["message"])
+        self.assertTrue(rep["errors"])
+
+    def test_errno2_get_retries_once_without_false_429(self):
+        backend = AppleDesktopBackend(self.cfg)
+        opener = mock.Mock()
+        opener.open.side_effect = urllib.error.URLError(FileNotFoundError(2, "No such file or directory"))
+        with mock.patch.object(backend.client, "_build_opener", return_value=opener), \
+                mock.patch("time.sleep"), mock.patch.object(backend.client, "_throttle"):
+            rep = backend.sync_my_active_listings()
+        self.assertEqual(opener.open.call_count, 2)
+        self.assertFalse(rep["rateLimited"])
+        self.assertFalse(rep["ok"])
+        self.assertIn("Errno 2", rep["message"])
+        self.assertEqual(backend.client.listings_breaker_remaining_sec(), 0)
+        self.assertFalse(backend.client.last_listings_fetch_complete)
+
+    def test_network_failure_with_snapshot_is_visible_and_does_not_fetch_metrics(self):
+        backend = AppleDesktopBackend(self.cfg)
+        backend.active_market_listings = [ActiveListing(
+            listing_id="10", asset_id="20", market_hash_name="Case", buyer_pays_cny=3.0
+        )]
+        for cause in ("网络错误: timed out", "超过最大重试次数", "网络错误: [Errno 429]"):
+            with mock.patch.object(backend.client, "request_json", side_effect=RuntimeError(cause)) as req, \
+                    mock.patch.object(backend, "_rebuild_my_listing_valuations_from_sources") as rebuild:
+                rep = backend.sync_my_active_listings()
+            self.assertEqual(req.call_count, 1)
+            rebuild.assert_called_once_with(fetch_market_metrics=False)
+            self.assertFalse(rep["rateLimited"])
+            self.assertEqual(rep["totalListings"], 1)
+            self.assertTrue(backend.listing_sync_state["usingCachedSnapshot"])
+            self.assertEqual(backend.listing_sync_state["state"], "error")
+            self.assertIn(cause, rep["message"])
+
+    def test_refresh_and_proxy_change_preserve_real_429(self):
+        backend = AppleDesktopBackend(self.cfg)
+        with mock.patch.object(backend.client, "request_json", side_effect=RuntimeError("HTTP 429")) as req, \
+                mock.patch.object(backend.client, "request_text", side_effect=RuntimeError("HTTP 429")) as req_txt:
+            self.assertTrue(backend.sync_my_active_listings()["rateLimited"])
+            backend.save_config_dict({"steam_direct": True})
+            self.assertTrue(backend.sync_my_active_listings(force_probe=True)["rateLimited"])
+            self.assertEqual(req.call_count, 1)
+            self.assertEqual(req_txt.call_count, 1)
+
+    def test_duplicate_sync_uses_existing_work(self):
+        backend = AppleDesktopBackend(self.cfg)
+        with backend._listing_request_lock, mock.patch.object(backend.client, "request_json") as req:
+            self.assertTrue(backend.sync_my_active_listings()["inProgress"])
+            req.assert_not_called()
+
     def test_1_cache_hit_cold_start_fast_and_no_fake_fetching_market(self) -> None:
         """Acceptance #1: 23/23 cached items reach READY fast with no false progress."""
         backend = AppleDesktopBackend(self.cfg)
@@ -130,13 +308,16 @@ class TestV25StartupAnd429Optimization(unittest.TestCase):
 
         with mock.patch.object(
             backend.client, "request_json", side_effect=fake_request_json
-        ):
+        ), mock.patch.object(
+            backend.client, "request_text", side_effect=RuntimeError("HTTP 429 (activelistings)")
+        ) as req_txt:
             with self.assertRaises(RuntimeError) as ctx:
                 backend.client.fetch_my_active_listings()
             self.assertIn("429", str(ctx.exception))
 
-            # Exactly one attempt; must not hit /market/mylistings/render/ (404).
+            # Exactly one attempt per channel; must not hit /market/mylistings/render/ (404).
             self.assertEqual(len(called_urls), 1)
+            self.assertEqual(req_txt.call_count, 1)
             self.assertIn("QueryMyListings", called_urls[0])
             self.assertEqual(called_kwargs[0].get("max_retries_override"), 1)
             self.assertEqual(called_kwargs[0].get("timeout_override"), 5.5)
@@ -147,6 +328,7 @@ class TestV25StartupAnd429Optimization(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 backend.client.fetch_my_active_listings()
             self.assertEqual(len(called_urls), 1)
+            self.assertEqual(req_txt.call_count, 1)
 
     def test_4_and_scheme_c_cached_listings_survive_429(self) -> None:
         """Acceptance #4 & Scheme C: cached listings restore and survive a 429."""

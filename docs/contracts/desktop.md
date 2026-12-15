@@ -1,0 +1,28 @@
+# 桌面入口、生命周期与开始屏幕
+
+[项目规则](../../AGENTS.md) · [任务与回归索引](../../PROJECT_INDEX.md)
+
+## 第 4 条　主入口 Facade 行数与 Re-export 守卫
+
+`tests/test_module_architecture.py`
+
+- `steam_autolister_gui.py` 行数必须严格 **< 400 行**（当前 353 行），业务逻辑一律放 `src/*.py`。
+- 必须保持 10 个核心符号的恒等 re-export：`AppConfig`, `SteamFeeCalculator`, `SmartPricingEngine`, `PersistenceManager`, `ListedAssetLedger`, `SteamClient`, `BuffOrderSyncClient`, `ListingPatrolMixin`, `AppleDesktopBackend`, `SteamAutoListerApp`。
+- `AGENTS.md`、`README.md`、`.gitignore`、`docs/CURRENT_STATUS.md` 四个根目录/文档文件必须存在。
+
+## 第 5 条　Windows 端口隔离与窗口看门狗
+
+`src/apple_server.py`
+
+- 绑定 `DEFAULT_APPLE_PORT (28473)` 前必须 TCP 探活，防 Windows `SO_REUSEADDR` 劫持僵尸实例端口。
+- `launch_apple_webview_window` 在 `proc.wait()` 后必须进入 `wait_for_window_lifecycle()` 看门狗循环，防止 `msedge.exe` 启动器秒退误杀本地 HTTP 服务。
+- 运行时严禁注入演示库存（`AppleDesktopBackend` 默认 `valuations=[]`, `data_source="empty"`）；`build_demo_valuations()` 仅用于 `--headless-self-test` 和单测。
+
+## 第 12 条　开始屏幕固定零副作用
+
+`src/start_menu.py`
+
+ - 快捷方式只允许写入**当前用户** `%APPDATA%\Microsoft\Windows\Start Menu\Programs`，严禁写 `ProgramData` 全局目录、严禁提权、严禁触碰注册表。
+ - `unpin_launch_icon()` **只移除开始屏幕图钉，绝不删除 `.lnk` 文件**（`test_v28_start_menu_pin.py` 强制断言文件仍存在）。
+ - 所有 COM 调用必须走独立 `powershell.exe -EncodedCommand` 子进程并带硬超时（创建 25s / 枚举 20s / 动词 15s）；**严禁**在主进程内同步调用 shell 动词（已知部分 Win11 版本 `DoIt()` 会永久阻塞）。
+ - `classify_start_verb()` 必须只认「开始 / Start」相关动词，**「固定到任务栏 / Pin to Taskbar」必须返回空**；固定状态一律以「重新枚举动词是否出现 unpin 动词」为准，不得凭 `DoIt()` 返回就宣称成功。

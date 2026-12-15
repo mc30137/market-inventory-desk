@@ -1,10 +1,10 @@
-# Steam AutoFlip (v2.7 ListingStateSafety)
+# Steam AutoFlip
 
 面向 CS2 箱子、胶囊与贴纸（同质化商品 `commodity == 1`）的 Steam 倒余额智能定价与批量上架桌面工具。
 
-- **多 Agent 协作开发请先阅读**：`AGENTS.md`（唯一事实来源 SSOT）
-- **当前版本状态与待办清单**：`docs/CURRENT_STATUS.md`
-- **记忆文件更新与归档规则**：`docs/MEMORY_PROTOCOL.md`
+- [项目规则与验收](AGENTS.md) · [任务与源码索引](PROJECT_INDEX.md)
+- [当前工作与换窗交接](NOW.md) · [近三版发布记录](docs/CURRENT_STATUS.md)
+- [记忆维护协议](docs/MEMORY_PROTOCOL.md) · [定期蒸馏流程](docs/DISTILLATION_SOP.md)
 
 ## 核心特性
 
@@ -47,6 +47,3 @@ python steam_autolister_gui.py --pin-to-start
 :: 一键编译 dist\SteamAutoLister.exe
 build_exe.bat
 ```
-
-> 详细验收命令、任务路由与不可破坏的硬约束见 `AGENTS.md`；版本逐版改动见 `docs/CURRENT_STATUS.md`，历史交接文档见 `docs/archive/`。
-
