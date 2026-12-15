@@ -1876,12 +1876,26 @@ class SteamClient(ListingPatrolMixin):
                 result.message = f"Steam 返回结构异常 (HTTP {status})"
             return result
 
-        raw_ok = data.get("success")
-        is_ok = (200 <= status < 300) and (
-            raw_ok is True
-            or raw_ok == 1
-            or str(raw_ok).strip().lower() in ("true", "1")
-        )
+        if 200 <= status < 300:
+            if "success" not in data:
+                result.outcome_unknown = True
+                result.message = (
+                    f"Steam 返回 2xx 缺少 success 字段 (HTTP {status})，上架结果未知，已锁定待核对"
+                )
+                return result
+            raw_ok = data.get("success")
+            if raw_ok is True or raw_ok == 1 or str(raw_ok).strip().lower() in ("true", "1"):
+                is_ok = True
+            elif raw_ok is False or raw_ok == 0 or str(raw_ok).strip().lower() in ("false", "0"):
+                is_ok = False
+            else:
+                result.outcome_unknown = True
+                result.message = (
+                    f"Steam 返回 2xx 无法识别的 success 值 ({raw_ok!r})，上架结果未知，已锁定待核对"
+                )
+                return result
+        else:
+            is_ok = False
         result.success = is_ok
         result.requires_confirmation = bool(
             data.get("requires_confirmation")

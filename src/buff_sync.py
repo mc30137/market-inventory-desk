@@ -107,8 +107,14 @@ class PurchaseLedger:
                 except (TypeError, ValueError):
                     continue
 
-    def save(self) -> None:
+    def save(self, *, force: bool = False) -> None:
         with self._lock:
+            if self.load_corrupted and not force:
+                msg = (
+                    f"买单台账文件加载损坏，已拒绝静默覆写原文件"
+                    f"（备份：{self.corrupt_backup_path or self.ledger_path}）"
+                )
+                raise RuntimeError(msg)
             payload = {
                 "updated_at": int(time.time()),
                 "orders": {k: asdict(v) for k, v in self.orders.items()},

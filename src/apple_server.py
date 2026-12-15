@@ -11,6 +11,7 @@ zombie port isolation).
 from __future__ import annotations
 
 import hashlib
+import http.cookiejar
 import http.server
 import json
 import math
@@ -575,12 +576,25 @@ DESKTOP_BRIDGE_JS = r"""
       });
     }
 
-    var btnClearLogin = document.getElementById("btnClearLoginSession");
+        var btnClearLogin = document.getElementById("btnClearLoginSession");
     if (btnClearLogin) {
       btnClearLogin.addEventListener("click", function() {
         if (!window.confirm("确定清除已保存的 Steam 登录状态？下次启动需要重新登录。")) return;
         bridgePostJson("/api/clear_login_session", {})
           .then(function(res) {
+            ["inputSmartCookiePaste", "cfgSteamLoginSecure", "cfgSessionId", "cfgBuffSession", "inputSteamPassword", "inputSteamGuardCode"].forEach(function(id) {
+              var el = document.getElementById(id);
+              if (el) el.value = "";
+            });
+            var chkRem = document.getElementById("chkRememberLogin");
+            if (chkRem) chkRem.checked = false;
+            var recBanner = document.getElementById("steamRecognizeBanner");
+            var recTxt = document.getElementById("steamRecText");
+            if (recBanner && recTxt) {
+              recBanner.className = "p-3 rounded-xl bg-[#F5F5F7] border border-black/[0.05] flex items-center justify-between";
+              recTxt.className = "font-medium text-[#86868B]";
+              recTxt.textContent = "等待识别 SteamID...";
+            }
             if (res && res.state) window.applyBackendStatePayload(res.state);
             if (res && res.message && typeof showToast === "function") showToast(res.message);
           })
@@ -735,11 +749,15 @@ class AppleDesktopBackend:
         self.client = _DesktopSteamClient(config)
         self.engine = SmartPricingEngine(config)
         self.purchase_ledger = PurchaseLedger(config.purchase_ledger_file)
-        self.listed_ledger = ListedAssetLedger(config.listed_assets_file)
+        self.listed_ledger = ListedAssetLedger(
+            config.listed_assets_file, steam_id=str(config.steam_id or "")
+        )
         self.batch_coordinator = BatchSellCoordinator(
             self.client, self.listed_ledger, config
         )
         self.batch_coordinator.on_batch_complete = self._on_batch_sell_complete
+        self.batch_coordinator.account_guard = self._current_account_guard
+        self.batch_coordinator.preflight_item_check = self._preflight_batch_sell_item
         self.buff_client = BuffOrderSyncClient(
             ledger=self.purchase_ledger,
             steam_session_id=config.session_id,
@@ -752,6 +770,11 @@ class AppleDesktopBackend:
         self._active_listings_lock = threading.RLock()
         self._active_listings_revision: int = 0
         self._last_real_inventory_synced_at: float = 0.0
+        self._account_generation: int = 0
+        self._logout_generation: int = 0
+        self._stale_fallback_asset_ids: Set[str] = set()
+        self.exclusion_file_corrupted: bool = False
+        self.exclusion_file_error: str = ""
         self._tier2_generation: int = 0
         self._settings_revision: int = 0
         self.valuations: List[ItemValuation] = []
@@ -1064,10 +1087,11 @@ class AppleDesktopBackend:
         timer.start()
 
     def _current_inventory_asset_ids(self) -> set:
-        """Best-known backpack asset ids for ledger reconciliation."""
+        """Best-known fresh backpack asset ids for ledger reconciliation."""
         ids: set = set()
         with self._valuations_lock:
             vals = list(self.valuations)
+            stale_fallback = set(getattr(self, "_stale_fallback_asset_ids", set()) or set())
         for v in vals:
             g = getattr(v, "group", None)
             if g is None:
@@ -1078,7 +1102,45 @@ class AppleDesktopBackend:
             )
         if not ids:
             ids.update(self.snapshot_cache.get_asset_ids_snapshot())
+        if stale_fallback:
+            ids.difference_update(stale_fallback)
         return ids
+
+    def _current_account_guard(self) -> Tuple[int, str]:
+        with self._valuations_lock:
+            return (int(self._account_generation), str(self.config.steam_id or ""))
+
+    def _preflight_batch_sell_item(
+        self,
+        valuation: ItemValuation,
+        batch: Any,
+        asset_id: str,
+        strategy: str,
+    ) -> Optional[str]:
+        h = valuation.group.market_hash_name
+        aid = str(asset_id)
+        with self._valuations_lock:
+            live_val = next(
+                (v for v in self.valuations if v.group.market_hash_name == h),
+                None,
+            )
+            if live_val is None:
+                return "饰品已不在当前库存中，发单前复核已跳过"
+            if live_val.group.excluded_self_use:
+                return "饰品已切换为自用保留，发单前复核已跳过"
+            if aid not in {str(a) for a in (live_val.group.asset_ids or [])}:
+                return "资产已不在可售背包中，发单前复核已跳过"
+            if getattr(live_val, "quote_is_placeholder", False):
+                return "缺少真实有效盘口，发单前复核已跳过"
+            has_override = bool(
+                live_val.override_buyer_cny and live_val.override_buyer_cny > 0
+            )
+            if (
+                live_val.halted_by_circuit_breaker
+                or live_val.reservation_blocks(strategy)
+            ) and not has_override:
+                return "已触发防卖飞熔断或低于心理底价，发单前复核已跳过"
+        return None
 
     @staticmethod
     def _is_real_listing_id(listing_id: str) -> bool:
@@ -1202,9 +1264,14 @@ class AppleDesktopBackend:
             inspected_cnt += 1
             val = val_by_hash.get(listing.market_hash_name)
             is_pump = bool(val and val.halted_by_circuit_breaker)
+            val_ask1 = (
+                float(val.metrics.ask1_cny)
+                if (val and not getattr(val, "quote_is_placeholder", False) and val.metrics.ask1_cny > 0)
+                else 0.0
+            )
             ask1 = float(
-                val.metrics.ask1_cny
-                if (val and val.metrics.ask1_cny > 0)
+                val_ask1
+                if val_ask1 > 0
                 else (getattr(listing, "market_low_cny", 0.0) or 0.0)
             )
             d_vol = float(val.metrics.daily_volume_7d if val else 0.0)
@@ -1483,6 +1550,8 @@ class AppleDesktopBackend:
         its exact listed price (`buyerCny`), after-tax net (`sellerNetCny`), and status.
         """
         by_hash: Dict[str, List[Dict[str, Any]]] = {}
+        if not str(self.config.steam_id or "").strip():
+            return by_hash
         seen_asset_ids: set = set()
         seen_listing_ids: set = set()
 
@@ -1800,6 +1869,7 @@ class AppleDesktopBackend:
             bid1 = 0.0
             ask1 = 0.0
             price_refreshed = False
+            has_verified_ask1 = False
             if fetch_market_metrics and not self.client.is_market_rate_limited():
                 try:
                     tiers, bid1 = self.client.fetch_orderbook(
@@ -1809,6 +1879,7 @@ class AppleDesktopBackend:
                         ask1 = tiers[0].price_cny
                         if ask1 > 0:
                             price_refreshed = True
+                            has_verified_ask1 = True
                 except Exception:
                     tiers, bid1 = [], 0.0
                 if ask1 <= 0 and not self.client.is_market_rate_limited():
@@ -1821,12 +1892,15 @@ class AppleDesktopBackend:
                         )
                         if ask1 > 0:
                             price_refreshed = True
+                            has_verified_ask1 = True
                     except Exception:
                         ask1 = 0.0
             if ask1 <= 0:
                 if cached_entry and isinstance(cached_entry.get("metrics"), dict):
                     ask1 = float(cached_entry["metrics"].get("ask1_cny") or 0.0)
                     bid1 = float(cached_entry["metrics"].get("bid1_cny") or 0.0)
+                    if ask1 > 0:
+                        has_verified_ask1 = True
                 if ask1 <= 0:
                     entry_mkt_low = next(
                         (
@@ -1836,6 +1910,8 @@ class AppleDesktopBackend:
                         ),
                         0.0,
                     )
+                    if entry_mkt_low > 0:
+                        has_verified_ask1 = True
                     ask1 = float(
                         entry_mkt_low
                         or cat_meta.get("defaultAskCny")
@@ -1886,6 +1962,7 @@ class AppleDesktopBackend:
             val.cost_is_estimated = cost_is_est
             val.effective_cost_cny = grp.unit_buy_cost_cny
             val.history_fetched_at = hist_fetched_at
+            val.quote_is_placeholder = not has_verified_ask1
             self._remember_fresh_history(h, hist, hist_fresh)
             if price_refreshed:
                 try:
@@ -2537,6 +2614,7 @@ class AppleDesktopBackend:
         if self.config.steam_login_secure and self.config.session_id:
             if is_steam_cookie_expired(self.config.steam_login_secure):
                 self.ensure_fresh_steam_session()
+            my_acct_gen, my_sid = self._current_account_guard()
             try:
                 with self._active_listings_lock:
                     listings_rev_before = self._active_listings_revision
@@ -2619,6 +2697,21 @@ class AppleDesktopBackend:
                     # snapshot and the ledger untouched.
                     partial_protected = True
                 else:
+                    cur_acct_gen, cur_sid = self._current_account_guard()
+                    if cur_acct_gen != my_acct_gen or cur_sid != my_sid:
+                        self._set_listing_sync_state(
+                            state="idle",
+                            inProgress=False,
+                            rateLimited=False,
+                            phaseText="账号已切换或登出，已丢弃旧账号挂单快照",
+                            lastError="",
+                        )
+                        return {
+                            "ok": False,
+                            "rateLimited": False,
+                            "totalListings": 0,
+                            "message": "账号已切换或登出，已丢弃旧账号挂单快照",
+                        }
                     with self._active_listings_lock:
                         stale_vs_local_mutation = (
                             self._active_listings_revision != listings_rev_before
@@ -2653,73 +2746,74 @@ class AppleDesktopBackend:
                         except Exception:
                             pass
 
-                    # Update listed_ledger with classified Steam statuses.
-                    active_aids: set = set()
-                    pending_aids: set = set()
-                    on_hold_aids: set = set()
-                    for item in live_listings:
-                        aid = str(item.asset_id or "").strip()
-                        if not aid:
-                            continue
-                        existing_entry = self.listed_ledger.get_entry_copy(aid)
-                        if (
-                            existing_entry is not None
-                            and float(existing_entry.get("updated_at") or 0.0) >= fetch_started_at
-                        ):
-                            continue
-                        s_cents, _, b_yuan = SteamFeeCalculator.buyer_yuan_to_seller(
-                            item.buyer_pays_cny
-                        )
-                        if item.seller_receives_cny > 0:
-                            s_cents = int(round(item.seller_receives_cny * 100))
-                        lid = str(getattr(item, "listing_id", "") or "")
-                        verified_at = time.time()
-                        if item.status == "pending_confirmation":
-                            pending_aids.add(aid)
-                            self.listed_ledger.mark_pending(
-                                aid,
-                                item.market_hash_name,
-                                s_cents,
-                                item.buyer_pays_cny,
-                                "Steam待手机确认",
-                                listing_id=lid,
-                                source="steam_live",
-                                last_verified_at=verified_at,
+                    if not stale_vs_local_mutation:
+                        # Update listed_ledger with classified Steam statuses.
+                        active_aids: set = set()
+                        pending_aids: set = set()
+                        on_hold_aids: set = set()
+                        for item in live_listings:
+                            aid = str(item.asset_id or "").strip()
+                            if not aid:
+                                continue
+                            existing_entry = self.listed_ledger.get_entry_copy(aid)
+                            if (
+                                existing_entry is not None
+                                and float(existing_entry.get("updated_at") or 0.0) >= fetch_started_at
+                            ):
+                                continue
+                            s_cents, _, b_yuan = SteamFeeCalculator.buyer_yuan_to_seller(
+                                item.buyer_pays_cny
                             )
-                        elif item.status == "on_hold":
-                            on_hold_aids.add(aid)
-                            self.listed_ledger.mark_on_hold(
-                                aid,
-                                item.market_hash_name,
-                                s_cents,
-                                item.buyer_pays_cny,
-                                f"Steam暂挂中 (#{lid})" if lid else "Steam暂挂中",
-                                listing_id=lid,
-                                source="steam_live",
-                                last_verified_at=verified_at,
-                            )
-                        else:
-                            active_aids.add(aid)
-                            self.listed_ledger.mark_listed(
-                                aid,
-                                item.market_hash_name,
-                                s_cents,
-                                item.buyer_pays_cny,
-                                f"Steam在售 (#{lid})" if lid else "Steam在售",
-                                listing_id=lid,
-                                source="steam_live",
-                                last_verified_at=verified_at,
-                            )
+                            if item.seller_receives_cny > 0:
+                                s_cents = int(round(item.seller_receives_cny * 100))
+                            lid = str(getattr(item, "listing_id", "") or "")
+                            verified_at = time.time()
+                            if item.status == "pending_confirmation":
+                                pending_aids.add(aid)
+                                self.listed_ledger.mark_pending(
+                                    aid,
+                                    item.market_hash_name,
+                                    s_cents,
+                                    item.buyer_pays_cny,
+                                    "Steam待手机确认",
+                                    listing_id=lid,
+                                    source="steam_live",
+                                    last_verified_at=verified_at,
+                                )
+                            elif item.status == "on_hold":
+                                on_hold_aids.add(aid)
+                                self.listed_ledger.mark_on_hold(
+                                    aid,
+                                    item.market_hash_name,
+                                    s_cents,
+                                    item.buyer_pays_cny,
+                                    f"Steam暂挂中 (#{lid})" if lid else "Steam暂挂中",
+                                    listing_id=lid,
+                                    source="steam_live",
+                                    last_verified_at=verified_at,
+                                )
+                            else:
+                                active_aids.add(aid)
+                                self.listed_ledger.mark_listed(
+                                    aid,
+                                    item.market_hash_name,
+                                    s_cents,
+                                    item.buyer_pays_cny,
+                                    f"Steam在售 (#{lid})" if lid else "Steam在售",
+                                    listing_id=lid,
+                                    source="steam_live",
+                                    last_verified_at=verified_at,
+                                )
 
-                    self.listed_ledger.reconcile_active_listings(
-                        active_aids,
-                        pending_asset_ids=pending_aids,
-                        on_hold_asset_ids=on_hold_aids,
-                        inventory_asset_ids=self._current_inventory_asset_ids(),
-                        complete=fetch_complete,
-                        snapshot_ts=fetch_started_at,
-                        inventory_synced_at=self._current_inventory_sync_ts(),
-                    )
+                        self.listed_ledger.reconcile_active_listings(
+                            active_aids,
+                            pending_asset_ids=pending_aids,
+                            on_hold_asset_ids=on_hold_aids,
+                            inventory_asset_ids=self._current_inventory_asset_ids(),
+                            complete=fetch_complete,
+                            snapshot_ts=fetch_started_at,
+                            inventory_synced_at=self._current_inventory_sync_ts(),
+                        )
 
         should_fetch_listing_metrics = bool(
             fetch_market_metrics and not rate_limited and not partial_protected and not live_error
@@ -3014,8 +3108,27 @@ class AppleDesktopBackend:
             (v for v in self.valuations if v.group.market_hash_name == h),
             self.my_listing_valuations.get(h) or self.market_watch_valuations.get(h),
         )
-        ask1 = float(val.metrics.ask1_cny if val else 0.0)
-        t1 = float(val.t1_buyer_cny if val else ask1)
+        ask1 = float(
+            val.metrics.ask1_cny
+            if (val and not getattr(val, "quote_is_placeholder", False))
+            else 0.0
+        )
+        t1 = float(
+            val.t1_buyer_cny
+            if (val and not getattr(val, "quote_is_placeholder", False))
+            else ask1
+        )
+        if action in ("reprice_to_ask1", "reprice_to_t1") and (
+            val is None or getattr(val, "quote_is_placeholder", False) or ask1 <= 0
+        ) and float(target_buyer_cny or 0.0) <= 0:
+            return {
+                "ok": False,
+                "cancelled": 0,
+                "repriced": 0,
+                "pendingConfirmation": 0,
+                "requiresConfirmation": False,
+                "message": "缺少真实市场卖一价，请先刷新行情或选择自定义价格改价",
+            }
         if action == "reprice_to_ask1":
             new_buyer = max(0.03, round(ask1, 2)) if ask1 > 0 else target_buyer_cny
         elif action == "reprice_to_t1":
@@ -3452,9 +3565,13 @@ class AppleDesktopBackend:
                 getattr(v, "effective_cost_cny", 0.0)
                 or g.unit_buy_cost_cny
             )
-            active_for_sell = [] if (
-                g.excluded_self_use or v.halted_by_circuit_breaker
-            ) else filter_batches_for_ledger(
+            has_override = bool(v.override_buyer_cny and v.override_buyer_cny > 0)
+            blocked_by_guard = bool(
+                g.excluded_self_use
+                or getattr(v, "quote_is_placeholder", False)
+                or (v.halted_by_circuit_breaker and not has_override)
+            )
+            active_for_sell = [] if blocked_by_guard else filter_batches_for_ledger(
                 v, strat, pyr, blocked, reference=False
             )
             quantities = self._item_quantities(g, active_for_sell)
@@ -3462,9 +3579,7 @@ class AppleDesktopBackend:
                 sellable_total += quantities["sellableQuantity"]
                 cooldown_total += quantities["cooldownQuantity"]
             matrix = self._batches_matrix(v, blocked, unit_cost)
-            current_batches = [] if (
-                g.excluded_self_use or v.halted_by_circuit_breaker
-            ) else self._state_batches(
+            current_batches = [] if blocked_by_guard else self._state_batches(
                 v, strat, pyr, blocked, unit_cost, reference=False
             )
             below_reservation = bool(
@@ -3634,6 +3749,7 @@ class AppleDesktopBackend:
                     "deadlineSeller": float(getattr(v, "deadline_seller_cny", 0.0) or v.t1_seller_cny),
                     "deadlineReason": getattr(v, "deadline_reason", "") or "",
                     "overrideBuyer": v.override_buyer_cny,
+                    "quoteIsPlaceholder": bool(getattr(v, "quote_is_placeholder", False)),
                     "batches": current_batches,
                     "batchesMatrix": matrix,
                     "history": self._build_ui_daily_history(m.history, days=30),
@@ -3847,9 +3963,35 @@ class AppleDesktopBackend:
             )
             for v in candidates:
                 if v.group.market_hash_name == hash_name:
+                    new_cost = (
+                        round(float(unit_cost), 2)
+                        if unit_cost >= 0
+                        else v.group.unit_buy_cost_cny
+                    )
+                    new_sell_date = (
+                        str(sell_by_date).strip()
+                        if sell_by_date is not None
+                        else None
+                    )
+                    if new_sell_date is not None:
+                        if not PersistenceManager.save_item_sell_by_date(
+                            hash_name, new_sell_date, self.config.exclusion_file
+                        ):
+                            return False
+                    if unit_cost == 0:
+                        if not PersistenceManager.clear_buy_cost(
+                            hash_name, self.config.exclusion_file
+                        ):
+                            return False
+                    elif unit_cost > 0:
+                        if not PersistenceManager.save_buy_costs(
+                            {hash_name: new_cost}, self.config.exclusion_file
+                        ):
+                            return False
+
                     if unit_cost >= 0:
-                        v.group.unit_buy_cost_cny = round(float(unit_cost), 2)
-                        v.effective_cost_cny = v.group.unit_buy_cost_cny
+                        v.group.unit_buy_cost_cny = new_cost
+                        v.effective_cost_cny = new_cost
                         v.cost_is_estimated = False
                         v.cost_source = "手动设置成本" if unit_cost > 0 else ""
                     v.override_buyer_cny = (
@@ -3857,21 +3999,9 @@ class AppleDesktopBackend:
                         if (override_buyer and override_buyer > 0)
                         else None
                     )
-                    if sell_by_date is not None:
-                        v.group.target_sell_by_date = str(sell_by_date).strip()
-                        PersistenceManager.save_item_sell_by_date(
-                            hash_name, v.group.target_sell_by_date, self.config.exclusion_file
-                        )
+                    if new_sell_date is not None:
+                        v.group.target_sell_by_date = new_sell_date
                     self.engine.recompute_deadline_for_valuation(v)
-                    if unit_cost == 0:
-                        if not PersistenceManager.clear_buy_cost(
-                            hash_name, self.config.exclusion_file
-                        ):
-                            return False
-                    elif unit_cost > 0:
-                        PersistenceManager.save_buy_costs(
-                            {hash_name: v.group.unit_buy_cost_cny}, self.config.exclusion_file
-                        )
                     if v in self.valuations:
                         self.snapshot_cache.steam_id = self.config.steam_id
                         self.snapshot_cache.upsert_valuation(v)
@@ -3893,8 +4023,10 @@ class AppleDesktopBackend:
         m_login = re.search(r"steamLoginSecure\s*[=:\t]\s*([^;\s\"']+)", text, re.I)
         if m_login:
             out["steam_login_secure"] = m_login.group(1).strip()
-        elif "%7C%7C" in text or "||" in text or re.match(r"^7656119\d{10}", text):
-            out["steam_login_secure"] = re.split(r"[;\s\"']", text)[0].strip()
+        elif not re.search(r"steamRefresh_steam\b", text, re.I):
+            first_tok = re.split(r"[;\s\"']", text)[0].strip()
+            if re.match(r"^7656119\d{10}(?:(?:\|\||%7C%7C)[^\s;\"'=]+)?$", first_tok, re.I):
+                out["steam_login_secure"] = first_tok
 
         m_sess = re.search(r"sessionid\s*[=:\t]\s*([a-fA-F0-9]{16,32})", text, re.I)
         if m_sess:
@@ -3916,11 +4048,14 @@ class AppleDesktopBackend:
         changes to a different account, preventing cross-account state leakage.
         """
         with self._valuations_lock:
+            self._account_generation = getattr(self, "_account_generation", 0) + 1
             self._tier2_generation = getattr(self, "_tier2_generation", 0) + 1
+            self._tier2_in_progress = False
             self.valuations = []
             self.market_watch_valuations = {}
             self.my_listing_valuations = {}
             self._last_real_inventory_synced_at = 0.0
+            self._stale_fallback_asset_ids = set()
             self.data_source = "empty"
             self.last_sync_message = "账号已切换或已登出，等待拉取新账号库存"
             self.last_diff = {}
@@ -3931,6 +4066,17 @@ class AppleDesktopBackend:
         with self._active_listings_lock:
             self.active_market_listings = []
             self._active_listings_revision += 1
+        try:
+            self.inventory_sync.cancel()
+        except Exception:
+            pass
+        try:
+            self.batch_coordinator.abort()
+        except Exception:
+            pass
+        self.client.last_protected_context_error = ""
+        self.client.last_inventory_auth_suspected_expired = False
+        self.listed_ledger.active_steam_id = str(new_steam_id or "").strip()
         self._set_listing_sync_state(
             state="idle",
             inProgress=False,
@@ -4016,10 +4162,19 @@ class AppleDesktopBackend:
             "csqaq_api_token",
         ):
             # P1-17: Never let raw multi-cookie paste overwrite smart_parse_cookie_input().
-            if key == "steam_login_secure" and smart_parsed_sec:
-                continue
             if key in payload and payload[key] is not None:
                 val = str(payload[key]).strip()
+                if key == "steam_login_secure":
+                    if smart_parsed_sec:
+                        continue
+                    if val and (
+                        re.search(r"steamRefresh_steam\b", val, re.I)
+                        or "=" in val
+                        or not re.match(
+                            r"^7656119\d{10}(?:(?:\|\||%7C%7C)[^\s;\"'=]+)?$", val, re.I
+                        )
+                    ):
+                        continue
                 if key == "proxy_url" or val:
                     setattr(self.config, key, val)
 
@@ -4125,17 +4280,21 @@ class AppleDesktopBackend:
     def clear_login_session(self) -> Tuple[bool, str]:
         """Remove persisted and in-memory Steam/BUFF cookies and clear account runtime state."""
         self.touch_heartbeat()
+        with self._valuations_lock:
+            self._logout_generation = getattr(self, "_logout_generation", 0) + 1
         self.config.steam_login_secure = ""
         self.config.session_id = ""
         self.config.steam_id = ""
         self.config.buff_session = ""
         self.config.buff_device_id = ""
         self.config.login_session_saved_at = ""
+        self.config.remember_login = False
         PersistenceManager.save_config(self.config, include_secrets=False)
         self.buff_client.steam_session_id = ""
         self.buff_client.steam_login_secure = ""
         self.buff_client.buff_session = ""
         self.buff_client.buff_device_id = ""
+        self.buff_client.cookie_jar = http.cookiejar.CookieJar()
         self._clear_account_runtime_state(new_steam_id="")
         self.connection_status["steam"] = {
             "ok": False,
@@ -4600,8 +4759,17 @@ class AppleDesktopBackend:
             return False, "请先在【账号连接向导】第 ① 步粘贴你的 steamLoginSecure Cookie！"
         started_at = time.time()
         with self._valuations_lock:
+            my_acct_gen = int(getattr(self, "_account_generation", 0) or 0)
+            my_steam_id = str(self.config.steam_id or "")
             self._tier2_generation += 1
             self._tier2_in_progress = False
+
+        def _account_stale() -> bool:
+            with self._valuations_lock:
+                return (
+                    int(getattr(self, "_account_generation", 0) or 0) != my_acct_gen
+                    or str(self.config.steam_id or "") != my_steam_id
+                )
 
         try:
             if parse_steam_jwt_expiry(self.config.steam_login_secure) is not None:
@@ -4615,9 +4783,24 @@ class AppleDesktopBackend:
                 if self.config.steam_login_secure != prev_sec_pre:
                     self._ensure_wallet_fee_synced()
 
-            excl_set, incl_set, saved_costs = PersistenceManager.load_tri_state_prefs(
+            (
+                excl_set,
+                incl_set,
+                saved_costs,
+                excl_corrupted,
+                excl_err,
+            ) = PersistenceManager.load_tri_state_prefs_checked(
                 self.config.exclusion_file
             )
+            self.exclusion_file_corrupted = bool(excl_corrupted)
+            self.exclusion_file_error = str(excl_err or "")
+            if excl_corrupted:
+                with self._valuations_lock:
+                    excl_set = {
+                        v.group.market_hash_name
+                        for v in self.valuations
+                        if getattr(v.group, "excluded_self_use", False)
+                    }
             saved_sell_dates = PersistenceManager.load_sell_by_dates(
                 self.config.exclusion_file
             )
@@ -4672,6 +4855,7 @@ class AppleDesktopBackend:
             failed_apps: Dict[int, str] = dict(
                 getattr(self.client, "last_failed_app_ids", None) or {}
             )
+            stale_fallback_ids: Set[str] = set()
             secondary_app_warnings: List[str] = []
             if failed_apps and self.snapshot_cache.is_valid_for(self.config.steam_id):
                 by_key = {(int(g.app_id), g.market_hash_name): g for g in groups}
@@ -4680,6 +4864,9 @@ class AppleDesktopBackend:
                     aid_int = int(cg.app_id)
                     if aid_int not in failed_apps or aid_int not in enabled_app_set:
                         continue
+                    for stale_aid in list(cg.asset_ids or []) + list(cg.cooldown_asset_ids or []):
+                        if stale_aid:
+                            stale_fallback_ids.add(str(stale_aid))
                     key = (aid_int, cg.market_hash_name)
                     if key not in by_key:
                         groups.append(cg)
@@ -4705,6 +4892,9 @@ class AppleDesktopBackend:
                         continue
                     if not cg.cooldown_asset_ids:
                         continue
+                    for caid in cg.cooldown_asset_ids:
+                        if caid:
+                            stale_fallback_ids.add(str(caid))
                     key = (int(cg.app_id), cg.market_hash_name)
                     if key not in by_key:
                         # Fresh contextid=2 did not return marketable assets for this group;
@@ -4836,6 +5026,11 @@ class AppleDesktopBackend:
             def _publish_live_valuation(published_val: ItemValuation) -> None:
                 target_h = published_val.group.market_hash_name
                 with self._valuations_lock:
+                    if (
+                        int(getattr(self, "_account_generation", 0) or 0) != my_acct_gen
+                        or str(self.config.steam_id or "") != my_steam_id
+                    ):
+                        return
                     cur_list = list(self.valuations)
                     rep_idx = next(
                         (
@@ -4928,11 +5123,13 @@ class AppleDesktopBackend:
                         None,
                     )
                     prov_val.cost_source = cost_source
+                    prov_val.quote_is_placeholder = True
                     # Keep the placeholder out of inventory_cache.json until the
                     # background worker produces a real price.
                     failed_hashes.add(g.market_hash_name)
                     real_vals.append(prov_val)
-                    _publish_live_valuation(prov_val)
+                    if not _account_stale():
+                        _publish_live_valuation(prov_val)
                     continue
 
                 fetched_groups += 1
@@ -5021,11 +5218,12 @@ class AppleDesktopBackend:
                             failed_hashes.add(g.market_hash_name)
                             val = self.engine.evaluate_item(
                                 g,
-                                [OrderTier(price_cny=10.0, tier_volume=5, cumulative_volume=5)],
-                                8.5,
+                                [],
+                                0.0,
                                 [],
                                 None,
                             )
+                            val.quote_is_placeholder = True
                             detail = (
                                 f"价格概览: {exc2}；订单簿: {exc}"
                                 if str(exc2) and str(exc) and str(exc2) != str(exc)
@@ -5034,6 +5232,8 @@ class AppleDesktopBackend:
                             price_warnings.append(
                                 f"{g.market_hash_name}: 盘口全部失败 ({detail})"
                             )
+                if _account_stale():
+                    return False, "账号已切换，已中止旧账号库存同步"
                 if val is not None:
                     if price_refreshed and g.market_hash_name in stale_price_hashes:
                         refreshed_price_count += 1
@@ -5043,7 +5243,7 @@ class AppleDesktopBackend:
                     _publish_live_valuation(val)
                     # v1.8: real-time per-item persistence. Closing the window
                     # at 6/14 no longer throws away the 6 priced items.
-                    if g.market_hash_name not in failed_hashes:
+                    if g.market_hash_name not in failed_hashes and not _account_stale():
                         try:
                             self.snapshot_cache.steam_id = self.config.steam_id
                             self.snapshot_cache.upsert_valuation(val)
@@ -5067,13 +5267,28 @@ class AppleDesktopBackend:
                 self.last_sync_message = message
                 return False, message
 
-            latest_excl, _, latest_costs = PersistenceManager.load_tri_state_prefs(
+            (
+                latest_excl,
+                _,
+                latest_costs,
+                latest_excl_corrupted,
+                latest_excl_err,
+            ) = PersistenceManager.load_tri_state_prefs_checked(
                 self.config.exclusion_file
             )
+            if latest_excl_corrupted:
+                self.exclusion_file_corrupted = True
+                self.exclusion_file_error = str(latest_excl_err or "")
+                latest_excl = excl_set
             latest_sell_dates = PersistenceManager.load_sell_by_dates(
                 self.config.exclusion_file
             )
             with self._valuations_lock:
+                if (
+                    int(getattr(self, "_account_generation", 0) or 0) != my_acct_gen
+                    or str(self.config.steam_id or "") != my_steam_id
+                ):
+                    return False, "账号已切换，已中止旧账号库存同步"
                 live_by_hash = {
                     v.group.market_hash_name: v for v in self.valuations
                 }
@@ -5090,6 +5305,7 @@ class AppleDesktopBackend:
                 self.valuations = real_vals
                 self.data_source = "real"
                 self._last_real_inventory_synced_at = inventory_fetch_started_at
+                self._stale_fallback_asset_ids = stale_fallback_ids
             self.data_source = "real"
             self.snapshot_cache.steam_id = self.config.steam_id
             # Never persist a ¥10 placeholder: it would be replayed as a real
@@ -5345,6 +5561,8 @@ class AppleDesktopBackend:
         self.auto_login_in_progress = True
         self.auto_login_status = "🚀 正在拉起内置登录通道并自动填入账号密码..."
 
+        start_logout_gen = int(getattr(self, "_logout_generation", 0) or 0)
+
         def _worker() -> None:
             tab_id = ""
             ws_url = ""
@@ -5386,6 +5604,9 @@ class AppleDesktopBackend:
                 steam_logged_in = False
                 credentials_submitted = False
                 while time.monotonic() < deadline:
+                    if int(getattr(self, "_logout_generation", 0) or 0) != start_logout_gen:
+                        self.auto_login_status = "已清除登录状态，自动登录已中止"
+                        return
                     if ws_url:
                         if has_explicit_creds and not credentials_submitted:
                             step_res = evaluate_js_on_tab(ws_url, autofill_js)
@@ -5453,6 +5674,9 @@ class AppleDesktopBackend:
                     close_cdp_tab(self.cdp_port, tab_id)
                     tab_id = ""
 
+                if int(getattr(self, "_logout_generation", 0) or 0) != start_logout_gen:
+                    self.auto_login_status = "已清除登录状态，自动登录已中止"
+                    return
                 # 4. Automatically pull BUFF orders and real Steam inventory!
                 self.auto_login_status = "📦 正在全自动拉取 BUFF 历史买单与 Steam 真实库存（约 1-3 分钟）..."
                 try:

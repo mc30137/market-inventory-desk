@@ -443,12 +443,15 @@ class ListingPatrolMixin:
             allowed_app_ids = set()
         out: List[ActiveListing] = []
         matched_app_rows = 0
+        skipped_bad_rows = 0
         now_ts = int(time.time())
         for entry in raw_rows:
             if not isinstance(entry, dict):
+                skipped_bad_rows += 1
                 continue
             listing = entry.get("listing") or entry
             if not isinstance(listing, dict):
+                skipped_bad_rows += 1
                 continue
             desc = entry.get("description") or {}
             if not isinstance(desc, dict):
@@ -470,6 +473,7 @@ class ListingPatrolMixin:
 
             lid = str(listing.get("listingid") or "").strip()
             if not lid:
+                skipped_bad_rows += 1
                 continue
             aid = str(asset.get("id") or asset.get("assetid") or "").strip()
 
@@ -612,6 +616,19 @@ class ListingPatrolMixin:
             has_more = len(raw_rows) > 0 and (int(cursor) + len(raw_rows) < c_total)
         else:
             has_more = False
+
+        if skipped_bad_rows > 0:
+            self.last_listings_fetch_complete = False
+            if not self.last_listings_error:
+                self.last_listings_error = (
+                    f"QueryMyListings 存在 {skipped_bad_rows} 条损坏/缺字段挂单行，已跳过对账"
+                )
+        if has_c_total and not has_more and (int(cursor) + len(raw_rows)) < c_total:
+            self.last_listings_fetch_complete = False
+            if not self.last_listings_error:
+                self.last_listings_error = (
+                    f"QueryMyListings 返回总数矛盾 (cursor={cursor}, rows={len(raw_rows)}, cTotal={c_total}, bMore=False)，已跳过对账"
+                )
         return out, has_more
 
     def _parse_legacy_listings_page(

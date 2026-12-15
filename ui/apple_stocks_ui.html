@@ -2788,7 +2788,17 @@
     function renderMarketOrderTiersAndLegend(item, activeRecBuyer, activeRecNet, activeRecRatio, stratTag) {
       const ask1Net = buyerYuanToSeller(item.ask1 || 0).sellerYuan;
       const ma7El = document.getElementById("legendMa7Text");
-      if (ma7El) ma7El.textContent = `7日均线 (MA7) ¥${Number(item.vwap7d || item.ask1 || 0).toFixed(2)}`;
+      let latestMa7 = 0;
+      if (Array.isArray(item.history)) {
+        for (let i = item.history.length - 1; i >= 0; i--) {
+          const mVal = Number(item.history[i] && item.history[i].ma7);
+          if (Number.isFinite(mVal) && mVal > 0) {
+            latestMa7 = mVal;
+            break;
+          }
+        }
+      }
+      if (ma7El) ma7El.textContent = `7日均线 (MA7) ¥${Number(latestMa7 || item.vwap7d || item.ask1 || 0).toFixed(2)}`;
       const ask1El = document.getElementById("legendAsk1Text");
       if (ask1El) ask1El.textContent = `当前市场卖一 ¥${Number(item.ask1 || 0).toFixed(2)} (税后 ¥${ask1Net.toFixed(2)})`;
       const bid1El = document.getElementById("legendBid1Text");
@@ -3184,11 +3194,16 @@
       if (window.lucide) window.lucide.createIcons();
 
       // Strategy segmented control & Target Sell-By Deadline Picker
+      const inputGlobalDate = document.getElementById("inputGlobalSellByDate");
       const persistStrategyAndDeadline = (newStrat, newDate, successMsg) => {
         const prevStrat = state.strategy;
         const prevDate = state.targetSellByDate;
+        const prevInputVal = inputGlobalDate ? inputGlobalDate.value : "";
         if (newStrat) state.strategy = newStrat;
-        if (newDate !== undefined) state.targetSellByDate = newDate;
+        if (newDate !== undefined) {
+          state.targetSellByDate = newDate;
+          if (inputGlobalDate) inputGlobalDate.value = newDate;
+        }
         renderAll();
         return postJson("/api/save_config", {
           strategy: state.strategy,
@@ -3203,6 +3218,7 @@
           .catch(err => {
             state.strategy = prevStrat;
             state.targetSellByDate = prevDate;
+            if (inputGlobalDate) inputGlobalDate.value = prevInputVal;
             renderAll();
             showToast(`⚠️ 保存策略/截止日失败：${(err && err.message) || err}`);
           });
@@ -3211,7 +3227,6 @@
       const segT1 = document.getElementById("segT1");
       const segT14 = document.getElementById("segT14");
       const segDeadline = document.getElementById("segDeadline");
-      const inputGlobalDate = document.getElementById("inputGlobalSellByDate");
 
       segT1.addEventListener("click", () => {
         persistStrategyAndDeadline("T1", state.targetSellByDate, "⚡ 已切换至 T+1 (24h快出) 策略，预估到手与折数已同步更新");
@@ -3221,13 +3236,12 @@
       });
       if (segDeadline) {
         segDeadline.addEventListener("click", () => {
-          if (!state.targetSellByDate && inputGlobalDate && !inputGlobalDate.value) {
+          let targetDate = state.targetSellByDate || (inputGlobalDate ? inputGlobalDate.value : "");
+          if (!targetDate) {
             const d = new Date(Date.now() + 7 * 86400000);
-            const iso = d.toISOString().slice(0, 10);
-            inputGlobalDate.value = iso;
-            state.targetSellByDate = iso;
+            targetDate = d.toISOString().slice(0, 10);
           }
-          persistStrategyAndDeadline("DEADLINE", state.targetSellByDate, `📅 已切换至「截止日必出 (${state.targetSellByDate || "未设日期"})」定价模式`);
+          persistStrategyAndDeadline("DEADLINE", targetDate, `📅 已切换至「截止日必出 (${targetDate || "未设日期"})」定价模式`);
         });
       }
       if (inputGlobalDate) {
@@ -3486,8 +3500,8 @@
             syncStrategyControlsUI();
           },
           state.patrolEnabled
-            ? "🛡 已开启每 15 分钟在售挂单防卖飞巡检"
-            : "已暂停后台在售挂单巡检"
+            ? "🛡 已保存挂单巡检偏好（点击顶部「立即巡检」即可执行临期与防卖飞检查）"
+            : "已关闭挂单巡检偏好"
         );
       });
 
@@ -3732,8 +3746,11 @@
         const mLogin = text.match(/steamLoginSecure\s*[=:\t]\s*([^;\s"']+)/i);
         if (mLogin) {
           loginSecure = mLogin[1].trim();
-        } else if (text.includes("%7C%7C") || text.includes("||") || /^7656119\d{10}/.test(text)) {
-          loginSecure = text.split(/[;\s"']/)[0].trim();
+        } else if (!/\bsteamRefresh_steam\b/i.test(text)) {
+          const firstTok = text.split(/[;\s"']/)[0].trim();
+          if (/^7656119\d{10}(?:(?:\|\||%7C%7C)[^\s;"'=]+)?$/i.test(firstTok)) {
+            loginSecure = firstTok;
+          }
         }
 
         const mSess = text.match(/sessionid\s*[=:\t]\s*([a-f0-9]{16,32})/i);
@@ -3901,6 +3918,7 @@
       const modalBatch = document.getElementById("modalBatchSell");
       let batchPollTimer = null;
       let batchActive = false; window.__safBatchActive = false;
+      let confirmedBatchItems = [];
 
       function batchQty(item) {
         return Number(item.sellableQuantity !== undefined ? item.sellableQuantity : item.quantity) || 0;
@@ -3994,7 +4012,11 @@
       }
 
       function openBatchModal() {
-        const activeItems = state.items.filter(i => !i.isMarketWatch && !i.excludedSelfUse && !i.haltedByPump && !i.belowReservation && batchQty(i) > 0);
+        const activeItems = state.items.filter(i => {
+          const hasOverride = Number(i.overrideBuyer || 0) > 0;
+          return !i.isMarketWatch && !i.excludedSelfUse && !i.quoteIsPlaceholder && (hasOverride || (!i.haltedByPump && !i.belowReservation)) && batchQty(i) > 0;
+        });
+        confirmedBatchItems = activeItems.map(i => ({hashName: i.hashName}));
         const totalQty = activeItems.reduce((acc, i) => acc + batchQty(i), 0);
         const totalNet = activeItems.reduce((acc, i) => acc + getItemValuationSummary(i).totalNet, 0);
         const excludedQty = state.items.filter(i => i.excludedSelfUse).reduce((acc, i) => acc + i.quantity, 0);
@@ -4060,6 +4082,7 @@
           body: JSON.stringify({
             strategy: state.strategy,
             enable_pyramid: state.enablePyramid,
+            items: confirmedBatchItems,
             async_mode: true
           })
         })

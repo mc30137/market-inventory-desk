@@ -156,6 +156,7 @@ class PersistenceManager:
             "deadline_urgent_hours": getattr(cfg, "deadline_urgent_hours", 36.0),
             "max_listings_per_item": cfg.max_listings_per_item,
             "enable_pyramid": cfg.enable_pyramid,
+            "patrol_enabled": bool(getattr(cfg, "patrol_enabled", False)),
             "pyramid_min_qty": cfg.pyramid_min_qty,
             "min_price_cny": cfg.min_price_cny,
             "min_acceptable_price_cny": cfg.min_acceptable_price_cny,
@@ -343,14 +344,14 @@ class PersistenceManager:
     @staticmethod
     def save_buy_costs(
         costs: Dict[str, float], path: str = "excluded_items.json"
-    ) -> None:
+    ) -> bool:
         """Persist purchase costs only; the self-use memory is left untouched."""
         if not costs:
-            return
+            return True
         with _get_path_lock(path):
             raw, corrupted = PersistenceManager._read_exclusion_state(path)
             if corrupted:
-                return
+                return False
             state, _ = PersistenceManager._migrate_exclusion_dict(raw)
             merged = dict(state["buy_costs"])
             for k, v in costs.items():
@@ -362,8 +363,12 @@ class PersistenceManager:
             state["buy_costs"] = merged
             try:
                 PersistenceManager._write_exclusion_file(path, state)
-            except Exception:
-                pass
+                return True
+            except Exception as exc:
+                PersistenceManager.last_exclusion_load_error = (
+                    f"写入购入成本失败 ({path}): {exc}"
+                )
+                return False
 
     @staticmethod
     def load_sell_by_dates(path: str = "excluded_items.json") -> Dict[str, str]:
@@ -378,14 +383,14 @@ class PersistenceManager:
     @staticmethod
     def save_item_sell_by_date(
         hash_name: str, sell_by_date: str, path: str = "excluded_items.json"
-    ) -> None:
+    ) -> bool:
         name = str(hash_name or "").strip()
         if not name:
-            return
+            return False
         with _get_path_lock(path):
             raw, corrupted = PersistenceManager._read_exclusion_state(path)
             if corrupted:
-                return
+                return False
             state, _ = PersistenceManager._migrate_exclusion_dict(raw)
             dates = dict(state["sell_by_dates"])
             clean_date = str(sell_by_date or "").strip()
@@ -396,8 +401,21 @@ class PersistenceManager:
             state["sell_by_dates"] = dates
             try:
                 PersistenceManager._write_exclusion_file(path, state)
-            except Exception:
-                pass
+                return True
+            except Exception as exc:
+                PersistenceManager.last_exclusion_load_error = (
+                    f"写入卖出截止日失败 ({path}): {exc}"
+                )
+                return False
+
+    @staticmethod
+    def is_exclusion_file_corrupted(
+        path: str = "excluded_items.json",
+    ) -> Tuple[bool, str]:
+        """Return `(corrupted, error_message)` without mutating the file."""
+        with _get_path_lock(path):
+            _raw, corrupted = PersistenceManager._read_exclusion_state(path)
+            return corrupted, (PersistenceManager.last_exclusion_load_error if corrupted else "")
 
     @staticmethod
     def load_user_item_prefs(path: str = "excluded_items.json") -> Tuple[set, Dict[str, float]]:
@@ -405,16 +423,32 @@ class PersistenceManager:
         return excluded, costs
 
     @staticmethod
-    def load_tri_state_prefs(path: str = "excluded_items.json") -> Tuple[set, set, Dict[str, float]]:
-        """Return `(user_excluded_hashes, empty_legacy_included, buy_costs)`."""
+    def load_tri_state_prefs_checked(
+        path: str = "excluded_items.json",
+    ) -> Tuple[set, set, Dict[str, float], bool, str]:
+        """Return `(user_excluded_hashes, empty_legacy_included, buy_costs, corrupted, error)`."""
         with _get_path_lock(path):
             raw, corrupted = PersistenceManager._read_exclusion_state(path)
-            if corrupted or not raw:
-                return set(), set(), {}
+            if corrupted:
+                return set(), set(), {}, True, PersistenceManager.last_exclusion_load_error
+            if not raw:
+                return set(), set(), {}, False, ""
             state, migrated = PersistenceManager._migrate_exclusion_dict(raw)
             if migrated:
                 PersistenceManager._write_exclusion_file(path, state)
-            return set(state["user_excluded_hashes"]), set(), dict(state["buy_costs"])
+            return (
+                set(state["user_excluded_hashes"]),
+                set(),
+                dict(state["buy_costs"]),
+                False,
+                "",
+            )
+
+    @staticmethod
+    def load_tri_state_prefs(path: str = "excluded_items.json") -> Tuple[set, set, Dict[str, float]]:
+        """Return `(user_excluded_hashes, empty_legacy_included, buy_costs)`."""
+        excl, incl, costs, _corrupted, _err = PersistenceManager.load_tri_state_prefs_checked(path)
+        return excl, incl, costs
 
     @staticmethod
     def save_user_item_prefs(
@@ -966,15 +1000,25 @@ class ListedAssetLedger:
         STATUS_UNVERIFIED,
     )
 
-    def __init__(self, path: str = "listed_assets.json"):
+    def __init__(self, path: str = "listed_assets.json", steam_id: str = ""):
         self._lock = threading.RLock()
         self.path = path
+        self.active_steam_id: str = str(steam_id or "").strip()
         self.listed: Dict[str, Dict[str, Any]] = {}
         self.load_corrupted: bool = False
         self.corrupt_backup_path: str = ""
         self.last_load_error: str = ""
         self.last_save_error: str = ""
         self.load()
+
+    def _entry_matches_account(
+        self, entry: Dict[str, Any], steam_id: Optional[str] = None
+    ) -> bool:
+        cur = str(self.active_steam_id if steam_id is None else steam_id).strip()
+        ent = str(entry.get("steam_id") or "").strip()
+        if cur and ent and cur != ent:
+            return False
+        return True
 
     @staticmethod
     def _now() -> float:
@@ -1006,6 +1050,7 @@ class ListedAssetLedger:
         entry.setdefault("listing_id", "")
         entry.setdefault("source", "")
         entry.setdefault("last_verified_at", 0.0)
+        entry.setdefault("steam_id", "")
         status = str(entry.get("status") or "").strip()
         if status not in ListedAssetLedger.STATUSES:
             status = ListedAssetLedger.STATUS_LISTED
@@ -1112,6 +1157,7 @@ class ListedAssetLedger:
                 "status": status,
                 "listing_id": new_listing_id or old_listing_id,
                 "source": str(source or old.get("source") or ""),
+                "steam_id": str(self.active_steam_id or old.get("steam_id") or ""),
                 "last_verified_at": float(
                     last_verified_at
                     if last_verified_at is not None
@@ -1271,7 +1317,9 @@ class ListedAssetLedger:
     def get_status(self, asset_id: str) -> str:
         with self._lock:
             entry = self.listed.get(str(asset_id))
-            return str(entry.get("status", "")) if entry else ""
+            if not entry or not self._entry_matches_account(entry):
+                return ""
+            return str(entry.get("status", ""))
 
     def is_listed(self, asset_id: str) -> bool:
         return self.get_status(asset_id) == self.STATUS_LISTED
@@ -1280,7 +1328,7 @@ class ListedAssetLedger:
         """Pure read: never mutates or persists a terminal state."""
         with self._lock:
             entry = self.listed.get(str(asset_id))
-            if not entry:
+            if not entry or not self._entry_matches_account(entry):
                 return False
             return str(entry.get("status", "")) in self.BLOCKED_STATUSES
 
@@ -1290,7 +1338,11 @@ class ListedAssetLedger:
         """True when a pending item has waited longer than the reminder TTL."""
         with self._lock:
             entry = self.listed.get(str(asset_id))
-            if not entry or str(entry.get("status", "")) != self.STATUS_PENDING_CONFIRMATION:
+            if (
+                not entry
+                or not self._entry_matches_account(entry)
+                or str(entry.get("status", "")) != self.STATUS_PENDING_CONFIRMATION
+            ):
                 return False
             updated = float(entry.get("updated_at", 0.0) or 0.0)
             return (self._now() - updated) > float(pending_ttl_sec)
@@ -1301,13 +1353,15 @@ class ListedAssetLedger:
             return {
                 str(aid): dict(rec)
                 for aid, rec in self.listed.items()
-                if isinstance(rec, dict)
+                if isinstance(rec, dict) and self._entry_matches_account(rec)
             }
 
     def get_entry_copy(self, asset_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             rec = self.listed.get(str(asset_id))
-            return dict(rec) if isinstance(rec, dict) else None
+            if not isinstance(rec, dict) or not self._entry_matches_account(rec):
+                return None
+            return dict(rec)
 
     def get_blocked_asset_ids(self, pending_ttl_sec: float = 1800.0) -> set:
         """Assets that must not be pushed again.  Pure read-only.
@@ -1320,13 +1374,17 @@ class ListedAssetLedger:
             return {
                 str(aid)
                 for aid, entry in self.listed.items()
-                if str(entry.get("status", "")) in self.BLOCKED_STATUSES
+                if isinstance(entry, dict)
+                and self._entry_matches_account(entry)
+                and str(entry.get("status", "")) in self.BLOCKED_STATUSES
             }
 
     def get_status_counts(self) -> Dict[str, int]:
         with self._lock:
             counts = {status: 0 for status in self.STATUSES}
             for entry in self.listed.values():
+                if not isinstance(entry, dict) or not self._entry_matches_account(entry):
+                    continue
                 status = str(entry.get("status", self.STATUS_LISTED))
                 if status not in counts:
                     status = self.STATUS_LISTED
@@ -1363,6 +1421,8 @@ class ListedAssetLedger:
         with self._lock:
             now = self._now()
             for aid, entry in self.listed.items():
+                if not isinstance(entry, dict) or not self._entry_matches_account(entry):
+                    continue
                 if entry.get("status") != self.STATUS_UNVERIFIED:
                     continue
                 checked += 1
@@ -1436,6 +1496,8 @@ class ListedAssetLedger:
         with self._lock:
             now = self._now()
             for aid, entry in self.listed.items():
+                if not isinstance(entry, dict) or not self._entry_matches_account(entry):
+                    continue
                 if entry.get("status") != self.STATUS_UNVERIFIED:
                     continue
                 total += 1
@@ -1506,6 +1568,15 @@ class ListedAssetLedger:
                 changed += 1
 
             for aid, entry in list(self.listed.items()):
+                if not isinstance(entry, dict) or not self._entry_matches_account(entry):
+                    continue
+                if (
+                    snapshot_ts is not None
+                    and float(entry.get("updated_at") or 0.0) >= float(snapshot_ts)
+                ):
+                    # Entry was written/updated after this Steam snapshot started;
+                    # an older snapshot must never overwrite or downgrade it (TOCTOU).
+                    continue
                 status = str(entry.get("status", ""))
                 if aid in pending:
                     _touch(aid, self.STATUS_PENDING_CONFIRMATION, "Steam待手机确认")
@@ -1522,13 +1593,6 @@ class ListedAssetLedger:
                     _touch(aid, self.STATUS_LISTED, "对账确认已在售")
                     continue
                 if not complete:
-                    continue
-                if (
-                    snapshot_ts is not None
-                    and float(entry.get("updated_at") or 0.0) >= float(snapshot_ts)
-                ):
-                    # Entry was written/updated after this Steam snapshot started;
-                    # absence in an older snapshot must never downgrade it (TOCTOU).
                     continue
 
                 in_fresh_inv = (

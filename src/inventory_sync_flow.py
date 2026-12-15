@@ -38,6 +38,7 @@ class InventorySyncCoordinator:
         self._started_at: float = 0.0
         self._finished_at: float = 0.0
         self._job_id: int = 0
+        self._account_gen: int = -1
         self._snapshot: Dict[str, Any] = self._empty_snapshot()
 
     @staticmethod
@@ -75,11 +76,20 @@ class InventorySyncCoordinator:
             if self._snapshot.get("inProgress"):
                 self._snapshot["phaseText"] = "正在请求中止当前库存同步..."
 
-    def _set(self, **updates: Any) -> None:
+    def _set(self, job_id: Optional[int] = None, **updates: Any) -> None:
         with self._lock:
+            if job_id is not None and job_id != self._job_id:
+                return
             self._snapshot.update(updates)
 
-    def _progress(self, state: str, index: int, total: int, name: str) -> None:
+    def _progress(
+        self,
+        state: str,
+        index: int,
+        total: int,
+        name: str,
+        job_id: Optional[int] = None,
+    ) -> None:
         if state == self.STATE_FETCHING_MARKET:
             phase = (
                 f"正在分析第 {index}/{total} 款：{name}"
@@ -89,6 +99,7 @@ class InventorySyncCoordinator:
         else:
             phase = name or "正在加载真实库存..."
         self._set(
+            job_id=job_id,
             state=state,
             inProgress=True,
             phaseText=phase,
@@ -114,10 +125,19 @@ class InventorySyncCoordinator:
         sync_buff: bool,
         incremental: bool = True,
         force_listing_sync: bool = False,
+        job_id: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
+        ev = cancel_event if cancel_event is not None else self._cancel_event
+        jid = job_id if job_id is not None else self._job_id
+
+        def _prog_cb(state: str, index: int, total: int, name: str) -> None:
+            self._progress(state, index, total, name, job_id=jid)
+
         try:
             if sync_buff:
                 self._set(
+                    job_id=jid,
                     state=self.STATE_SYNCING_BUFF,
                     inProgress=True,
                     phaseText="正在同步 BUFF 买单成本...",
@@ -128,11 +148,12 @@ class InventorySyncCoordinator:
                     # BUFF failure must never prevent Steam inventory loading.
                     pass
 
-            if self._cancel_event.is_set():
-                self._finish_cancelled()
+            if ev.is_set():
+                self._finish_cancelled(job_id=jid)
                 return
 
             self._set(
+                job_id=jid,
                 state=self.STATE_FETCHING_INVENTORY,
                 inProgress=True,
                 phaseText=(
@@ -146,23 +167,24 @@ class InventorySyncCoordinator:
             )
             try:
                 ok, message = self.backend.fetch_real_inventory(
-                    progress_cb=self._progress,
-                    cancel_event=self._cancel_event,
+                    progress_cb=_prog_cb,
+                    cancel_event=ev,
                     incremental=incremental,
                     force_listing_sync=force_listing_sync,
                 )
             except TypeError:
                 ok, message = self.backend.fetch_real_inventory(
-                    progress_cb=self._progress,
-                    cancel_event=self._cancel_event,
+                    progress_cb=_prog_cb,
+                    cancel_event=ev,
                     incremental=incremental,
                 )
-            if self._cancel_event.is_set():
-                self._finish_cancelled()
+            if ev.is_set():
+                self._finish_cancelled(job_id=jid)
                 return
 
             if not ok and self._is_rate_limit_message(message):
                 self._set(
+                    job_id=jid,
                     state=self.STATE_RATE_LIMITED,
                     ok=False,
                     inProgress=False,
@@ -173,6 +195,7 @@ class InventorySyncCoordinator:
                 )
             elif ok:
                 self._set(
+                    job_id=jid,
                     state=self.STATE_READY,
                     ok=True,
                     inProgress=False,
@@ -182,6 +205,7 @@ class InventorySyncCoordinator:
                 )
             else:
                 self._set(
+                    job_id=jid,
                     state=self.STATE_ERROR,
                     ok=False,
                     inProgress=False,
@@ -191,6 +215,7 @@ class InventorySyncCoordinator:
                 )
         except Exception as exc:
             self._set(
+                job_id=jid,
                 state=self.STATE_ERROR,
                 ok=False,
                 inProgress=False,
@@ -200,15 +225,17 @@ class InventorySyncCoordinator:
             )
         finally:
             with self._lock:
-                if self._snapshot.get("inProgress"):
-                    self._snapshot["inProgress"] = False
-                if self._started_at > 0:
-                    self._snapshot["elapsedSec"] = round(
-                        time.time() - self._started_at, 1
-                    )
+                if jid == self._job_id:
+                    if self._snapshot.get("inProgress"):
+                        self._snapshot["inProgress"] = False
+                    if self._started_at > 0:
+                        self._snapshot["elapsedSec"] = round(
+                            time.time() - self._started_at, 1
+                        )
 
-    def _finish_cancelled(self) -> None:
+    def _finish_cancelled(self, job_id: Optional[int] = None) -> None:
         self._set(
+            job_id=job_id,
             state=self.STATE_IDLE,
             inProgress=False,
             phaseText="库存同步已取消",
@@ -226,24 +253,31 @@ class InventorySyncCoordinator:
     ) -> Dict[str, Any]:
         """Start one sync job.  A second caller reuses the in-flight job."""
         with self._lock:
+            cur_acct_gen = int(getattr(self.backend, "_account_generation", 0) or 0)
             running = bool(self._snapshot.get("inProgress"))
             thread_alive = bool(self._thread and self._thread.is_alive())
             if running or thread_alive:
-                if not force_restart:
+                if self._account_gen == cur_acct_gen:
+                    if not force_restart:
+                        snap = self.snapshot()
+                        snap["ok"] = True
+                        snap["started"] = False
+                        snap["message"] = "库存同步正在进行中，已复用当前任务"
+                        return snap
+                    self._cancel_event.set()
                     snap = self.snapshot()
                     snap["ok"] = True
                     snap["started"] = False
-                    snap["message"] = "库存同步正在进行中，已复用当前任务"
+                    snap["message"] = "已请求中止旧任务；请稍后再次点击刷新"
                     return snap
+                # Account changed/logged out: cancel old job and start a fresh one immediately.
                 self._cancel_event.set()
-                snap = self.snapshot()
-                snap["ok"] = True
-                snap["started"] = False
-                snap["message"] = "已请求中止旧任务；请稍后再次点击刷新"
-                return snap
 
-            self._cancel_event.clear()
+            self._cancel_event = threading.Event()
+            job_ev = self._cancel_event
             self._job_id += 1
+            job_id = self._job_id
+            self._account_gen = cur_acct_gen
             self._started_at = time.time()
             self._finished_at = 0.0
             self._snapshot = self._empty_snapshot()
@@ -254,12 +288,18 @@ class InventorySyncCoordinator:
                     "inProgress": True,
                     "phaseText": "正在恢复登录会话并准备拉取库存...",
                     "startedAt": self._started_at,
-                    "jobId": self._job_id,
+                    "jobId": job_id,
                 }
             )
             self._thread = threading.Thread(
                 target=self._run,
-                args=(bool(sync_buff), bool(incremental), bool(force_listing_sync)),
+                args=(
+                    bool(sync_buff),
+                    bool(incremental),
+                    bool(force_listing_sync),
+                    job_id,
+                    job_ev,
+                ),
                 daemon=True,
                 name="SteamAutoFlipInventorySync",
             )
@@ -268,5 +308,11 @@ class InventorySyncCoordinator:
             self._thread.start()
             return self.snapshot()
 
-        self._run(bool(sync_buff), bool(incremental), bool(force_listing_sync))
+        self._run(
+            bool(sync_buff),
+            bool(incremental),
+            bool(force_listing_sync),
+            job_id,
+            job_ev,
+        )
         return self.snapshot()

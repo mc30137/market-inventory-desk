@@ -533,6 +533,7 @@ class ItemValuation:
 
     deadline_below_reservation: bool = False
     pyramid_min_qty: int = 4
+    quote_is_placeholder: bool = False
 
     def reservation_blocks(self, strategy: str) -> bool:
         return self.below_reservation_price or (
@@ -599,6 +600,8 @@ class ItemValuation:
         return self._raw_active_batches(strategy, enable_pyramid)
 
     def get_active_batches(self, strategy: str, enable_pyramid: bool) -> List[PyramidBatch]:
+        if getattr(self, "quote_is_placeholder", False):
+            return []
         # A market price below the user's reservation floor must never be
         # silently replaced by a fake higher listing.  Manual override wins.
         if (self.reservation_blocks(strategy) or self.halted_by_circuit_breaker) and not (

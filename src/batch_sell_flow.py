@@ -21,7 +21,7 @@ from src.models import (
     PyramidBatch,
     SellResult,
 )
-from src.storage import ListedAssetLedger
+from src.storage import ListedAssetLedger, PersistenceManager
 
 
 def filter_batches_for_ledger(
@@ -73,6 +73,10 @@ class BatchSellCoordinator:
         self._job_id = 0
         self._snapshot: Dict[str, Any] = self._empty_snapshot()
         self.on_batch_complete: Optional[Callable[[Dict[str, Any]], None]] = None
+        self.account_guard: Optional[Callable[[], Tuple[int, str]]] = None
+        self.preflight_item_check: Optional[
+            Callable[[ItemValuation, PyramidBatch, str, str], Optional[str]]
+        ] = None
 
     @staticmethod
     def _empty_snapshot() -> Dict[str, Any]:
@@ -147,6 +151,11 @@ class BatchSellCoordinator:
             has_override = bool(
                 valuation.override_buyer_cny and valuation.override_buyer_cny > 0
             )
+            if getattr(valuation, "quote_is_placeholder", False):
+                skipped += len(group.asset_ids) + len(
+                    getattr(group, "cooldown_asset_ids", [])
+                )
+                continue
             if group.excluded_self_use:
                 skipped += len(group.asset_ids) + len(
                     getattr(group, "cooldown_asset_ids", [])
@@ -191,6 +200,29 @@ class BatchSellCoordinator:
                 snap["message"] = "已有批量上架任务在运行，请等待完成或先中止"
                 return snap
 
+            if getattr(self.ledger, "load_corrupted", False):
+                self._job_id += 1
+                self._snapshot = self._empty_snapshot()
+                self._snapshot["ok"] = False
+                self._snapshot["jobId"] = self._job_id
+                self._snapshot["message"] = (
+                    "挂单台账文件 (listed_assets.json) 已损坏，为防止重复上架已停止发单；请先检查备份文件"
+                )
+                return copy.deepcopy(self._snapshot)
+
+            excl_corrupted, excl_err = PersistenceManager.is_exclusion_file_corrupted(
+                getattr(self.config, "exclusion_file", "")
+            )
+            if excl_corrupted:
+                self._job_id += 1
+                self._snapshot = self._empty_snapshot()
+                self._snapshot["ok"] = False
+                self._snapshot["jobId"] = self._job_id
+                self._snapshot["message"] = (
+                    "自用记忆文件已损坏，为防止误上架自用饰品已停止发单：" + excl_err
+                )
+                return copy.deepcopy(self._snapshot)
+
             validate = getattr(self.client, "validate_session_credentials", None)
             if callable(validate):
                 valid, valid_msg = validate()
@@ -234,10 +266,12 @@ class BatchSellCoordinator:
                 )
                 return copy.deepcopy(self._snapshot)
 
+            start_acct = self.account_guard() if callable(self.account_guard) else None
+
             if async_mode:
                 self._thread = threading.Thread(
                     target=self._run,
-                    args=(plan,),
+                    args=(plan, strategy, start_acct),
                     daemon=True,
                     name="SteamAutoFlipBatchSell",
                 )
@@ -246,18 +280,32 @@ class BatchSellCoordinator:
 
         # Synchronous mode: run outside the lock so status() remains responsive
         # from another HTTP thread (tests use this mode).
-        self._run(plan)
+        self._run(plan, strategy, start_acct)
         return self.status()
 
     def _run(
         self,
         plan: Sequence[Tuple[ItemValuation, PyramidBatch, str]],
+        strategy: str = "T1",
+        start_acct: Optional[Tuple[int, str]] = None,
     ) -> None:
         for valuation, batch, asset_id in plan:
             if self._abort_event.is_set():
                 break
+            if (
+                start_acct is not None
+                and callable(self.account_guard)
+                and self.account_guard() != start_acct
+            ):
+                self._abort_event.set()
+                with self._lock:
+                    self._snapshot["aborted"] = True
+                    self._snapshot["message"] = "账号已切换或登出，已中止旧账号批量上架队列"
+                break
             try:
-                result = self._sell_one(valuation, batch, asset_id)
+                result = self._sell_one(
+                    valuation, batch, asset_id, strategy=strategy, start_acct=start_acct
+                )
             except Exception as exc:
                 err_msg = f"上架异常（结果未知，已锁定待核对）: {exc}"
                 result = {
@@ -288,8 +336,13 @@ class BatchSellCoordinator:
                         err_msg,
                         source="batch_sell_exception",
                     )
-                except Exception:
-                    pass
+                except Exception as save_exc:
+                    self._abort_event.set()
+                    with self._lock:
+                        self._snapshot["aborted"] = True
+                        self._snapshot["message"] = (
+                            f"挂单台账持久化失败，已熔断停止后续队列: {save_exc}"
+                        )
             with self._lock:
                 self._snapshot["results"].append(result)
                 summary = self._snapshot["summary"]
@@ -340,10 +393,12 @@ class BatchSellCoordinator:
         valuation: ItemValuation,
         batch: PyramidBatch,
         asset_id: str,
+        strategy: str = "T1",
+        start_acct: Optional[Tuple[int, str]] = None,
     ) -> Dict[str, Any]:
         group = valuation.group
-        if self.ledger.is_blocked(asset_id):
-            cur_status = self.ledger.get_status(asset_id)
+
+        def _skip_result(status_str: str, msg: str) -> Dict[str, Any]:
             return {
                 "assetId": str(asset_id),
                 "hashName": group.market_hash_name,
@@ -353,7 +408,7 @@ class BatchSellCoordinator:
                 "buyerCny": round(float(batch.buyer_pays_cny), 2),
                 "sellerCents": int(batch.seller_receives_cents),
                 "success": False,
-                "status": cur_status or ListedAssetLedger.STATUS_UNVERIFIED,
+                "status": status_str,
                 "outcomeUnknown": False,
                 "skipped": True,
                 "requiresConfirmation": False,
@@ -361,8 +416,51 @@ class BatchSellCoordinator:
                 "needsEmailConfirmation": False,
                 "httpStatus": 0,
                 "sessionExpired": False,
-                "message": f"资产已在锁仓状态 ({cur_status})，发单前二次复核已跳过",
+                "message": msg,
             }
+
+        if getattr(self.ledger, "load_corrupted", False):
+            self._abort_event.set()
+            return _skip_result(
+                ListedAssetLedger.STATUS_UNVERIFIED,
+                "挂单台账文件已损坏，发单前复核已中止",
+            )
+        excl_corrupted, excl_err = PersistenceManager.is_exclusion_file_corrupted(
+            getattr(self.config, "exclusion_file", "")
+        )
+        if excl_corrupted:
+            self._abort_event.set()
+            return _skip_result(
+                ListedAssetLedger.STATUS_FAILED,
+                "自用记忆文件已损坏，发单前复核已中止：" + excl_err,
+            )
+        if getattr(valuation, "quote_is_placeholder", False):
+            return _skip_result(
+                ListedAssetLedger.STATUS_FAILED,
+                "缺少真实有效盘口，发单前复核已跳过",
+            )
+        if (
+            start_acct is not None
+            and callable(self.account_guard)
+            and self.account_guard() != start_acct
+        ):
+            self._abort_event.set()
+            return _skip_result(
+                ListedAssetLedger.STATUS_CANCELLED,
+                "账号已切换或登出，发单前复核已中止",
+            )
+        if self.ledger.is_blocked(asset_id):
+            cur_status = self.ledger.get_status(asset_id)
+            return _skip_result(
+                cur_status or ListedAssetLedger.STATUS_UNVERIFIED,
+                f"资产已在锁仓状态 ({cur_status})，发单前二次复核已跳过",
+            )
+        if callable(self.preflight_item_check):
+            preflight_err = self.preflight_item_check(
+                valuation, batch, str(asset_id), strategy
+            )
+            if preflight_err:
+                return _skip_result(ListedAssetLedger.STATUS_CANCELLED, preflight_err)
         sell = getattr(self.client, "sell_item_structured", None)
         if callable(sell):
             extra_kwargs: Dict[str, Any] = {}
@@ -415,43 +513,52 @@ class BatchSellCoordinator:
 
         status = ListedAssetLedger.STATUS_FAILED
         outcome_unknown = bool(getattr(result, "outcome_unknown", False))
-        if result.success:
-            if result.requires_confirmation:
-                status = ListedAssetLedger.STATUS_PENDING_CONFIRMATION
-                self.ledger.mark_pending(
+        try:
+            if result.success:
+                if result.requires_confirmation:
+                    status = ListedAssetLedger.STATUS_PENDING_CONFIRMATION
+                    self.ledger.mark_pending(
+                        asset_id,
+                        group.market_hash_name,
+                        result.seller_cents,
+                        result.buyer_cny,
+                        result.message,
+                    )
+                else:
+                    status = ListedAssetLedger.STATUS_LISTED
+                    self.ledger.mark_listed(
+                        asset_id,
+                        group.market_hash_name,
+                        result.seller_cents,
+                        result.buyer_cny,
+                        result.message,
+                    )
+            elif outcome_unknown:
+                status = ListedAssetLedger.STATUS_UNVERIFIED
+                self.ledger.mark_unverified(
                     asset_id,
                     group.market_hash_name,
                     result.seller_cents,
                     result.buyer_cny,
-                    result.message,
+                    result.message or "发单结果未知，已锁定待核对",
+                    source="sell_unknown",
                 )
             else:
-                status = ListedAssetLedger.STATUS_LISTED
-                self.ledger.mark_listed(
+                self.ledger.mark_failed(
                     asset_id,
                     group.market_hash_name,
                     result.seller_cents,
                     result.buyer_cny,
                     result.message,
                 )
-        elif outcome_unknown:
-            status = ListedAssetLedger.STATUS_UNVERIFIED
-            self.ledger.mark_unverified(
-                asset_id,
-                group.market_hash_name,
-                result.seller_cents,
-                result.buyer_cny,
-                result.message or "发单结果未知，已锁定待核对",
-                source="sell_unknown",
-            )
-        else:
-            self.ledger.mark_failed(
-                asset_id,
-                group.market_hash_name,
-                result.seller_cents,
-                result.buyer_cny,
-                result.message,
-            )
+        except Exception as save_exc:
+            self._abort_event.set()
+            with self._lock:
+                self._snapshot["aborted"] = True
+                self._snapshot["message"] = (
+                    f"挂单台账持久化失败，已熔断停止后续队列: {save_exc}"
+                )
+            result.message = f"{result.message}（台账写盘失败，队列已熔断: {save_exc}）"
 
         return {
             "assetId": str(asset_id),
