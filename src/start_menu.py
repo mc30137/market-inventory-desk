@@ -316,15 +316,17 @@ def select_start_verbs(verb_names: Any) -> Tuple[Optional[str], Optional[str]]:
 # ---------------------------------------------------------------------------
 
 def _powershell_exe() -> Optional[str]:
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    sys32_ps = os.path.join(
+        system_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
+    )
+    if os.path.exists(sys32_ps):
+        return sys32_ps
     for cand in ("powershell.exe", "pwsh.exe"):
         found = shutil.which(cand)
         if found:
             return found
-    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
-    fallback = os.path.join(
-        system_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
-    )
-    return fallback if os.path.exists(fallback) else None
+    return None
 
 
 def build_powershell_command(script: str) -> List[str]:
@@ -675,14 +677,25 @@ def unpin_launch_icon() -> Dict[str, Any]:
             % (inv_err or "未知错误"),
         }
     verify = get_pin_status()
+    if not verify.get("ok"):
+        return {
+            "ok": False,
+            "supported": True,
+            "pinned": True,
+            "shortcut_path": shortcut_path,
+            "shortcut_exists": True,
+            "verbs": verbs,
+            "message": "已发出取消固定指令，但复核状态失败（%s）。请在开始屏幕确认。"
+            % (verify.get("message") or "未知错误"),
+        }
     still_pinned = bool(verify.get("pinned"))
     return {
-        "ok": True,
+        "ok": not still_pinned,
         "supported": True,
         "pinned": still_pinned,
         "shortcut_path": shortcut_path,
         "shortcut_exists": True,
-        "verbs": verbs,
+        "verbs": verify.get("verbs") or verbs,
         "message": (
             "已取消开始屏幕固定（开始菜单快捷方式保留）。"
             if not still_pinned

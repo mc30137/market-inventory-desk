@@ -85,26 +85,30 @@ class CdpWebSocket:
             path += "?" + parsed.query
 
         self.sock = socket.create_connection((host, port), timeout=timeout)
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        handshake = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.sock.sendall(handshake.encode("ascii"))
+        try:
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            handshake = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            self.sock.sendall(handshake.encode("ascii"))
 
-        resp = b""
-        while b"\r\n\r\n" not in resp:
-            chunk = self.sock.recv(1024)
-            if not chunk:
-                raise RuntimeError("CDP WebSocket handshake closed unexpectedly")
-            resp += chunk
-        header_part, self._buffer = resp.split(b"\r\n\r\n", 1)
-        if b"101" not in header_part.splitlines()[0]:
-            raise RuntimeError(f"CDP WebSocket handshake failed: {header_part[:100]!r}")
+            resp = b""
+            while b"\r\n\r\n" not in resp:
+                chunk = self.sock.recv(1024)
+                if not chunk:
+                    raise RuntimeError("CDP WebSocket handshake closed unexpectedly")
+                resp += chunk
+            header_part, self._buffer = resp.split(b"\r\n\r\n", 1)
+            if b"101" not in header_part.splitlines()[0]:
+                raise RuntimeError(f"CDP WebSocket handshake failed: {header_part[:100]!r}")
+        except Exception:
+            self.close()
+            raise
 
     def send_json(self, payload: Dict[str, Any]) -> None:
         raw = json.dumps(payload).encode("utf-8")

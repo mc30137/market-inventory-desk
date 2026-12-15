@@ -2894,6 +2894,7 @@
         .map(p => ({
           label: p && p.label !== undefined ? String(p.label) : "",
           price: Number(p && p.price),
+          ma7: Number(p && p.ma7),
           volume: Number(p && p.volume) || 0
         }))
         .filter(p => Number.isFinite(p.price) && p.price > 0);
@@ -2905,15 +2906,22 @@
         return;
       }
 
-      // Compute 7-day rolling moving average series (MA7 市场均价走势)
-      const ma7Series = pts.map((_, idx) => {
+      // Prefer backend true 7-calendar-day MA7; fall back to local rolling mean only for legacy rows.
+      const ma7Series = pts.map((pt, idx) => {
+        const backendMa7 = Number(pt && pt.ma7);
+        if (Number.isFinite(backendMa7) && backendMa7 > 0) {
+          return backendMa7;
+        }
         const start = Math.max(0, idx - 6);
         let sum = 0, cnt = 0;
         for (let k = start; k <= idx; k++) {
-          sum += pts[k].price;
-          cnt++;
+          const v = Number(pts[k] && pts[k].price);
+          if (Number.isFinite(v) && v > 0) {
+            sum += v;
+            cnt++;
+          }
         }
-        return cnt > 0 ? sum / cnt : pts[idx].price;
+        return cnt > 0 ? sum / cnt : (Number(pt && pt.price) || 0);
       });
 
       const padT = 18, padB = 28;

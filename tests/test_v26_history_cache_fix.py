@@ -330,7 +330,7 @@ class TestDailyCurveAndCacheSize(unittest.TestCase):
             history=history,
         )
         rows = metrics.to_cache_dict()["history"]
-        self.assertLess(len(rows), 300)
+        self.assertLessEqual(len(rows), 400)
         self.assertGreater(len(rows), 150)
         first = dt.datetime.strptime(rows[0]["ts"], "%Y-%m-%d %H:%M:%S")
         last = dt.datetime.strptime(rows[-1]["ts"], "%Y-%m-%d %H:%M:%S")

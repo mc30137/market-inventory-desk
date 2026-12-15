@@ -250,16 +250,17 @@ class PricePoint:
     volume: int
 
 
-# -- v2.6 layered history decimation -----------------------------------------
-# The old `history[-400:]` cut kept only ~19 days of hourly prints, so the
-# "30-day" chart could never be filled.  Keep the last 7 days at full hourly
-# resolution (vwap_7d / slope_7d / evening-peak volume stay exact) and fold
-# days 7..30 into 6-hour volume-weighted buckets (~92 points).  Total ~260
-# points per item: a full 30-day span in a SMALLER cache file than before.
+# -- v3.0 layered history decimation -----------------------------------------
+# Keep the last 14 days at full hourly resolution so vwap_7d / vwap_14d /
+# p85_14d / p90_14d / dd14 / slope_7d remain bit-identical across cache
+# round-trips. Fold days 14..30 into UTC+8 midnight-aligned 4h buckets
+# (adaptively stepping up to 6h/8h/12h/24h only when total points exceed
+# HISTORY_CACHE_MAX_POINTS so full 30-day span is never truncated).
 HISTORY_CACHE_WINDOW_DAYS = 30
-HISTORY_CACHE_FULL_RES_DAYS = 7
-HISTORY_CACHE_BUCKET_HOURS = 6
+HISTORY_CACHE_FULL_RES_DAYS = 14
+HISTORY_CACHE_BUCKET_HOURS = 4
 HISTORY_CACHE_MAX_POINTS = 400
+_UTC_PLUS_8 = dt.timedelta(hours=8)
 
 
 def _utc_naive(ts: dt.datetime) -> dt.datetime:
@@ -268,35 +269,120 @@ def _utc_naive(ts: dt.datetime) -> dt.datetime:
     return ts
 
 
-def decimate_history_for_cache(history: List[PricePoint]) -> List[PricePoint]:
+def weighted_median_price(pts: List[PricePoint]) -> float:
+    """Volume-weighted median price over finite positive PricePoints."""
+    valid = [
+        p for p in pts
+        if isinstance(p.price_cny, (int, float))
+        and math.isfinite(float(p.price_cny))
+        and float(p.price_cny) > 0.0
+    ]
+    if not valid:
+        return 0.0
+    sp = sorted(valid, key=lambda p: float(p.price_cny))
+    weighted = [
+        (float(p.price_cny), max(0, int(p.volume)))
+        for p in sp
+        if int(p.volume or 0) > 0
+    ]
+    if not weighted:
+        weighted = [(float(p.price_cny), 1) for p in sp]
+    total_w = sum(w for _, w in weighted)
+    half = total_w / 2.0
+    cum = 0
+    for idx, (price, w) in enumerate(weighted):
+        cum += w
+        if cum > half:
+            return price
+        if cum == half:
+            if idx + 1 < len(weighted):
+                return (price + weighted[idx + 1][0]) / 2.0
+            return price
+    return weighted[-1][0]
+
+
+def _bucket_tail_utc8(
+    tail_pts: List[PricePoint], bucket_hours: int
+) -> List[PricePoint]:
+    """Fold tail points into UTC+8 midnight-aligned `bucket_hours` VWAP buckets."""
+    buckets: Dict[dt.datetime, List[PricePoint]] = {}
+    for p in tail_pts:
+        ts_cn = p.timestamp + _UTC_PLUS_8
+        slot_cn = ts_cn.replace(
+            hour=(ts_cn.hour // bucket_hours) * bucket_hours,
+            minute=0,
+            second=0,
+            microsecond=0,
+        )
+        slot_utc = slot_cn - _UTC_PLUS_8
+        buckets.setdefault(slot_utc, []).append(p)
+    out: List[PricePoint] = []
+    for slot in sorted(buckets):
+        group = buckets[slot]
+        vol = sum(max(0, int(p.volume or 0)) for p in group)
+        if vol > 0:
+            price = (
+                sum(float(p.price_cny) * max(0, int(p.volume or 0)) for p in group)
+                / vol
+            )
+        else:
+            price = sum(float(p.price_cny) for p in group) / len(group)
+        out.append(PricePoint(timestamp=slot, price_cny=price, volume=vol))
+    return out
+
+
+def decimate_history_for_cache(
+    history: List[PricePoint], *, now: Optional[dt.datetime] = None
+) -> List[PricePoint]:
     """Layered 30-day decimation used when persisting `metrics.history`."""
     if not history:
         return []
-    pts = sorted(history, key=lambda p: _utc_naive(p.timestamp))
-    anchor = _utc_naive(pts[-1].timestamp)
-    window_start = anchor - dt.timedelta(days=HISTORY_CACHE_WINDOW_DAYS)
-    full_res_start = anchor - dt.timedelta(days=HISTORY_CACHE_FULL_RES_DAYS)
-    kept: List[PricePoint] = []
-    buckets: Dict[dt.datetime, List[PricePoint]] = {}
-    bucket_span = dt.timedelta(hours=HISTORY_CACHE_BUCKET_HOURS)
-    for p in pts:
+    now_ts = _utc_naive(now) if now is not None else dt.datetime.utcnow()
+    valid: List[PricePoint] = []
+    for p in history:
+        try:
+            price = float(p.price_cny)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(price) and price > 0.0):
+            continue
         ts = _utc_naive(p.timestamp)
-        if ts < window_start:
+        if ts > now_ts:
             continue
-        if ts >= full_res_start:
-            kept.append(PricePoint(timestamp=ts, price_cny=p.price_cny, volume=p.volume))
-            continue
-        slot = ts.replace(minute=0, second=0, microsecond=0)
-        slot = slot.replace(hour=(slot.hour // HISTORY_CACHE_BUCKET_HOURS) * HISTORY_CACHE_BUCKET_HOURS)
-        buckets.setdefault(slot, []).append(p)
-    for slot in sorted(buckets):
-        group = buckets[slot]
-        vol = sum(max(0, p.volume) for p in group)
-        if vol > 0:
-            price = sum(p.price_cny * max(0, p.volume) for p in group) / vol
-        else:
-            price = sum(p.price_cny for p in group) / len(group)
-        kept.append(PricePoint(timestamp=slot, price_cny=price, volume=vol))
+        valid.append(
+            PricePoint(
+                timestamp=ts,
+                price_cny=price,
+                volume=max(0, int(p.volume or 0)),
+            )
+        )
+    if not valid:
+        return []
+    valid.sort(key=lambda p: p.timestamp)
+    anchor_ts = min(valid[-1].timestamp, now_ts)
+    window_start = anchor_ts - dt.timedelta(days=HISTORY_CACHE_WINDOW_DAYS)
+    full_res_start = anchor_ts - dt.timedelta(days=HISTORY_CACHE_FULL_RES_DAYS)
+
+    in_win = [p for p in valid if p.timestamp >= window_start]
+    if not in_win:
+        return []
+    med = weighted_median_price(in_win)
+    if med > 0.0:
+        lo, hi = med * 0.25, med * 3.5
+        cleaned = [p for p in in_win if lo <= p.price_cny <= hi]
+        if cleaned:
+            in_win = cleaned
+
+    full_pts = [p for p in in_win if p.timestamp >= full_res_start]
+    tail_pts = [p for p in in_win if p.timestamp < full_res_start]
+
+    chosen_tail: List[PricePoint] = []
+    for bh in (HISTORY_CACHE_BUCKET_HOURS, 6, 8, 12, 24):
+        chosen_tail = _bucket_tail_utc8(tail_pts, bh)
+        if len(full_pts) + len(chosen_tail) <= HISTORY_CACHE_MAX_POINTS:
+            break
+
+    kept = chosen_tail + full_pts
     kept.sort(key=lambda p: p.timestamp)
     if len(kept) > HISTORY_CACHE_MAX_POINTS:
         kept = kept[-HISTORY_CACHE_MAX_POINTS:]
@@ -921,7 +1007,13 @@ class SteamFeeCalculator:
     def buyer_yuan_to_seller(
         cls, buyer_yuan: float, fee_min_cents: Optional[int] = None
     ) -> Tuple[int, float, float]:
-        target_cents = max(1, int(round(float(buyer_yuan) * 100)))
+        try:
+            val = float(buyer_yuan)
+        except (TypeError, ValueError):
+            raise ValueError(f"buyer_yuan must be finite and > 0, got {buyer_yuan!r}")
+        if not (math.isfinite(val) and val > 0.0):
+            raise ValueError(f"buyer_yuan must be finite and > 0, got {buyer_yuan!r}")
+        target_cents = max(1, int(round(val * 100)))
         seller_cents, actual_buyer_cents = cls.buyer_to_seller_cents(
             target_cents, fee_min_cents=fee_min_cents
         )

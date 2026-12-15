@@ -36,12 +36,22 @@ GUI_FILE = os.path.join(PROJECT_ROOT, "steam_autolister_gui.py")
 DIST_EXE = os.path.join(PROJECT_ROOT, "dist", "SteamAutoLister.exe")
 
 # Candidate interpreters, most specific first.
+_LOCAL_PYTHON_ROOT = os.path.join(
+    os.environ.get("LOCALAPPDATA", ""), "Programs", "Python"
+)
 CANDIDATES = [
     sys.executable,
     "python",
     "python3",
     "py",
-    r"C:\Users\30603\AppData\Local\Programs\Python\Python38\python.exe",
+] + (
+    [
+        os.path.join(_LOCAL_PYTHON_ROOT, ver, "python.exe")
+        for ver in ("Python312", "Python311", "Python310", "Python39", "Python38")
+    ]
+    if os.environ.get("LOCALAPPDATA")
+    else []
+) + [
     r"C:\Python38\python.exe",
     r"C:\Python311\python.exe",
     r"C:\Python312\python.exe",
@@ -99,8 +109,6 @@ def ensure_pyinstaller(exe: str) -> None:
 
 
 def main() -> int:
-    if os.name == 'nt':
-        subprocess.run(['taskkill', '/F', '/IM', 'SteamAutoLister.exe'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ap = argparse.ArgumentParser()
     ap.add_argument("--python", help="显式指定带 tkinter 的 Python 解释器")
     ap.add_argument("--check", action="store_true", help="仅检测环境，不打包")
@@ -124,6 +132,13 @@ def main() -> int:
         print("[2/4] 已跳过自检")
 
     ensure_pyinstaller(exe)
+
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "SteamAutoLister.exe"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
     print("[3/4] 编译 SteamAutoLister.exe ...")
     r = subprocess.run(

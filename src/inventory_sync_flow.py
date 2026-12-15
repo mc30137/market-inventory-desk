@@ -10,6 +10,7 @@ The HTTP API can therefore return immediately and the UI can render a real
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, Optional
@@ -96,7 +97,24 @@ class InventorySyncCoordinator:
             currentItemName=name,
         )
 
-    def _run(self, sync_buff: bool, incremental: bool = True) -> None:
+    @staticmethod
+    def _is_rate_limit_message(message: str) -> bool:
+        text = str(message or "")
+        lower = text.lower()
+        return bool(
+            re.search(r"\b429\b", lower)
+            or "限速" in text
+            or "限流" in text
+            or "too many requests" in lower
+            or re.search(r"\brate[\s_-]*limit", lower)
+        )
+
+    def _run(
+        self,
+        sync_buff: bool,
+        incremental: bool = True,
+        force_listing_sync: bool = False,
+    ) -> None:
         try:
             if sync_buff:
                 self._set(
@@ -126,17 +144,24 @@ class InventorySyncCoordinator:
                 totalGroups=0,
                 currentItemName="",
             )
-            ok, message = self.backend.fetch_real_inventory(
-                progress_cb=self._progress,
-                cancel_event=self._cancel_event,
-                incremental=incremental,
-            )
+            try:
+                ok, message = self.backend.fetch_real_inventory(
+                    progress_cb=self._progress,
+                    cancel_event=self._cancel_event,
+                    incremental=incremental,
+                    force_listing_sync=force_listing_sync,
+                )
+            except TypeError:
+                ok, message = self.backend.fetch_real_inventory(
+                    progress_cb=self._progress,
+                    cancel_event=self._cancel_event,
+                    incremental=incremental,
+                )
             if self._cancel_event.is_set():
                 self._finish_cancelled()
                 return
 
-            lower = str(message or "").lower()
-            if not ok and ("429" in lower or "限速" in lower or "rate" in lower):
+            if not ok and self._is_rate_limit_message(message):
                 self._set(
                     state=self.STATE_RATE_LIMITED,
                     ok=False,
@@ -197,6 +222,7 @@ class InventorySyncCoordinator:
         sync_buff: bool = False,
         force_restart: bool = False,
         incremental: bool = True,
+        force_listing_sync: bool = False,
     ) -> Dict[str, Any]:
         """Start one sync job.  A second caller reuses the in-flight job."""
         with self._lock:
@@ -233,7 +259,7 @@ class InventorySyncCoordinator:
             )
             self._thread = threading.Thread(
                 target=self._run,
-                args=(bool(sync_buff), bool(incremental)),
+                args=(bool(sync_buff), bool(incremental), bool(force_listing_sync)),
                 daemon=True,
                 name="SteamAutoFlipInventorySync",
             )
@@ -242,5 +268,5 @@ class InventorySyncCoordinator:
             self._thread.start()
             return self.snapshot()
 
-        self._run(bool(sync_buff), bool(incremental))
+        self._run(bool(sync_buff), bool(incremental), bool(force_listing_sync))
         return self.snapshot()

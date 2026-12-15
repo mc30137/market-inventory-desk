@@ -22,6 +22,7 @@ market listings (/api/market/goods):
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -165,7 +166,12 @@ class PurchaseLedger:
             if m_hash_low and r_hash:
                 if r_hash == m_hash_low:
                     matched.append(rec)
-                continue
+                    continue
+                # Allow clipboard_paste records (including legacy rows where
+                # Chinese names were saved in market_hash_name) to fall through
+                # to Chinese name matching.
+                if rec.source != "clipboard_paste":
+                    continue
             if m_cn_full and r_cn:
                 if r_cn == m_cn_full:
                     matched.append(rec)
@@ -211,7 +217,7 @@ class PurchaseLedger:
         Supports lines like:
           '千瓦武器箱 ¥3.85 × 20 购买成功'
           'Kilowatt Case ¥ 4.02 x 25'
-        Returns number of records added.
+        Returns number of NEW records added (re-pasting the same text is idempotent).
         """
         added = 0
         now_ts = int(time.time())
@@ -219,17 +225,25 @@ class PurchaseLedger:
             r"([^\n\r¥￥]{2,40}?)\s*[¥￥]\s*(\d+(?:\.\d{1,2})?)"
             r"(?:\s*[xX×*]\s*(\d+))?"
         )
+        line_occ: Dict[Tuple[str, str, int], int] = {}
         for idx, match in enumerate(pattern.finditer(raw_text)):
             raw_name = match.group(1).strip(" \t-|·•")
             price = float(match.group(2))
             qty = int(match.group(3)) if match.group(3) else 1
             if price <= 0 or not raw_name:
                 continue
-            oid = f"paste_{now_ts}_{idx}_{raw_name}"
-            self.add_order(
+            sig = (raw_name.lower(), f"{price:.2f}", qty)
+            occ = line_occ.get(sig, 0)
+            line_occ[sig] = occ + 1
+            digest = hashlib.sha256(
+                f"{sig[0]}|{sig[1]}|{sig[2]}|{occ}".encode("utf-8")
+            ).hexdigest()[:16]
+            oid = f"paste_{digest}"
+            is_ascii = all(ord(ch) < 128 for ch in raw_name)
+            is_new = self.add_order(
                 PurchaseOrderRecord(
                     order_id=oid,
-                    market_hash_name=raw_name,
+                    market_hash_name=raw_name if is_ascii else "",
                     market_name_cn=raw_name,
                     unit_price_cny=price,
                     quantity=qty,
@@ -237,7 +251,8 @@ class PurchaseLedger:
                     source="clipboard_paste",
                 )
             )
-            added += 1
+            if is_new:
+                added += 1
         if added > 0:
             self.save()
         return added

@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import http.server
 import json
+import math
 import os
 import random
 import re
@@ -1093,7 +1094,10 @@ class AppleDesktopBackend:
         self._wallet_fee_synced = False
         self._wallet_fee_synced_cookie = ""
         self.client.last_session_auth_failed = False
-        self.client._usd_to_cny_rate = 0.0
+        if hasattr(self.client, "reset_usd_to_cny_rate"):
+            self.client.reset_usd_to_cny_rate()
+        else:
+            self.client._usd_to_cny_rate = 0.0
         self.client.reset_market_channel_state()
         self.client.reset_history_channel_state()
 
@@ -4033,9 +4037,9 @@ class AppleDesktopBackend:
             self.config.steam_proxy_fallback = payload["steam_proxy_fallback"]
         if previous_route != (self.config.steam_direct, self.config.proxy_url, self.config.steam_proxy_fallback):
             self.client._system_read_until = 0.0
-            # A real server cooldown still applies after switching routes.
-            if not self.client.listings_breaker_remaining_sec():
-                self.client.reset_listings_channel_state()
+            # A real server cooldown on either JSON or SSR channel still applies after switching routes.
+            self.client.reset_listings_channel_state(preserve_active_breakers=True)
+            if not self.client.has_active_listings_breaker():
                 self._set_listing_sync_state(
                     state="idle", rateLimited=False, lastError="", phaseText="网络设置已更新"
                 )
@@ -4217,9 +4221,15 @@ class AppleDesktopBackend:
         else:
             t0 = time.time()
             try:
+                enabled_apps = (
+                    self.config.get_enabled_app_ids()
+                    if hasattr(self.config, "get_enabled_app_ids")
+                    else [int(self.config.app_id)]
+                )
+                probe_app_id = int(enabled_apps[0]) if enabled_apps else int(self.config.app_id)
                 url = (
                     f"https://steamcommunity.com/inventory/"
-                    f"{self.config.steam_id}/{self.config.app_id}/{self.config.context_id}?l=schinese&count=20"
+                    f"{self.config.steam_id}/{probe_app_id}/{self.config.context_id}?l=schinese&count=20"
                 )
                 data = self.client.request_json(url)
                 ms = int((time.time() - t0) * 1000)
@@ -4450,40 +4460,81 @@ class AppleDesktopBackend:
 
     @staticmethod
     def _build_ui_daily_history(
-        history: List[Any], days: int = 30
+        history: List[Any],
+        days: int = 30,
+        *,
+        now: Optional[dt.datetime] = None,
     ) -> List[Dict[str, Any]]:
-        """UTC-naive hourly prints -> last `days` LOCAL calendar days.
-
-        The old `m.history[-31:]` sent 31 HOURLY points, so the "30-day" chart
-        spanned ~1.3 days and the frontend's `idx - 6` MA7 was a 7-HOUR mean.
-        Daily bars make that formula a real 7-day moving average again.
-        """
+        """Aggregate UTC prints into local calendar days clipped by calendar lower bound,
+        and attach true 7-calendar-day `ma7` per bar."""
         if not history:
             return []
-        buckets: Dict[str, List[Any]] = {}
+        if now is not None:
+            now_local = now.astimezone() if now.tzinfo is not None else now
+            now_utc = (
+                now.astimezone(dt.timezone.utc).replace(tzinfo=None)
+                if now.tzinfo is not None
+                else dt.datetime.utcnow()
+            )
+        else:
+            now_local = dt.datetime.now()
+            now_utc = dt.datetime.utcnow()
+        today_local = now_local.date()
+        min_day = today_local - dt.timedelta(days=max(1, int(days)) - 1)
+
+        buckets: Dict[dt.date, List[Any]] = {}
         for p in history:
             ts = getattr(p, "timestamp", None)
             if ts is None:
                 continue
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=dt.timezone.utc)
-            local_day = ts.astimezone().strftime("%Y-%m-%d")
-            buckets.setdefault(local_day, []).append(p)
-        out: List[Dict[str, Any]] = []
-        for day in sorted(buckets)[-int(days):]:
-            pts = buckets[day]
+            try:
+                price_f = float(getattr(p, "price_cny", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(price_f) and price_f > 0.0):
+                continue
+            ts_utc_naive = (
+                ts.astimezone(dt.timezone.utc).replace(tzinfo=None)
+                if ts.tzinfo is not None
+                else ts
+            )
+            if ts_utc_naive > now_utc:
+                continue
+            local_date = ts_utc_naive.replace(tzinfo=dt.timezone.utc).astimezone().date()
+            if local_date > today_local:
+                continue
+            buckets.setdefault(local_date, []).append(p)
+
+        day_stats: Dict[dt.date, Tuple[float, int]] = {}
+        for d, pts in buckets.items():
             vol = sum(max(0, int(getattr(p, "volume", 0) or 0)) for p in pts)
             if vol > 0:
-                price = sum(
-                    float(p.price_cny) * max(0, int(getattr(p, "volume", 0) or 0))
-                    for p in pts
-                ) / vol
+                price = (
+                    sum(
+                        float(p.price_cny) * max(0, int(getattr(p, "volume", 0) or 0))
+                        for p in pts
+                    )
+                    / vol
+                )
             else:
                 price = sum(float(p.price_cny) for p in pts) / len(pts)
+            day_stats[d] = (price, vol)
+
+        all_days = sorted(day_stats.keys())
+        out: List[Dict[str, Any]] = []
+        for d in all_days:
+            if d < min_day:
+                continue
+            price, vol = day_stats[d]
+            win_start = d - dt.timedelta(days=6)
+            ma7_prices = [day_stats[x][0] for x in all_days if win_start <= x <= d]
+            ma7 = sum(ma7_prices) / len(ma7_prices) if ma7_prices else price
             out.append(
                 {
-                    "label": dt.datetime.strptime(day, "%Y-%m-%d").strftime("%m-%d"),
+                    "date": d.isoformat(),
+                    "label": d.strftime("%m-%d"),
                     "price": round(price, 4),
+                    "ma7": round(ma7, 4),
                     "volume": vol,
                 }
             )
@@ -4609,6 +4660,32 @@ class AppleDesktopBackend:
                             cancel_event=cancel_event,
                             incremental=incremental,
                         )
+            enabled_app_set = set(
+                self.config.get_enabled_app_ids()
+                if hasattr(self.config, "get_enabled_app_ids")
+                else [int(self.config.app_id)]
+            )
+            failed_apps: Dict[int, str] = dict(
+                getattr(self.client, "last_failed_app_ids", None) or {}
+            )
+            secondary_app_warnings: List[str] = []
+            if failed_apps and self.snapshot_cache.is_valid_for(self.config.steam_id):
+                by_key = {(int(g.app_id), g.market_hash_name): g for g in groups}
+                for cached_v in self.snapshot_cache.snapshot_valuations(excl_set):
+                    cg = cached_v.group
+                    aid_int = int(cg.app_id)
+                    if aid_int not in failed_apps or aid_int not in enabled_app_set:
+                        continue
+                    key = (aid_int, cg.market_hash_name)
+                    if key not in by_key:
+                        groups.append(cg)
+                        by_key[key] = cg
+                for aid_int, err_txt in failed_apps.items():
+                    if aid_int in enabled_app_set:
+                        secondary_app_warnings.append(
+                            f"AppID {aid_int} 库存拉取失败，已暂留上次缓存 ({err_txt})"
+                        )
+
             # Guardrail: if contextid=16 (7-day trade-protected cooldown bucket) had a
             # transient HTTP/429 failure or suspected auth expiry, merge back cached
             # 7-day cooldown assets from self.snapshot_cache so 7-day CD items never vanish!
@@ -4617,16 +4694,22 @@ class AppleDesktopBackend:
                 or getattr(self.client, "last_inventory_auth_suspected_expired", False)
                 or getattr(self.client, "last_session_auth_failed", False)
             ) and self.snapshot_cache.is_valid_for(self.config.steam_id):
-                by_h = {g.market_hash_name: g for g in groups}
+                by_key = {(int(g.app_id), g.market_hash_name): g for g in groups}
                 for cached_v in self.snapshot_cache.snapshot_valuations(excl_set):
                     cg = cached_v.group
+                    if int(cg.app_id) not in enabled_app_set:
+                        continue
                     if not cg.cooldown_asset_ids:
                         continue
-                    if cg.market_hash_name not in by_h:
+                    key = (int(cg.app_id), cg.market_hash_name)
+                    if key not in by_key:
+                        # Fresh contextid=2 did not return marketable assets for this group;
+                        # never resurrect stale marketable asset_ids from cache.
+                        cg.asset_ids = []
                         groups.append(cg)
-                        by_h[cg.market_hash_name] = cg
+                        by_key[key] = cg
                     else:
-                        eg = by_h[cg.market_hash_name]
+                        eg = by_key[key]
                         existing_cd = set(eg.cooldown_asset_ids) | set(eg.asset_ids)
                         for caid in cg.cooldown_asset_ids:
                             if caid not in existing_cd:
@@ -4736,7 +4819,7 @@ class AppleDesktopBackend:
                     tier2_deferred_targets.add(h)
 
             real_vals: List[ItemValuation] = []
-            price_warnings: List[str] = []
+            price_warnings: List[str] = list(secondary_app_warnings)
             hardcoded_failures = 0
             refreshed_price_count = 0
             failed_hashes: set = set()
@@ -4914,7 +4997,7 @@ class AppleDesktopBackend:
                         price_warnings.append(
                             f"{g.market_hash_name}: 订单簿失败，已用最低挂单价 ¥{ask1:.2f}"
                         )
-                    except Exception:
+                    except Exception as exc2:
                         if is_verified_cny_cache:
                             val = ItemValuation.from_cache_dict(cached_entry, g)
                             self.engine.recompute_deadline_for_valuation(val)
@@ -4927,7 +5010,7 @@ class AppleDesktopBackend:
                             if hist_is_fresh_fetch:
                                 val.metrics.history = hist
                             price_warnings.append(
-                                f"{g.market_hash_name}: 实时盘口限流/失败，暂沿用上次缓存价"
+                                f"{g.market_hash_name}: 实时盘口限流/失败 ({exc2})，暂沿用上次缓存价"
                             )
                         else:
                             hardcoded_failures += 1
@@ -4939,7 +5022,14 @@ class AppleDesktopBackend:
                                 [],
                                 None,
                             )
-                            price_warnings.append(f"{g.market_hash_name}: 盘口全部失败 ({exc})")
+                            detail = (
+                                f"价格概览: {exc2}；订单簿: {exc}"
+                                if str(exc2) and str(exc) and str(exc2) != str(exc)
+                                else str(exc2 or exc)
+                            )
+                            price_warnings.append(
+                                f"{g.market_hash_name}: 盘口全部失败 ({detail})"
+                            )
                 if val is not None:
                     if price_refreshed and g.market_hash_name in stale_price_hashes:
                         refreshed_price_count += 1

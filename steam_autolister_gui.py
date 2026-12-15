@@ -77,7 +77,11 @@ def _self_test_stream() -> Tuple[Any, bool]:
       an invisible traceback.
     """
     stream = sys.stdout
-    if stream is not None:
+    if (
+        not getattr(sys, "frozen", False)
+        and sys.__stdout__ is not None
+        and stream is not None
+    ):
         try:
             stream.reconfigure(errors="replace")  # type: ignore[attr-defined]
         except Exception:
@@ -194,91 +198,109 @@ def launch_apple_webview_window(config: AppConfig) -> int:
     server, port = create_apple_http_server(backend, "127.0.0.1", 0)
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
+    closed = False
 
-    is_real_server = isinstance(server, http.server.HTTPServer)
-    if is_real_server:
-        _WaitUntilServerReady("127.0.0.1", port, timeout_sec=3.0)
+    def _shutdown_once() -> None:
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        try:
+            AppleDesktopBackend.join_background_workers(timeout=3.0)
+        except Exception:
+            pass
 
-    url = f"http://127.0.0.1:{port}/"
-
-    # 1. Try pywebview if installed
     try:
-        import webview  # type: ignore
-        webview.create_window(
-            "Steam AutoFlip v1.6.0 — Apple Cupertino",
-            url,
-            width=1420,
-            height=880,
-            min_size=(1120, 720),
-        )
-        webview.start()
-        server.shutdown()
+        is_real_server = isinstance(server, http.server.HTTPServer)
+        if is_real_server:
+            _WaitUntilServerReady("127.0.0.1", port, timeout_sec=3.0)
+
+        url = f"http://127.0.0.1:{port}/"
+
+        # 1. Try pywebview if installed
+        try:
+            import webview  # type: ignore
+            webview.create_window(
+                "Steam AutoFlip v1.6.0 — Apple Cupertino",
+                url,
+                width=1420,
+                height=880,
+                min_size=(1120, 720),
+            )
+            webview.start()
+            return 0
+        except Exception:
+            pass
+
+        # 2. On Windows 11, launch native Edge WebView2 App Mode (--app=...)
+        if sys.platform == "win32":
+            edge_candidates = [
+                shutil.which("msedge"),
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ]
+            for exe in edge_candidates:
+                if exe and os.path.exists(exe):
+                    try:
+                        base_dir = (
+                            os.environ.get("LOCALAPPDATA")
+                            or os.environ.get("TEMP")
+                            or os.getcwd()
+                        )
+                        profile_dir = os.path.join(
+                            base_dir, "SteamAutoFlip", "edge-app-profile"
+                        )
+                        os.makedirs(profile_dir, exist_ok=True)
+                        proc = subprocess.Popen(
+                            [
+                                exe,
+                                f"--app={url}",
+                                "--window-size=1420,880",
+                                "--disable-extensions",
+                                "--no-first-run",
+                                "--no-default-browser-check",
+                                "--no-service-autorun",
+                                "--disable-background-mode",
+                                "--disable-background-timer-throttling",
+                                "--disable-renderer-backgrounding",
+                                "--disable-features=msEdgeStartupBoost",
+                                "--proxy-bypass-list=<-loopback>",
+                                f"--remote-debugging-port={cdp_port}",
+                                f"--remote-allow-origins=http://127.0.0.1:{cdp_port}",
+                                f"--user-data-dir={profile_dir}",
+                            ]
+                        )
+                        proc.wait()
+                        if is_real_server:
+                            wait_for_window_lifecycle(backend)
+                        return 0
+                    except Exception:
+                        pass
+
+        # 3. Fallback to Tkinter or default browser
+        if TK_AVAILABLE:
+            _shutdown_once()
+            import tkinter as tk
+
+            root = tk.Tk()
+            _app = SteamAutoListerApp(root, config)
+            root.mainloop()
+            return 0
+
+        webbrowser.open(url)
+        if is_real_server:
+            wait_for_window_lifecycle(backend, startup_grace_sec=60.0)
         return 0
-    except Exception:
-        pass
-
-    # 2. On Windows 11, launch native Edge WebView2 App Mode (--app=...)
-    if sys.platform == "win32":
-        edge_candidates = [
-            shutil.which("msedge"),
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        ]
-        for exe in edge_candidates:
-            if exe and os.path.exists(exe):
-                try:
-                    base_dir = (
-                        os.environ.get("LOCALAPPDATA")
-                        or os.environ.get("TEMP")
-                        or os.getcwd()
-                    )
-                    profile_dir = os.path.join(
-                        base_dir, "SteamAutoFlip", "edge-app-profile"
-                    )
-                    os.makedirs(profile_dir, exist_ok=True)
-                    proc = subprocess.Popen(
-                        [
-                            exe,
-                            f"--app={url}",
-                            "--window-size=1420,880",
-                            "--disable-extensions",
-                            "--no-first-run",
-                            "--no-default-browser-check",
-                            "--no-service-autorun",
-                            "--disable-background-mode",
-                            "--disable-features=msEdgeStartupBoost",
-                            "--proxy-bypass-list=<-loopback>",
-                            f"--remote-debugging-port={cdp_port}",
-                            f"--remote-allow-origins=http://127.0.0.1:{cdp_port}",
-                            f"--user-data-dir={profile_dir}",
-                        ]
-                    )
-                    proc.wait()
-                    # CRITICAL FIX: If msedge.exe handed off to a background Edge
-                    # process and returned in ~0.1s, DO NOT kill the HTTP server!
-                    # Keep the server alive via the frontend heartbeat watchdog!
-                    if is_real_server:
-                        wait_for_window_lifecycle(backend)
-                    server.shutdown()
-                    return 0
-                except Exception:
-                    pass
-
-    # 3. Fallback to Tkinter or default browser
-    if TK_AVAILABLE:
-        server.shutdown()
-        import tkinter as tk
-
-        root = tk.Tk()
-        _app = SteamAutoListerApp(root, config)
-        root.mainloop()
-        return 0
-
-    webbrowser.open(url)
-    if is_real_server:
-        wait_for_window_lifecycle(backend, startup_grace_sec=60.0)
-    server.shutdown()
-    return 0
+    finally:
+        _shutdown_once()
 
 
 def _ensure_safe_stdio_for_windowed_exe() -> None:

@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from statistics import median
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.cdp_auto_auth import is_steam_cookie_expired, parse_steam_jwt_expiry
@@ -221,9 +222,11 @@ class SteamClient(ListingPatrolMixin):
         # v1.8: adaptive read burst window (burst first, then sustained).
         self._read_req_count: int = 0
         self.last_protected_context_error: str = ""
+        self.last_failed_app_ids: Dict[int, str] = {}
         self.last_inventory_auth_suspected_expired: bool = False
         self.last_session_auth_failed: bool = False
         self._usd_to_cny_rate: float = 0.0
+        self._usd_to_cny_samples: List[float] = []
         self.last_ctx2_total_count: int = 0
         self._last_ctx2_asset_count: int = 0
         self.nameid_cache: Dict[str, int] = dict(BUILTIN_ITEM_NAMEIDS)
@@ -480,13 +483,26 @@ class SteamClient(ListingPatrolMixin):
             or self.listings_breaker_remaining_sec() > 0
         )
 
-    def reset_listings_channel_state(self) -> None:
-        self._listings_available = None
-        self._listings_breaker_until = 0.0
-        self._listings_ssr_available = None
-        self._listings_ssr_breaker_until = 0.0
-        self.last_listings_rate_limited = False
-        self.last_listings_error = ""
+    def reset_listings_channel_state(
+        self, preserve_active_breakers: bool = False
+    ) -> None:
+        now = time.time()
+        if not preserve_active_breakers or now >= self._listings_breaker_until:
+            self._listings_available = None
+            self._listings_breaker_until = 0.0
+        if not preserve_active_breakers or now >= self._listings_ssr_breaker_until:
+            self._listings_ssr_available = None
+            self._listings_ssr_breaker_until = 0.0
+        if not self.has_active_listings_breaker():
+            self.last_listings_rate_limited = False
+            self.last_listings_error = ""
+
+    def has_active_listings_breaker(self) -> bool:
+        """Return True if EITHER JSON or SSR listings channel has an unexpired 429 cooldown."""
+        return (
+            not self._listings_query_channel_open()
+            or not self._listings_ssr_channel_open()
+        )
 
     def _listings_query_channel_open(self) -> bool:
         if self._listings_available is False:
@@ -777,17 +793,18 @@ class SteamClient(ListingPatrolMixin):
         }
 
     def _fetch_context_assets(
-        self, context_id: int, strict: bool = True, app_id: Optional[int] = None
+        self,
+        context_id: int,
+        strict: bool = True,
+        app_id: Optional[int] = None,
+        *,
+        is_primary_app: Optional[bool] = None,
+        fast_retry: bool = False,
     ) -> Tuple[List[Dict[str, Any]], Dict[Tuple[str, str], Dict[str, Any]]]:
-        """Fetch one inventory context (2 = normal, 16 = trade protected).
-
-        `contextid=16` is an owner-private endpoint: it needs the logged-in
-        cookies plus an inventory `Referer`.  A failure there must not abort
-        the whole sync, hence `strict=False`, while recording
-        `self.last_protected_context_error` so cached 7-day CD items are preserved.
-        """
+        """Fetch one inventory context (2 = normal, 16 = trade protected)."""
         target_app_id = int(app_id or self.config.app_id)
-        is_primary_app = target_app_id == int(self.config.app_id)
+        if is_primary_app is None:
+            is_primary_app = target_app_id == int(self.config.app_id)
         assets_all: List[Dict[str, Any]] = []
         desc_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
         start_assetid: Optional[str] = None
@@ -797,7 +814,7 @@ class SteamClient(ListingPatrolMixin):
         headers = self._inventory_referer()
         headers["X-Requested-With"] = "XMLHttpRequest"
         request_kwargs: Dict[str, Any] = {"extra_headers": headers}
-        if not strict:
+        if not strict or fast_retry:
             # Allow 2 attempts so a single 429 or transient timeout after contextid=2
             # actually retries once instead of immediately dropping all 7-day CD items.
             request_kwargs.update(
@@ -873,6 +890,7 @@ class SteamClient(ListingPatrolMixin):
 
         self.last_inventory_auth_suspected_expired = False
         self.last_protected_context_error = ""
+        self.last_failed_app_ids = {}
         self.last_ctx2_total_count = 0
         self._last_ctx2_asset_count = 0
 
@@ -881,20 +899,24 @@ class SteamClient(ListingPatrolMixin):
             if hasattr(self.config, "get_enabled_app_ids")
             else [int(self.config.app_id)]
         )
+        primary_app_id = int(enabled_apps[0]) if enabled_apps else int(self.config.app_id)
         desc_by_ctx: Dict[Tuple[int, int, str, str], Dict[str, Any]] = {}
         tagged: List[Tuple[Dict[str, Any], int, int]] = []
-        seen: Set[str] = set()
+        seen: Set[Tuple[int, str]] = set()
         any_app_succeeded = False
         primary_error: Optional[Exception] = None
         protected_ctx = int(getattr(self.config, "trade_protected_context_id", 16) or 16)
 
         for aid in enabled_apps:
             aid_int = int(aid)
-            is_primary = aid_int == int(self.config.app_id)
+            is_primary = aid_int == primary_app_id
             if is_primary:
                 try:
                     assets_all, desc_map = self._fetch_context_assets(
-                        int(self.config.context_id), strict=True
+                        int(self.config.context_id),
+                        strict=True,
+                        app_id=aid_int,
+                        is_primary_app=True,
                     )
                     any_app_succeeded = True
                     self._last_ctx2_asset_count = len(assets_all)
@@ -906,30 +928,37 @@ class SteamClient(ListingPatrolMixin):
                         )
                 except Exception as exc:
                     primary_error = exc
+                    self.last_failed_app_ids[aid_int] = str(exc)
                     assets_all, desc_map = [], {}
             else:
                 try:
                     assets_all, desc_map = self._fetch_context_assets(
-                        int(self.config.context_id), strict=False, app_id=aid_int
+                        int(self.config.context_id),
+                        strict=True,
+                        app_id=aid_int,
+                        is_primary_app=False,
+                        fast_retry=True,
                     )
                     any_app_succeeded = True
-                except Exception:
+                except Exception as exc:
+                    self.last_failed_app_ids[aid_int] = str(exc)
                     assets_all, desc_map = [], {}
 
             for k, v in desc_map.items():
                 desc_by_ctx[(aid_int, int(self.config.context_id), k[0], k[1])] = v
             for a in assets_all:
                 asset_id_str = str(a.get("assetid"))
-                if asset_id_str in seen:
+                seen_key = (aid_int, asset_id_str)
+                if seen_key in seen:
                     continue
-                seen.add(asset_id_str)
+                seen.add(seen_key)
                 tagged.append((a, aid_int, int(self.config.context_id)))
 
             # Trade-protected context (contextid=16) applies to CS2 (730) only.
             if aid_int == 730 and protected_ctx and protected_ctx != int(self.config.context_id):
                 try:
                     tp_assets, tp_desc = self._fetch_context_assets(
-                        protected_ctx, strict=False, app_id=730
+                        protected_ctx, strict=False, app_id=730, is_primary_app=True
                     )
                 except Exception:
                     tp_assets, tp_desc = [], {}
@@ -937,9 +966,10 @@ class SteamClient(ListingPatrolMixin):
                     desc_by_ctx[(aid_int, protected_ctx, k[0], k[1])] = v
                 for a in tp_assets:
                     asset_id_str = str(a.get("assetid"))
-                    if asset_id_str in seen:
+                    seen_key = (aid_int, asset_id_str)
+                    if seen_key in seen:
                         continue
-                    seen.add(asset_id_str)
+                    seen.add(seen_key)
                     tagged.append((a, aid_int, protected_ctx))
 
         if not any_app_succeeded and primary_error is not None:
@@ -1043,6 +1073,8 @@ class SteamClient(ListingPatrolMixin):
 
             group = groups[m_hash]
             asset_id = str(a["assetid"])
+            if asset_id in group.asset_ids or asset_id in group.cooldown_asset_ids:
+                continue
             if marketable:
                 group.asset_ids.append(asset_id)
             else:
@@ -1182,33 +1214,85 @@ class SteamClient(ListingPatrolMixin):
                 self.last_session_auth_failed = True
         return None
 
+    FX_USD_TO_CNY_MIN = 6.2
+    FX_USD_TO_CNY_MAX = 7.8
+    FX_LOCK_MIN_SAMPLES = 3
+
+    def reset_usd_to_cny_rate(self) -> None:
+        self._usd_to_cny_rate = 0.0
+        self._usd_to_cny_samples = []
+
+    @staticmethod
+    def _recent_usd_ref_price(pts: List[PricePoint]) -> float:
+        """Compute recent 24h volume-weighted average USD price to resist single-print spikes."""
+        valid = [
+            p for p in pts
+            if math.isfinite(float(p.price_cny)) and float(p.price_cny) > 0.0
+        ]
+        if not valid:
+            return 0.0
+        end_ts = valid[-1].timestamp
+        cutoff = end_ts - dt.timedelta(hours=24)
+        win = [p for p in valid if p.timestamp >= cutoff]
+        if len(win) < 2:
+            win = valid[-24:]
+        vol = sum(max(0, int(p.volume or 0)) for p in win)
+        if vol > 0:
+            return (
+                sum(float(p.price_cny) * max(0, int(p.volume or 0)) for p in win)
+                / vol
+            )
+        return sum(float(p.price_cny) for p in win) / len(win)
+
     def _resolve_usd_to_cny_rate(
         self,
         market_hash_name: str,
         usd_ref_price: float,
         app_id: Optional[int] = None,
     ) -> float:
-        """Infer live USD->CNY FX rate when an unauthenticated Steam endpoint returns USD."""
-        if 5.5 <= self._usd_to_cny_rate <= 9.0:
-            return self._usd_to_cny_rate
-        if usd_ref_price <= 0:
-            return 0.0
-        try:
-            cny_price = float(
-                self.fetch_price_overview(
-                    market_hash_name, fast_mode=True, app_id=app_id
-                )
-                or 0.0
+        """Infer live USD->CNY FX rate via median_price / 24h-USD-VWAP and multi-sample median."""
+        if (
+            self.FX_USD_TO_CNY_MIN <= self._usd_to_cny_rate <= self.FX_USD_TO_CNY_MAX
+            and (
+                not self._usd_to_cny_samples
+                or len(self._usd_to_cny_samples) >= self.FX_LOCK_MIN_SAMPLES
             )
-        except Exception:
-            return 0.0
-        if cny_price <= 0:
-            return 0.0
-        rate = cny_price / float(usd_ref_price)
-        if 5.5 <= rate <= 9.0:
-            self._usd_to_cny_rate = round(rate, 4)
+        ):
             return self._usd_to_cny_rate
-        return 0.0
+        if not (math.isfinite(float(usd_ref_price)) and float(usd_ref_price) > 0.0):
+            return round(float(median(self._usd_to_cny_samples)), 4) if self._usd_to_cny_samples else 0.0
+        try:
+            try:
+                cny_price = float(
+                    self.fetch_price_overview(
+                        market_hash_name,
+                        fast_mode=True,
+                        app_id=app_id,
+                        prefer_median=True,
+                    )
+                    or 0.0
+                )
+            except TypeError:
+                cny_price = float(
+                    self.fetch_price_overview(
+                        market_hash_name, fast_mode=True, app_id=app_id
+                    )
+                    or 0.0
+                )
+        except Exception:
+            if self._usd_to_cny_samples:
+                return round(float(median(self._usd_to_cny_samples)), 4)
+            return 0.0
+        if not (math.isfinite(cny_price) and cny_price > 0.0):
+            return round(float(median(self._usd_to_cny_samples)), 4) if self._usd_to_cny_samples else 0.0
+        rate = cny_price / float(usd_ref_price)
+        if self.FX_USD_TO_CNY_MIN <= rate <= self.FX_USD_TO_CNY_MAX:
+            self._usd_to_cny_samples.append(round(rate, 4))
+            med_rate = round(float(median(self._usd_to_cny_samples)), 4)
+            if len(self._usd_to_cny_samples) >= self.FX_LOCK_MIN_SAMPLES:
+                self._usd_to_cny_rate = med_rate
+            return med_rate
+        return round(float(median(self._usd_to_cny_samples)), 4) if self._usd_to_cny_samples else 0.0
 
     @staticmethod
     def _parse_compact_order_rows(flat: List[Any]) -> List[Tuple[float, int]]:
@@ -1332,9 +1416,14 @@ class SteamClient(ListingPatrolMixin):
         )
 
     def fetch_price_overview(
-        self, market_hash_name: str, fast_mode: bool = False, app_id: Optional[int] = None
+        self,
+        market_hash_name: str,
+        fast_mode: bool = False,
+        app_id: Optional[int] = None,
+        *,
+        prefer_median: bool = False,
     ) -> float:
-        """Lightweight real ask1 fallback (lowest listing price) from Steam."""
+        """Lightweight real ask1 (or median_price) fallback from Steam."""
         if not self._priceoverview_channel_open():
             raise RuntimeError("价格概览通道处于 429 限流保护期")
         target_app_id = int(app_id or self.config.app_id)
@@ -1364,7 +1453,10 @@ class SteamClient(ListingPatrolMixin):
             raise
         if not data.get("success"):
             raise RuntimeError(f"价格概览查询失败: {market_hash_name}")
-        raw_orig = str(data.get("lowest_price") or data.get("median_price") or "").strip()
+        if prefer_median:
+            raw_orig = str(data.get("median_price") or data.get("lowest_price") or "").strip()
+        else:
+            raw_orig = str(data.get("lowest_price") or data.get("median_price") or "").strip()
         if not raw_orig:
             raise RuntimeError(f"价格概览无有效价格: {market_hash_name}")
         if int(getattr(self.config, "currency", 23) or 23) == 23:
@@ -1503,7 +1595,7 @@ class SteamClient(ListingPatrolMixin):
                                 self.last_session_auth_failed = True
                                 fx = self._resolve_usd_to_cny_rate(
                                     market_hash_name,
-                                    pts[-1].price_cny,
+                                    self._recent_usd_ref_price(pts),
                                     app_id=target_app_id,
                                 )
                                 if fx > 0:
@@ -1572,7 +1664,9 @@ class SteamClient(ListingPatrolMixin):
             if prefix and "¥" not in prefix and "￥" not in prefix:
                 if "$" in prefix:
                     fx = self._resolve_usd_to_cny_rate(
-                        market_hash_name, pts[-1].price_cny, app_id=target_app_id
+                        market_hash_name,
+                        self._recent_usd_ref_price(pts),
+                        app_id=target_app_id,
                     )
                     if fx > 0:
                         for pt in pts:
