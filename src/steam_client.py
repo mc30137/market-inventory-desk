@@ -32,7 +32,9 @@ from src.models import (
     BUILTIN_ITEM_NAMEIDS,
     AppConfig,
     InventoryGroup,
+    OrderBookTiers,
     OrderTier,
+    PriceHistory,
     PricePoint,
     SellResult,
     extract_response_diagnostics,
@@ -1341,6 +1343,26 @@ class SteamClient(ListingPatrolMixin):
                 rows.append((round(price, 2), qty))
         return rows
 
+    @staticmethod
+    def _best_bid(book: Dict[str, Any]) -> Tuple[float, int]:
+        """Read one buy level; the summary price alone proves no quantity."""
+        def positive_integer(raw: Any) -> int:
+            # Exact cents and quantities only. Never truncate fractional input
+            # or treat JSON true as a one-unit order.
+            digits = str(raw).strip()
+            if not re.fullmatch(r"[0-9]{1,15}", digits):
+                return 0
+            return int(digits)
+
+        summary = positive_integer(book.get("amtMaxBuyOrder"))
+        rows = book.get("rgCompactBuyOrders")
+        if not isinstance(rows, list) or len(rows) < 2:
+            return summary / 100, 0
+        price, quantity = positive_integer(rows[0]), positive_integer(rows[1])
+        if not price or (summary and summary != price):
+            return summary / 100, 0
+        return price / 100, quantity
+
     def fetch_orderbook(
         self, market_hash_name: str, fast_mode: bool = False, app_id: Optional[int] = None
     ) -> Tuple[List[OrderTier], float]:
@@ -1414,17 +1436,7 @@ class SteamClient(ListingPatrolMixin):
                 )
             )
 
-        buy_rows = self._parse_compact_order_rows(
-            book.get("rgCompactBuyOrders") or []
-        )
-        bid1 = buy_rows[0][0] if buy_rows else 0.0
-        if bid1 <= 0:
-            try:
-                amt_max_buy = book.get("amtMaxBuyOrder")
-                if amt_max_buy is not None and float(amt_max_buy) > 0:
-                    bid1 = round(float(amt_max_buy) / 100.0, 2)
-            except (TypeError, ValueError):
-                bid1 = 0.0
+        bid1, bid1_volume = self._best_bid(book)
 
         # Extremely thin books can omit the compact ladder; keep a real ask1
         # from amtMinSellOrder instead of falling back to a hard-coded price.
@@ -1443,7 +1455,7 @@ class SteamClient(ListingPatrolMixin):
                 tiers = []
         if not tiers:
             raise RuntimeError(f"订单簿为空: {market_hash_name}")
-        return tiers, bid1
+        return OrderBookTiers(tiers, bid1, bid1_volume), bid1
 
     def _priceoverview_channel_open(self) -> bool:
         return time.time() >= self._priceoverview_breaker_until
@@ -1596,6 +1608,8 @@ class SteamClient(ListingPatrolMixin):
                 if isinstance(payload, dict) and payload.get("success") is False:
                     self._trip_history_breaker()
                 rows = payload.get("prices") if isinstance(payload, dict) else None
+                if rows == [] and payload.get("success") in (True, 1):
+                    return PriceHistory([], "no_trades")
                 for row in rows or []:
                     try:
                         if isinstance(row, dict):
@@ -1687,6 +1701,8 @@ class SteamClient(ListingPatrolMixin):
             if self._is_429_error(exc):
                 self._trip_legacy_history_breaker()
             raise
+        if data.get("prices") == [] and data.get("success") in (True, 1):
+            return PriceHistory([], "no_trades")
         # v2.6: 400 hourly prints only covered ~19 days; 1200 matches the new
         # endpoint and gives the engine a full 30-day window in memory.
         for row in (data.get("prices") or [])[-1200:]:

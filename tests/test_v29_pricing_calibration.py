@@ -185,9 +185,11 @@ class TestPricingGuards(unittest.TestCase):
     def test_deadline_floor_is_strategy_specific_and_reversible(self):
         cfg = AppConfig(min_price_cny=9.50, target_sell_by_date="2026-12-08 13:00")
         engine = SmartPricingEngine(cfg)
-        v = self.quote(cfg=cfg)
+        # v3.4 no longer drops from 10 to the unverified 9.00 bid.
+        # Place ask at the floor so the one-cent undercut still tests the guard.
+        v = self.quote(ask=9.50, cfg=cfg)
         engine.recompute_deadline_for_valuation(v, now=self.now)
-        self.assertEqual(v.deadline_buyer_cny, 9)
+        self.assertEqual(v.deadline_buyer_cny, 9.49)
         for item in (v, ItemValuation.from_cache_dict(v.to_cache_dict(), v.group)):
             self.assertFalse(item.get_active_batches("DEADLINE", True))
             self.assertTrue(item.get_reference_batches("DEADLINE", True))

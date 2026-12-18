@@ -72,7 +72,11 @@ class TradingSafety(TradingFixture):
         item = self.be.inspect_market_item(self.NAME, assumed_buy_cost_cny=3.95)
         self.assertTrue(item["isMarketWatch"] and item["quoteIsPlaceholder"])
         self.assertGreaterEqual(len(item["history"]), 20)
+        self.assertTrue(item["historyIsIllustrative"])
         watch = self.be.market_watch_valuations[self.NAME]
+        self.assertEqual(watch.metrics.history, [])
+        self.assertEqual(watch.metrics.bid1_cny, 0)
+        self.assertEqual(watch.metrics.daily_volume_7d, 0)
         self.assertEqual(watch.quote_source, "catalog_default")
         self.assertTrue(watch.quote_is_placeholder)
         self.assertIs(self.be.valuations[0], self.val)

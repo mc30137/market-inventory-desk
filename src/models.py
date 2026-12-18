@@ -276,11 +276,28 @@ class OrderTier:
     cumulative_volume: int
 
 
+class OrderBookTiers(list):
+    """Keep buy depth on the same response as the sell tiers, never on the shared client."""
+
+    def __init__(self, tiers: List[OrderTier], bid1_cny: float, bid1_volume: int):
+        super().__init__(tiers)
+        self.bid1_cny = bid1_cny
+        self.bid1_volume = bid1_volume
+
+
 @dataclass
 class PricePoint:
     timestamp: dt.datetime
     price_cny: float
     volume: int
+
+
+class PriceHistory(list):
+    """A failed/partial read can retain an older curve without claiming a fresh sample."""
+
+    def __init__(self, points: List[PricePoint], status: str):
+        super().__init__(points)
+        self.status = status
 
 
 # -- v3.0 layered history decimation -----------------------------------------
@@ -461,6 +478,24 @@ class MarketMetrics:
     cross_platform_ratio: Optional[float] = None
     history: List[PricePoint] = field(default_factory=list)
     tiers: List[OrderTier] = field(default_factory=list)
+    history_status: str = "unavailable"
+    bid1_volume: int = 0
+
+    @property
+    def limit_upside(self) -> bool:
+        return self.history_status != "sufficient" and self.regime in ("RALLY", "CRASH_REBOUND")
+
+    @property
+    def history_note(self) -> str:
+        return {
+            "sufficient": "",
+            "no_trades": "低置信度：接口返回无成交记录",
+            "sparse": "低置信度：近期成交样本不足",
+        }.get(self.history_status, "低置信度：缺少有效历史响应")
+
+    @property
+    def upside_limit_reason(self) -> str:
+        return f"{self.history_note}，不外推上涨或反弹，沿用 T+1 基准价"
 
     # -- v1.7 inventory snapshot serialization -----------------------------
     def to_cache_dict(self) -> Dict[str, Any]:
@@ -469,8 +504,8 @@ class MarketMetrics:
         for f in dataclasses.fields(self):
             if f.name == "history":
                 data["history"] = history_to_cache_rows(self.history)
-            elif f.name == "tiers":
-                continue  # order walls are only needed for the live evaluation
+            elif f.name in ("tiers", "bid1_volume"):
+                continue  # cached depth cannot confirm current buying capacity
             else:
                 data[f.name] = getattr(self, f.name)
         return data
@@ -479,12 +514,17 @@ class MarketMetrics:
     def from_cache_dict(cls, data: Dict[str, Any]) -> "MarketMetrics":
         kwargs: Dict[str, Any] = {}
         for f in dataclasses.fields(cls):
-            if f.name in ("history", "tiers"):
+            if f.name in ("history", "tiers", "bid1_volume"):
                 continue
             value = data.get(f.name)
             if value is None:
                 value = f.default if f.default is not dataclasses.MISSING else 0.0
             kwargs[f.name] = value
+        if kwargs["history_status"] not in ("sufficient", "sparse", "no_trades", "unavailable"):
+            kwargs["history_status"] = "unavailable"
+        if "history_status" not in data:
+            # Older snapshots could contain a synthetic bid derived from ask1.
+            kwargs["bid1_cny"] = 0.0
         history: List[PricePoint] = []
         for row in data.get("history") or []:
             try:
@@ -682,7 +722,8 @@ class ItemValuation:
             return False
 
     def override_allowed(self, config_floor_cny: float = 0.0) -> bool:
-        if self.quote_is_placeholder or self.halted_by_circuit_breaker:
+        if (self.quote_is_placeholder or self.halted_by_circuit_breaker
+                or not math.isfinite(self.metrics.ask1_cny) or self.metrics.ask1_cny <= 0):
             return False
         if not (self.override_buyer_cny and self.override_buyer_cny > 0):
             return False
@@ -699,10 +740,12 @@ class ItemValuation:
         self, strategy: str, enable_pyramid: bool
     ) -> List[PyramidBatch]:
         cap = max(1, int(getattr(self, "max_listings_per_item", 25) or 25))
+        # A valuation may outlive a cooldown or inventory transition.
+        locked = set(self.group.cooldown_asset_ids) | set(self.group.trade_protected_asset_ids)
+        assets = [a for a in self.group.asset_ids[:cap] if a not in locked]
+        if not assets:
+            return []
         if self.override_buyer_cny and self.override_buyer_cny > 0:
-            assets = list(self.group.asset_ids[:cap])
-            if not assets:
-                return []
             s_cents, s_yuan, b_yuan = SteamFeeCalculator.buyer_yuan_to_seller(
                 self.override_buyer_cny
             )
@@ -717,16 +760,17 @@ class ItemValuation:
                 )
             ]
         st = strategy.upper()
-        if st == "DEADLINE" and self.batches_deadline:
+        if st == "DEADLINE" and (self.deadline_date or self.batches_deadline):
             raw_batches = self.batches_deadline
         elif st == "T14":
             raw_batches = self.batches_t14
         else:
             raw_batches = self.batches_t1
         capped_batches = []
+        available = set(assets)
         remaining = cap
         for batch in raw_batches:
-            asset_ids = batch.asset_ids[:remaining]
+            asset_ids = [aid for aid in batch.asset_ids if aid in available][:remaining]
             if asset_ids:
                 capped_batches.append(dataclasses.replace(batch, asset_ids=asset_ids))
                 remaining -= len(asset_ids)
@@ -757,14 +801,19 @@ class ItemValuation:
     def get_active_batches(
         self, strategy: str, enable_pyramid: bool, reservation_floor_cny: float = 0.0
     ) -> List[PyramidBatch]:
-        if self.quote_is_placeholder or self.halted_by_circuit_breaker:
+        if (self.quote_is_placeholder or self.halted_by_circuit_breaker
+                or not math.isfinite(self.metrics.ask1_cny) or self.metrics.ask1_cny <= 0):
             return []
         if self.override_buyer_cny and self.override_buyer_cny > 0:
             if not self.override_allowed(reservation_floor_cny):
                 return []
         elif self.reservation_blocks(strategy):
             return []
-        return self._raw_active_batches(strategy, enable_pyramid)
+        batches = self._raw_active_batches(strategy, enable_pyramid)
+        floor = max(self.reservation_floor_cny, reservation_floor_cny)
+        if floor > 0 and any(b.buyer_pays_cny < floor for b in batches):
+            return []
+        return batches
 
     def get_unit_buyer_price(self, strategy: str) -> float:
         if self.override_buyer_cny and self.override_buyer_cny > 0:
@@ -956,8 +1005,15 @@ class ItemValuation:
         t14_s = float(data.get("t14_seller_cny") or 0.0)
         if t14_b > 0:
             _, t14_s, t14_b = SteamFeeCalculator.buyer_yuan_to_seller(t14_b)
+        if metrics.limit_upside:
+            t14_s, t14_b = t1_s, t1_b
         dl_b = float(data.get("deadline_buyer_cny") or t1_b or 0.0)
         dl_s = float(data.get("deadline_seller_cny") or t1_s or 0.0)
+        # Pre-v3.4 plans can contain the old 88% cliff. They cannot become
+        # executable before the backend recomputes the deadline in local time.
+        legacy_deadline = bool(data.get("deadline_date")) and "history_status" not in (data.get("metrics") or {})
+        if legacy_deadline:
+            dl_b = dl_s = 0.0
         if dl_b > 0:
             _, dl_s, dl_b = SteamFeeCalculator.buyer_yuan_to_seller(dl_b)
         min_qty = int(data.get("pyramid_min_qty") or 4)
@@ -966,7 +1022,7 @@ class ItemValuation:
             specs = data.get(key) or []
             # Proportional reslicing can leave the last unit at the highest premium.
             # Regenerate from the original base whenever the executable size changes.
-            if sum(int(row.get("count") or 0) for row in specs) != len(assets):
+            if metrics.limit_upside or sum(int(row.get("count") or 0) for row in specs) != len(assets):
                 return build_pyramid_batches(group, base, metrics, horizon, cap, min_qty)
             return cls._reslice_batches(specs, assets)
 
@@ -980,7 +1036,7 @@ class ItemValuation:
             t1_reason=str(data.get("t1_reason") or ""),
             t14_buyer_cny=t14_b,
             t14_seller_cny=t14_s,
-            t14_reason=str(data.get("t14_reason") or ""),
+            t14_reason=metrics.upside_limit_reason if metrics.limit_upside else str(data.get("t14_reason") or ""),
             quote_is_placeholder=bool(data.get("quote_is_placeholder") or data.get("currency_verified") is False),
             quote_source=str(data.get("quote_source") or ""),
             reservation_floor_cny=float(data.get("reservation_floor_cny") or 0.0),
@@ -1002,10 +1058,10 @@ class ItemValuation:
             deadline_missed_by_cooldown=bool(data.get("deadline_missed_by_cooldown")),
             deadline_buyer_cny=dl_b,
             deadline_seller_cny=dl_s,
-            deadline_reason=str(data.get("deadline_reason") or ""),
+            deadline_reason="待重新计算截止日价格" if legacy_deadline else str(data.get("deadline_reason") or ""),
             # Deadline plans are recomputed against local time by the engine.
             # Until then a changed quantity uses only the cached deadline base.
-            batches_deadline=(
+            batches_deadline=[] if legacy_deadline else (
                 cls._reslice_batches(data.get("batches_deadline") or [], assets)
                 if sum(int(row.get("count") or 0) for row in data.get("batches_deadline") or []) == len(assets)
                 else build_pyramid_batches(group, dl_b, metrics, "T1", cap, cap + 1)
@@ -1179,6 +1235,14 @@ class SteamFeeCalculator:
         )
 
     @classmethod
+    def attainable_buyer_at_least(cls, minimum_cents: int) -> int:
+        """First attainable buyer price at or above a markdown limit, in cents."""
+        seller, buyer = cls.buyer_to_seller_cents(minimum_cents)
+        if buyer < minimum_cents:
+            return cls.seller_to_buyer_cents(seller + cls.DEFAULT_CURRENCY_INCREMENT_CENTS)
+        return buyer
+
+    @classmethod
     def buyer_yuan_to_seller(
         cls, buyer_yuan: float, fee_min_cents: Optional[int] = None
     ) -> Tuple[int, float, float]:
@@ -1209,7 +1273,7 @@ def build_pyramid_batches(
     tot = len(assets)
     if tot == 0 or base_buyer <= 0:
         return []
-    if tot < min_qty:
+    if tot < min_qty or metrics.limit_upside:
         sc, sy, by = SteamFeeCalculator.buyer_yuan_to_seller(base_buyer)
         return [PyramidBatch(1, assets, by, sy, sc, "单档基准价(100%)")]
 

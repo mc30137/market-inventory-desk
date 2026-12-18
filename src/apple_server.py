@@ -61,7 +61,7 @@ from src.listing_patrol_mixin import (
 )
 from src import start_menu as start_menu_helper
 from src.models import ledger_listing_timestamp, supported_kwargs
-from src.models import AppConfig, InventoryGroup, ItemValuation, MarketMetrics, OrderTier, PricePoint, SellResult, SteamFeeCalculator
+from src.models import AppConfig, InventoryGroup, ItemValuation, MarketMetrics, OrderTier, PriceHistory, PricePoint, SellResult, SteamFeeCalculator
 from src.pricing import SmartPricingEngine
 from src.steam_client import HOT_MARKET_CATALOG, SteamClient
 from src.storage import (
@@ -1250,6 +1250,11 @@ class AppleDesktopBackend:
                 batch is not None and batch.buyer_pays_cny < floor
             ):
                 return "已触发防卖飞熔断或低于心理底价，发单前复核已跳过"
+            if strategy == "DEADLINE" and batch is not None and not any(
+                aid in map(str, b.asset_ids) and b.seller_receives_cents == batch.seller_receives_cents
+                for b in allowed
+            ):
+                return "截止日报价已变化，请复核后重新提交"
         return None
 
     @staticmethod
@@ -1764,11 +1769,13 @@ class AppleDesktopBackend:
                         skip_relist = True
                     elif dl_dt is not None and "临期" in reason:
                         self.engine.recompute_deadline_for_valuation(val, now=now_local)
-                        cand_buyer = (
-                            min(val.deadline_buyer_cny, undercut)
-                            if val.deadline_buyer_cny > 0
-                            else undercut
-                        )
+                        # Keep the deadline engine's fee-aware limit. Subtracting
+                        # another cent here can jump multiple wallet steps.
+                        ask_ceiling = SteamFeeCalculator.attainable_buyer_at_least(round(ask1 * 100)) / 100
+                        cand_buyer = min(val.deadline_buyer_cny, ask_ceiling)
+                        if cand_buyer <= 0 or val.deadline_below_reservation:
+                            skip_relist = True
+                            cand_buyer = ask1
                     elif "阴跌" in reason or "大跌" in reason:
                         cand_buyer = (
                             min(val.t1_buyer_cny, undercut)
@@ -2594,7 +2601,7 @@ class AppleDesktopBackend:
             if ask1 <= 0:
                 if cached_entry and isinstance(cached_entry.get("metrics"), dict):
                     ask1 = float(cached_entry["metrics"].get("ask1_cny") or 0.0)
-                    bid1 = float(cached_entry["metrics"].get("bid1_cny") or 0.0)
+                    bid1 = 0.0  # no live buy side on a fallback quote
                     if ask1 > 0:
                         using_cached_quote = True
                         has_verified_ask1 = (
@@ -2620,8 +2627,6 @@ class AppleDesktopBackend:
                         or avg_listed_buyer
                         or 5.0
                     )
-            if bid1 <= 0:
-                bid1 = round(ask1 * 0.94, 2)
             if not tiers:
                 tiers = [
                     OrderTier(price_cny=round(ask1, 2), tier_volume=20, cumulative_volume=20),
@@ -2633,9 +2638,6 @@ class AppleDesktopBackend:
             else:
                 hist = self._stored_history(h)
                 hist_fetched_at = self.snapshot_cache.history_fetched_at(h)
-                hist_fresh = False
-            if not hist or len(hist) < 2:
-                hist = self._synthesize_fallback_history(ask1)
                 hist_fresh = False
 
             if grp.unit_buy_cost_cny <= 0:
@@ -3195,8 +3197,10 @@ class AppleDesktopBackend:
                         self._remember_fresh_history(h, hist, True)
                     return {"ok": False, "refreshed": False, "skippedReason": "fetch_failed",
                             "error": last_err or "盘口拉取失败"}
-                if not hist or len(hist) < 2 or current.history_fetched_at > hist_fetched_at:
+                if current.history_fetched_at > hist_fetched_at:
                     hist, hist_fetched_at = current.metrics.history, current.history_fetched_at
+                elif len(hist) < 2 and current.metrics.history:
+                    hist = PriceHistory(current.metrics.history, getattr(hist, "status", "unavailable"))
                 new_val = self.engine.evaluate_item(current.group, tiers, bid1, hist, ext)
                 new_val.quote_source = quote_source
                 new_val.history_fetched_at = hist_fetched_at
@@ -4204,7 +4208,7 @@ class AppleDesktopBackend:
         if not quote_is_real:
             quote_source = "catalog_default"
             ask1 = float(cat_meta.get("defaultAskCny") or 6.50)
-            bid1 = round(ask1 * 0.95, 2)
+            bid1 = 0.0
         if not tiers and ask1 > 0:
             tiers = [
                 OrderTier(price_cny=round(ask1, 2), tier_volume=18, cumulative_volume=18),
@@ -4218,7 +4222,6 @@ class AppleDesktopBackend:
         history, hist_fetched_at, hist_fresh = self._resolve_history(h, target_app_id)
         real_history = history if history and len(history) >= 2 else []
         if not real_history:
-            history = self._synthesize_fallback_history(ask1)
             hist_fresh = False
 
         # 3. Resolve BUFF / manual / estimated purchase cost for discount ratio comparison
@@ -4258,7 +4261,11 @@ class AppleDesktopBackend:
             for idx, existing in enumerate(self.valuations):
                 if not quote_is_real or (existing.group.app_id, existing.group.market_hash_name) != (target_app_id, h):
                     continue
-                history_for_trade = real_history or existing.metrics.history
+                history_for_trade = history
+                if not real_history and existing.metrics.history:
+                    history_for_trade = PriceHistory(
+                        existing.metrics.history, getattr(history, "status", "unavailable")
+                    )
                 updated = self.engine.evaluate_item(
                     existing.group, real_tiers, real_bid, history_for_trade, ext_min
                 )
@@ -4346,6 +4353,10 @@ class AppleDesktopBackend:
         for idx, (is_market_watch, is_my_listed_only, v) in enumerate(combined_entries):
             g = v.group
             m = v.metrics
+            # Illustrative data belongs only to the watch chart, never to
+            # valuation metrics, the inventory cache or relist decisions.
+            illustrative = is_market_watch and len(m.history) < 2
+            chart_history = self._synthesize_fallback_history(m.ask1_cny) if illustrative else m.history
             unit_cost = (
                 getattr(v, "effective_cost_cny", 0.0)
                 or g.unit_buy_cost_cny
@@ -4530,6 +4541,10 @@ class AppleDesktopBackend:
                     "costSource": getattr(v, "cost_source", "") or "估算成本",
                     "ask1": m.ask1_cny,
                     "bid1": m.bid1_cny,
+                    "bid1Volume": m.bid1_volume,
+                    "historyStatus": m.history_status,
+                    "historyNote": m.history_note,
+                    "limitUpside": m.limit_upside,
                     "vwap7d": m.vwap_7d,
                     "p85_14d": m.p85_14d,
                     "dailyVol": m.daily_volume_7d,
@@ -4554,7 +4569,8 @@ class AppleDesktopBackend:
                     "quoteSource": v.quote_source,
                     "batches": current_batches,
                     "batchesMatrix": matrix,
-                    "history": self._build_ui_daily_history(m.history, days=30),
+                    "historyIsIllustrative": illustrative,
+                    "history": self._build_ui_daily_history(chart_history, days=30),
                     **forecast,
                 }
             )
@@ -4626,6 +4642,8 @@ class AppleDesktopBackend:
                     it["myPendingCount"],
                     it["myUnverifiedCount"],
                     round(float(it["ask1"] or 0.0), 4),
+                    it["bid1"], it["bid1Volume"], it["historyStatus"],
+                    it["deadlineBuyer"], it["t14Buyer"],
                     int(float(it["priceCachedAt"] or 0.0)),
                     round(float(it["unitBuyCost"] or 0.0), 4),
                     round(float(it["overrideBuyer"] or 0.0), 4),
@@ -5420,7 +5438,9 @@ class AppleDesktopBackend:
             return list(hist), time.time(), True
         # Failure: keep the previous curve AND its previous fetch time, so the
         # next sync still sees it as stale and retries (never "renewed").
-        return (cached or self._stored_history(hash_name)), prev_fetched, False
+        status = "sparse" if hist else getattr(hist, "status", "unavailable")
+        curve = cached or self._stored_history(hash_name) or hist or []
+        return PriceHistory(curve, status), prev_fetched, False
 
     def _remember_fresh_history(
         self, hash_name: str, history: List[Any], freshly_fetched: bool
@@ -5948,12 +5968,11 @@ class AppleDesktopBackend:
                             else 10.0
                         )
                     )
-                    est_bid1 = round(est_ask1 * 0.92, 2)
                     prov_val = self.engine.evaluate_item(
                         g,
                         [OrderTier(price_cny=est_ask1, tier_volume=10, cumulative_volume=10)],
-                        est_bid1,
-                        self._synthesize_fallback_history(est_ask1),
+                        0.0,
+                        [],
                         None,
                     )
                     prov_val.cost_source = cost_source

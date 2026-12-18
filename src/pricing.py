@@ -52,6 +52,23 @@ class SmartPricingEngine:
     def __init__(self, config: AppConfig):
         self.config = config
 
+    def _history_status(
+        self, history: List[PricePoint], p7: List[PricePoint], now: dt.datetime, daily_vol: float
+    ) -> str:
+        """Evidence for extrapolation, not a probability of execution."""
+        status = getattr(history, "status", "")
+        if status in ("no_trades", "unavailable", "sparse"):
+            return status
+        if not history:
+            return "unavailable"
+        # Reuse the liquidity threshold for skipping dust and the minimum
+        # number of independent daily buckets needed by the trend fit.
+        ages = [(now - _to_utc_naive(p.timestamp)).total_seconds() for p in p7 if p.volume > 0]
+        if (daily_vol < 5 or len({int(age // 86400) for age in ages}) < 3
+                or min(ages) > self.config.history_stale_tail_sec):
+            return "sparse"
+        return "sufficient"
+
     @staticmethod
     def _vwap(pts: List[PricePoint]) -> float:
         vol = sum(p.volume for p in pts)
@@ -234,10 +251,13 @@ class SmartPricingEngine:
         *, now: Optional[dt.datetime] = None,
     ) -> ItemValuation:
         _min_buyer_cny = SteamFeeCalculator.min_buyer_cny()
+        bid1 = _finite_pos(bid1)
+        depth = getattr(tiers, "bid1_volume", 0)
+        if not (bid1 and bid1 == getattr(tiers, "bid1_cny", None)
+                and type(depth) is int and depth > 0):
+            depth = 0
         tiers = [t for t in (tiers or []) if _finite_pos(t.price_cny) > 0.0]
         ask1 = _finite_pos(tiers[0].price_cny) if tiers else 0.0
-        bid1_clean = _finite_pos(bid1)
-        bid1 = bid1_clean if bid1_clean > 0.0 else round(ask1 * 0.85, 2)
         ext_cash_clean = _finite_pos(ext_cash)
         ext_cash = ext_cash_clean if ext_cash_clean > 0.0 else None
         # PricePoint times and the optional replay clock are UTC. Deadlines are local.
@@ -353,6 +373,8 @@ class SmartPricingEngine:
         metrics = MarketMetrics(
             ask1_cny=ask1,
             bid1_cny=bid1,
+            bid1_volume=depth,
+            history_status=self._history_status(history, p7, now_ts, d_vol),
             vwap_24h=vwap_24h,
             vwap_7d=vwap_7d,
             vwap_14d=vwap_14d,
@@ -464,6 +486,9 @@ class SmartPricingEngine:
             effective_history_floor = min(effective_history_floor, t1_cap)
         t1_b = max(_min_buyer_cny, effective_history_floor, t1_b)
         t14_b = max(t1_b, t14_b)
+        if metrics.limit_upside:
+            t14_b = t1_b
+            t14_r = metrics.upside_limit_reason
         _, t1_s, t1_b_act = SteamFeeCalculator.buyer_yuan_to_seller(t1_b)
         _, t14_s, t14_b_act = SteamFeeCalculator.buyer_yuan_to_seller(t14_b)
 
@@ -535,6 +560,29 @@ class SmartPricingEngine:
                 continue
         return None
 
+    @staticmethod
+    def _near_ask_quote(
+        metrics: MarketMetrics, qty: int, days: float, net_days: float
+    ) -> Tuple[float, str]:
+        """Stay within the old one/two-cent undercut range even across fee gaps."""
+        ask = round(metrics.ask1_cny * 100)
+        bid = round(_finite_pos(metrics.bid1_cny) * 100)
+        urgency = min(1.0, max(0.0, 1 - days / 0.5, 1 - net_days / 0.25))
+        if metrics.history_status != "sufficient":
+            note = metrics.history_note
+        elif not bid or not metrics.bid1_volume:
+            note = "买一深度未知"
+        elif metrics.bid1_volume < qty:
+            note = "买一数量不足以覆盖本批"
+        else:
+            note = ""
+        # Without enough evidence never accelerate the entire batch. With
+        # adequate depth, interpolate in cents and round the discount once.
+        budget = 1 if note else 1 + int(urgency + 0.5)
+        target = max(ask - budget, min(ask, bid), SteamFeeCalculator.min_buyer_cents())
+        attainable = SteamFeeCalculator.attainable_buyer_at_least(target)
+        return attainable / 100, note
+
     def compute_deadline_plan(
         self,
         group: InventoryGroup,
@@ -549,11 +597,11 @@ class SmartPricingEngine:
         1. Whether the item is still in 7-day trade protection (`cooldown_until`),
            so effective selling window = `deadline_dt - max(now, unlock_dt)`.
         2. Daily turnover volume vs holding quantity (`absorption_days`).
-        3. Continuous horizon interpolation between emergency undercut (`ask1 - 0.01`),
-           `T+1` (24h fast clearing), and `T+14` (14-day peak).
+        3. Time interpolation between a bounded near-ask quote, T+1 and T+14.
         """
-        _min_buyer_cny = SteamFeeCalculator.min_buyer_cny()
         now_dt = now or dt.datetime.now()
+        if now_dt.tzinfo is not None:
+            now_dt = now_dt.astimezone().replace(tzinfo=None)
         raw_date = str(
             getattr(group, "target_sell_by_date", "")
             or getattr(self.config, "target_sell_by_date", "")
@@ -597,75 +645,66 @@ class SmartPricingEngine:
                 unlock_dt = now_dt + dt.timedelta(days=max(0.5, est_days))
 
         effective_days = (deadline_dt - unlock_dt).total_seconds() / 86400.0
-        daily_vol = float(metrics.daily_volume_7d or 0.0)
-        if daily_vol <= 0:
-            daily_vol = 5.0
         qty = group.marketable_quantity if group.marketable_quantity > 0 else max(1, int(group.quantity or 1))
-        absorption_days = min(30.0, qty / max(0.5, daily_vol * 0.25))
-        net_window_days = effective_days - max(0.0, absorption_days - 0.4)
+        net_window_days = effective_days
+        if metrics.history_status == "sufficient" and metrics.daily_volume_7d > 0:
+            absorption_days = min(30.0, qty / (metrics.daily_volume_7d * 0.25))
+            net_window_days -= max(0.0, absorption_days - 0.4)
 
-        ask1 = max(_min_buyer_cny, float(metrics.ask1_cny or t1_b_act))
-        bid1 = float(metrics.bid1_cny or 0.0)
-        undercut_ask = max(_min_buyer_cny, round(ask1 - 0.01, 2))
+        batch_size = min(qty, max(1, int(self.config.max_listings_per_item or 25)))
+        near_ask, caution = self._near_ask_quote(metrics, batch_size, effective_days, net_window_days)
         missed_by_cooldown = False
 
         if group.marketable_quantity == 0 and group.cooldown_quantity > 0 and effective_days < 0:
             missed_by_cooldown = True
-            target_b = undercut_ask
+            target_b = near_ask
             reason = (
                 f"⚠️ 冷却解冻({group.cooldown_until or '约7天后'})晚于截止日({raw_date})，"
-                f"无法赶在该日期前上架；解冻后建议压卖一(¥{target_b:.2f})极速出货"
-            )
-            flat_only = True
-        elif effective_days <= 0.5 or net_window_days <= 0.25:
-            urgent_price = max(
-                _min_buyer_cny,
-                bid1 if (bid1 > 0 and bid1 >= ask1 * 0.88) else max(_min_buyer_cny, round(ask1 - 0.02, 2)),
-            )
-            target_b = min(undercut_ask, urgent_price)
-            reason = (
-                f"[🔥 距截止日({raw_date})仅剩{max(0.0, effective_days*24):.1f}h·临期必出] "
-                f"压卖一/贴求购(¥{target_b:.2f})单档全推，防错过促销降价"
+                f"无法赶在该日期前上架；解冻后请重新查看盘口"
             )
             flat_only = True
         elif net_window_days <= 1.8:
-            target_b = min(t1_b_act, undercut_ask)
-            reason = (
-                f"[⚡ 距截止日({raw_date})有效售期{effective_days:.1f}天·抢跑必出] "
-                f"压当前卖一1分(¥{target_b:.2f})单档插队优先成交"
-            )
+            target_b = near_ask
+            remaining = "已到期" if effective_days <= 0 else f"剩余 {effective_days * 24:.1f} 小时"
+            reason = f"[截止日 {raw_date} · {remaining}] 贴近卖一单档报价，成交时间不确定"
             flat_only = True
         elif net_window_days <= 3.0:
-            target_b = t1_b_act
-            reason = (
-                f"[📅 距截止日({raw_date})有效售期{effective_days:.1f}天·T+1档] "
-                f"锚定24h晚间波峰价(¥{target_b:.2f})稳健出清"
-            )
+            alpha = (net_window_days - 1.8) / (3.0 - 1.8)
+            target_b = round(near_ask + alpha * (t1_b_act - near_ask), 2)
+            reason = f"[截止日 {raw_date}] 在临期价与 T+1 之间按剩余时间插值"
             flat_only = False
         elif net_window_days < 11.0:
             alpha = min(1.0, max(0.0, (net_window_days - 3.0) / 8.0))
             target_b = round(t1_b_act + alpha * (t14_b_act - t1_b_act), 2)
             reason = (
                 f"[📅 距截止日({raw_date})有效售期{effective_days:.1f}天·按期插值] "
-                f"按剩余窗口在T+1与T+14间取{int(round(alpha*100))}%分位(¥{target_b:.2f})"
+                f"按剩余窗口从 T+1 向 T+14 插值 {int(round(alpha*100))}%"
             )
             flat_only = False
         else:
             target_b = t14_b_act
             reason = (
                 f"[📅 距截止日({raw_date})有效售期{effective_days:.1f}天·窗口充裕] "
-                f"采用T+14双周波峰价(¥{target_b:.2f})最大化到手余额"
+                f"采用 T+14 基准价"
             )
             flat_only = False
 
-        sc, sy, by = SteamFeeCalculator.buyer_yuan_to_seller(target_b)
+        # An ask between wallet steps may have no attainable price in the
+        # markdown budget. Longer horizons must not drop through that gap.
+        sc, sy, by = SteamFeeCalculator.buyer_yuan_to_seller(max(near_ask, target_b))
+        if near_ask > metrics.ask1_cny and by == near_ask:
+            reason += "｜钱包步长限制，采用卖一上方相邻可挂价"
+        reason += f"｜实际买家价 ¥{by:.2f}"
+        note = caution if flat_only else metrics.history_note
+        if note:
+            reason += f"｜{note}，建议人工复核"
         blocked = bool(reservation_cny and by < reservation_cny)
         if blocked:
-            reason += f"｜实际买家价¥{by:.2f}低于设定底价¥{reservation_cny:.2f}，暂停截止日上架"
+            reason += f"｜低于设定底价 ¥{reservation_cny:.2f}，暂停截止日上架"
         if flat_only:
             assets = group.asset_ids[: max(1, int(self.config.max_listings_per_item or 25))]
             batches_dl = (
-                [PyramidBatch(1, assets, by, sy, sc, f"截止日必出单档({raw_date})")]
+                [PyramidBatch(1, assets, by, sy, sc, f"截止日单档({raw_date})")]
                 if assets
                 else []
             )

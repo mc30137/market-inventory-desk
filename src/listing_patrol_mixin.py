@@ -239,7 +239,7 @@ def patrol_decision(
         ):
             return (
                 True,
-                f"⏰ 临期必出改价：距促销截止仅剩 {max(0.0, hours_left):.1f} 小时仍未成交，主动撤单并降价抢跑",
+                f"⏰ 临期改价：距截止日仅剩 {max(0.0, hours_left):.1f} 小时仍未成交，主动撤单并复核报价",
             )
         if (
             hours_left <= float(urgent_hours)

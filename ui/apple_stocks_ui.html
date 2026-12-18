@@ -178,8 +178,8 @@
           <button id="segT14" type="button" class="segmented-btn px-2.5 py-1.5 whitespace-nowrap">
             T+14 (双周波峰)
           </button>
-          <button id="segDeadline" type="button" class="segmented-btn px-2.5 py-1.5 whitespace-nowrap" title="按设定的促销截止日期智能定价，临期未售出自动撤单降价抢跑">
-            📅 截止日必出
+          <button id="segDeadline" type="button" class="segmented-btn px-2.5 py-1.5 whitespace-nowrap" title="按剩余时间调整建议价，不能保证按期成交。自动撤单需启用巡检。">
+            📅 截止日定价
           </button>
         </div>
 
@@ -511,7 +511,7 @@
               <div id="cooldownT14Total" class="text-[11px] text-[#0051D5] font-medium">本项合计 ¥--</div>
             </div>
             <div id="cdBoxDeadline" class="p-2.5 rounded-xl bg-white/80 border border-transparent">
-              <div id="cooldownDlLabel" class="text-[11px] text-[#86868B]">📅 截止日必出 到手/件</div>
+              <div id="cooldownDlLabel" class="text-[11px] text-[#86868B]">📅 截止日定价 到手/件</div>
               <div id="cooldownDlUnit" class="text-base font-bold text-[#1D1D1F]">¥--</div>
               <div id="cooldownDlTotal" class="text-[11px] text-[#C93400] font-medium">本项合计 ¥--</div>
             </div>
@@ -557,7 +557,7 @@
           <div class="flex flex-wrap items-center gap-3">
             <span class="inline-flex items-center gap-1.5 font-semibold text-[#1D1D1F]">
               <span class="w-2.5 h-2.5 rounded-full bg-[#34C759] inline-block"></span>
-              <span>30日市场成交价走势</span>
+              <span id="marketHistoryTitle">30日市场成交价走势</span>
             </span>
             <span class="inline-flex items-center gap-1.5 font-medium text-[#0051D5]">
               <span class="w-3 border-t-2 border-dashed border-[#0051D5] inline-block"></span>
@@ -1347,7 +1347,10 @@
         : stratBuyer;
       const effectiveQty = item.isMarketWatch ? Math.max(1, item.quantity || 10) : item.quantity;
 
-      if (!state.enablePyramid || effectiveQty < 4 || (item.overrideBuyer && item.overrideBuyer > 0)) {
+      // Without a backend matrix, only show the supplied reference price
+      // for guarded trends and time-dependent deadline plans.
+      if (strat === "DEADLINE" || item.limitUpside || !state.enablePyramid ||
+          effectiveQty < 4 || (item.overrideBuyer && item.overrideBuyer > 0)) {
         const fee = buyerYuanToSeller(baseBuyer);
         return [{
           tier: 1,
@@ -3355,7 +3358,16 @@
       return state.items.find(i => i.id === state.selectedId) || state.items[0];
     }
 
+    function formatBestBid(item) {
+      const price = Number(item.bid1);
+      if (!(price > 0) || !Number.isFinite(price)) return "暂无";
+      const depth = Number(item.bid1Volume);
+      const quantity = Number.isSafeInteger(depth) && depth > 0 ? depth + " 件" : "深度未知";
+      return "¥" + price.toFixed(2) + "（" + quantity + "）";
+    }
+
     function renderDetailPanel() {
+      document.getElementById("marketHistoryTitle").textContent = "30日市场成交价走势";
       const item = getSelectedItem();
       if (!item) {
         renderMyActiveListingsCard({});
@@ -3458,7 +3470,7 @@
               ? `${stratTag} ${v.cooldown.activeDiscount.toFixed(2)} 折`
               : (v.sellableQty > 0 ? `${stratTag} ${v.ratio10.toFixed(2)} 折` : `${stratTag} ${activeRecRatio.toFixed(2)} 折`))));
       document.getElementById("detailNetSub").innerHTML = item.isMarketWatch
-        ? `<span class="text-[#0051D5]">🌐 <strong>市场实时看盘</strong> · 当前市场卖一 <strong>¥${item.ask1.toFixed(2)}</strong> (税后 ¥${ask1Net.toFixed(2)}) · 求购一 <strong>¥${item.bid1.toFixed(2)}</strong> · ${escapeHtml(stratTag)}建议卖价 <strong>¥${activeRecBuyer.toFixed(2)}</strong> (税后到手 <strong>¥${activeRecNet.toFixed(2)}</strong>/件 · 按买价 ¥${item.unitBuyCost.toFixed(2)} 折合 <strong>${activeRecRatio.toFixed(2)} 折</strong>)</span>`
+        ? `<span class="text-[#0051D5]">🌐 <strong>市场实时看盘</strong> · 当前市场卖一 <strong>¥${item.ask1.toFixed(2)}</strong> (税后 ¥${ask1Net.toFixed(2)}) · 求购一 <strong>${escapeHtml(formatBestBid(item))}</strong> · ${escapeHtml(stratTag)}建议卖价 <strong>¥${activeRecBuyer.toFixed(2)}</strong> (税后到手 <strong>¥${activeRecNet.toFixed(2)}</strong>/件 · 按买价 ¥${item.unitBuyCost.toFixed(2)} 折合 <strong>${activeRecRatio.toFixed(2)} 折</strong>)</span>`
         : (item.excludedSelfUse
           ? `<span class="text-[#86868B]">🔒 已设为自用保留，不计入预计总余额 · 参考买家价 <strong>¥${refV.unitBuyer.toFixed(2)}</strong> · 预计税后 <strong>¥${refV.unitNet.toFixed(2)}</strong>/件</span>`
           : (item.belowReservation
@@ -3479,7 +3491,7 @@
           document.getElementById("cooldownT14Unit").textContent = `¥${v.cooldown.unitT14.toFixed(2)}/件 (${v.cooldown.discountT14.toFixed(2)}折)`;
           document.getElementById("cooldownT14Total").textContent = `${cooldownQty} 件总到手 ¥${v.cooldown.cooldownT14.toFixed(2)}`;
           const dlDate = item.deadlineDate || state.targetSellByDate || "";
-          document.getElementById("cooldownDlLabel").textContent = dlDate ? `📅 截止日(${dlDate.slice(5)}) 到手/件` : "📅 截止日必出 到手/件";
+          document.getElementById("cooldownDlLabel").textContent = dlDate ? `📅 截止日(${dlDate.slice(5)}) 到手/件` : "📅 截止日定价 到手/件";
           document.getElementById("cooldownDlUnit").textContent = `¥${v.cooldown.unitDl.toFixed(2)}/件 (${v.cooldown.discountDl.toFixed(2)}折)`;
           document.getElementById("cooldownDlTotal").textContent = item.deadlineMissedByCooldown
             ? `⚠️ 解冻晚于截止日 · 合计 ¥${v.cooldown.cooldownDl.toFixed(2)}`
@@ -3493,8 +3505,11 @@
         }
       }
 
-      document.getElementById("askWallPreviewText").textContent = `当前卖一 ¥${item.ask1.toFixed(2)} · 求购一 ¥${item.bid1.toFixed(2)} · 日均销量 ${formatVolume(item.dailyVol)} 件`;
+      document.getElementById("askWallPreviewText").textContent = `当前卖一 ¥${item.ask1.toFixed(2)} · 求购一 ${formatBestBid(item)} · 日均销量 ${formatVolume(item.dailyVol)} 件${item.historyNote ? " · " + item.historyNote : ""}`;
 
+      if (item.historyIsIllustrative) {
+        document.getElementById("marketHistoryTitle").textContent = "示意曲线 · 缺少真实成交历史，不参与定价";
+      }
       // Populate hidden algorithm diagnostics popover
       const diagBox = document.getElementById("algoDiagnosticsContent");
       const firstBatchCents = v.batches[0] ? v.batches[0].sellerCents : (refBatches[0] ? refBatches[0].sellerCents : 0);
@@ -3581,7 +3596,7 @@
       const ask1El = document.getElementById("legendAsk1Text");
       if (ask1El) ask1El.textContent = `当前市场卖一 ¥${Number(item.ask1 || 0).toFixed(2)} (税后 ¥${ask1Net.toFixed(2)})`;
       const bid1El = document.getElementById("legendBid1Text");
-      if (bid1El) bid1El.textContent = `市场求购一 ¥${Number(item.bid1 || 0).toFixed(2)}`;
+      if (bid1El) bid1El.textContent = `市场求购一 ${formatBestBid(item)}`;
       const recEl = document.getElementById("legendRecSellPill");
       if (recEl) {
         recEl.textContent = `${stratTag}建议卖价 ¥${activeRecBuyer.toFixed(2)} (税后 ¥${activeRecNet.toFixed(2)}${activeRecRatio > 0 ? ` · ${activeRecRatio.toFixed(2)}折` : ""})`;
@@ -3606,7 +3621,9 @@
       if (spreadBadge) {
         const spread = Math.max(0, Number(item.ask1 || 0) - Number(item.bid1 || 0));
         const spreadPct = item.ask1 > 0 ? (spread / item.ask1) * 100 : 0;
-        spreadBadge.textContent = `卖一/求购价差 ¥${spread.toFixed(2)} (${spreadPct.toFixed(1)}%)`;
+        spreadBadge.textContent = item.bid1 > 0 && item.ask1 > 0
+          ? `卖一/求购价差 ¥${spread.toFixed(2)} (${spreadPct.toFixed(1)}%)`
+          : "买卖价差暂无";
       }
       const tiersGrid = document.getElementById("marketOrderTiersGrid");
       if (!tiersGrid) return;
@@ -4020,7 +4037,7 @@
             const d = new Date(Date.now() + 7 * 86400000);
             targetDate = d.toISOString().slice(0, 10);
           }
-          persistStrategyAndDeadline("DEADLINE", targetDate, `📅 已切换至「截止日必出 (${targetDate || "未设日期"})」定价模式`);
+          persistStrategyAndDeadline("DEADLINE", targetDate, `📅 已切换至「截止日定价 (${targetDate || "未设日期"})」定价模式`);
         });
       }
       if (inputGlobalDate) {
@@ -4809,7 +4826,10 @@
         const pendingQty = state.items.reduce((acc, i) => acc + Number(i.pendingQuantity || 0), 0);
         const listedQty = state.items.reduce((acc, i) => acc + Number(i.listedQuantity || 0), 0);
 
+        const reviewCount = activeItems.filter(i => i.historyNote ||
+          (state.strategy === "DEADLINE" && i.deadlineDate && !(i.bid1Volume >= batchQty(i)))).length;
         document.getElementById("batchSummaryBox").innerHTML = `
+          ${reviewCount ? `<div class="text-[#9A5300]">${reviewCount} 个品种的历史或买单深度不足，建议先复核报价。</div>` : ""}
           <div class="flex justify-between"><span>当前启用策略:</span><strong>${escapeHtml(state.strategy)} (${state.enablePyramid ? "金字塔阶梯分批" : "单档基准"})</strong></div>
           <div class="flex justify-between"><span>待推送上架总件数:</span><strong>${totalQty} 件 (${activeItems.length} 个品种)</strong></div>
           <div class="flex justify-between"><span>已自动排除:</span><strong>${excludedQty} 件自用 · ${haltedQty} 件锁仓 · ${belowQty} 件低于底价</strong></div>
