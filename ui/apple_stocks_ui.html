@@ -210,6 +210,12 @@
           <span>账号向导</span>
         </button>
 
+        <button id="btnBatchRelist" type="button" class="whitespace-nowrap flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#FF9500] hover:bg-[#E08600] active:scale-[0.99] text-white text-xs font-semibold shadow-sm transition" title="一键撤回偏高/滞销挂单并按最新价格批量重挂，实时显示进度与成功清单">
+          <i data-lucide="rotate-cw" class="w-4 h-4"></i>
+          <span id="btnBatchRelistLabel">一键批量重挂</span>
+          <span id="btnBatchRelistBadge" class="hidden px-1.5 py-0.5 rounded-full bg-white/25 text-[10px] font-bold">0</span>
+        </button>
+
         <button id="btnBatchSell" type="button" class="whitespace-nowrap flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#007AFF] hover:bg-[#0066D6] active:scale-[0.99] text-white text-xs font-semibold shadow-sm transition">
           <i data-lucide="arrow-up-right" class="w-4 h-4"></i>
           <span>一键批量上架</span>
@@ -259,6 +265,27 @@
         </div>
         <button id="btnClosePatrolBanner" type="button" class="text-[#86868B] hover:text-[#1D1D1F]">✕</button>
       </div>
+    </div>
+
+    <div id="batchRelistProgressStrip" class="hidden apple-card px-4 py-3 text-xs space-y-2 border border-[#FF9500]/40">
+      <div class="flex items-center justify-between gap-3">
+        <div class="flex items-center gap-2 min-w-0">
+          <span id="relistStripDot" class="w-2.5 h-2.5 rounded-full bg-[#FF9500] animate-pulse flex-shrink-0"></span>
+          <span id="relistStripTitle" class="font-bold text-[#1D1D1F] truncate">批量重挂进行中</span>
+        </div>
+        <div class="flex items-center gap-2 flex-shrink-0">
+          <span id="relistStripPct" class="font-bold text-[#FF9500]">0%</span>
+          <button id="btnOpenRelistModalFromStrip" type="button" class="px-2.5 py-1 rounded-full bg-[#FFF4E5] hover:bg-[#FFE8CC] text-[11px] font-semibold text-[#C93400] transition">查看详情</button>
+          <button id="btnRetryRelistStrip" type="button" class="hidden px-2.5 py-1 rounded-full bg-[#007AFF]/10 hover:bg-[#007AFF]/15 text-[11px] font-semibold text-[#0051D5] transition">重新连接</button>
+          <button id="btnAbortRelistFromStrip" type="button" class="px-2.5 py-1 rounded-full bg-[#FF3B30]/10 hover:bg-[#FF3B30]/15 text-[11px] font-semibold text-[#D70015] transition">中止</button>
+          <button id="btnCloseRelistStrip" type="button" class="hidden text-[#86868B] hover:text-[#1D1D1F]">✕</button>
+        </div>
+      </div>
+      <div class="w-full h-2 rounded-full bg-[#E5E5EA] overflow-hidden">
+        <div id="relistStripBar" class="h-full bg-[#FF9500] transition-all duration-300" style="width: 0%"></div>
+      </div>
+      <div id="relistStripSub" class="text-[#515154]"></div>
+      <div id="relistStripSucceeded" class="hidden space-y-0.5 text-[#166534]"></div>
     </div>
 
     <!-- Top Summary Banner (Apple Minimalist 4-Metric Bento Strip) -->
@@ -381,6 +408,9 @@
           <div id="myListingsSummaryBanner" class="hidden p-3 rounded-2xl bg-[#FFF5F4] border border-[#FF3B30]/20 space-y-1.5">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="text-xs font-bold text-[#D70015]" id="myListingsBannerTitle">🏷️ 我挂在 Steam 市场上的在售饰品</div>
+              <button id="btnSortMyListedByAge" type="button" class="px-2.5 py-1 rounded-full bg-white hover:bg-[#FFF0EE] text-[11px] font-semibold text-[#C93400] border border-[#FF9500]/30 transition">
+                ⏳ 按滞销时长优先
+              </button>
             </div>
             <div id="myListingsBannerSub" class="text-[11px] text-[#515154] leading-relaxed">
               点击任意在售饰品，右侧图表将用<strong>红色粗实线</strong>标出<strong>你挂上去的价格</strong>，并与当前市场卖一价、30日成交均价对比，直接诊断是否定高了。
@@ -568,6 +598,9 @@
               </span>
             </div>
             <div class="flex flex-wrap items-center gap-2">
+              <button id="btnRepriceAllStale" type="button" class="hidden px-3 py-1 rounded-full bg-[#FF9500] hover:bg-[#E08600] text-[11px] font-semibold text-white shadow-sm transition">
+                ⏳ 一键调降滞销挂单
+              </button>
               <button id="btnRepriceAllOverpricedToAsk1" type="button" class="hidden px-3 py-1 rounded-full bg-[#D70015] hover:bg-[#B80012] text-[11px] font-semibold text-white shadow-sm transition">
                 ⚡ 一键撤回偏高挂单并改挂当前卖一
               </button>
@@ -892,6 +925,20 @@
         </div>
       </div>
 
+      <!-- Stale Listing Reprice Threshold -->
+      <div class="p-3.5 rounded-2xl bg-[#FFF9F0] border border-[#FF9500]/25 space-y-2 text-xs">
+        <div class="flex items-center justify-between gap-3">
+          <div>
+            <div class="font-semibold text-[#1D1D1F]">⏳ 滞销降价天数阈值（默认 3 天）</div>
+            <div class="text-[11px] text-[#86868B] mt-0.5">在售超过该天数自动标记滞销并生成降价建议（支持 0.5–90 天）；尊重买一价与保底价红线。</div>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <input id="cfgStaleRepriceDays" type="number" min="0.5" max="90" step="0.5" value="3" class="w-20 px-2.5 py-1.5 rounded-xl bg-white border border-black/15 text-xs font-semibold text-right focus:outline-none focus:border-[#007AFF]" />
+            <span class="text-[11px] text-[#515154]">天</span>
+          </div>
+        </div>
+      </div>
+
       <!-- Live 4-Channel API Connectivity Self-Test Box -->
       <div class="p-3.5 rounded-2xl bg-[#F5F5F7] border border-black/5 space-y-2 text-xs">
         <div class="flex items-center justify-between">
@@ -994,6 +1041,72 @@
         <button id="btnStartQueuePush" type="button" class="px-5 py-2 rounded-full bg-[#34C759] hover:bg-[#2DB84E] text-xs font-semibold text-white shadow-sm transition">
           开始推送至 Steam 市场
         </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 5: Batch Relist (cancel + relist) with live progress and succeeded items -->
+  <div id="modalBatchRelist" class="fixed inset-0 z-50 hidden bg-black/25 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="apple-card max-w-2xl w-full p-6 space-y-4 max-h-[92vh] overflow-y-auto">
+      <div class="flex items-center justify-between">
+        <div>
+          <h3 id="batchRelistModalTitle" class="text-base font-bold text-[#1D1D1F]">一键批量撤回重挂</h3>
+          <p id="batchRelistModalSub" class="text-xs text-[#86868B]">价格由本地服务按最新盘口重新计算，遇熔断/低于底价/缺盘口自动跳过</p>
+        </div>
+        <button id="btnCloseBatchRelistModal" type="button" class="text-[#86868B] hover:text-[#1D1D1F] text-lg">✕</button>
+      </div>
+
+      <div id="relistModeSelector" class="flex flex-wrap gap-1.5">
+        <button type="button" data-relist-mode="recommended" class="relist-mode-btn px-3 py-1.5 rounded-full text-xs font-semibold bg-[#F5F5F7] text-[#515154]">智能推荐 <span id="relistModeCount_recommended">0</span></button>
+        <button type="button" data-relist-mode="overpriced" class="relist-mode-btn px-3 py-1.5 rounded-full text-xs font-semibold bg-[#F5F5F7] text-[#515154]">仅偏高挂单 <span id="relistModeCount_overpriced">0</span></button>
+        <button type="button" data-relist-mode="stale" class="relist-mode-btn px-3 py-1.5 rounded-full text-xs font-semibold bg-[#F5F5F7] text-[#515154]">仅滞销挂单 <span id="relistModeCount_stale">0</span></button>
+        <button type="button" data-relist-mode="all_to_ask1" class="relist-mode-btn px-3 py-1.5 rounded-full text-xs font-semibold bg-[#F5F5F7] text-[#515154]">全部改挂卖一 <span id="relistModeCount_all_to_ask1">0</span></button>
+      </div>
+
+      <div id="relistPreviewSection" class="space-y-2">
+        <div id="relistSummaryBox" class="p-4 rounded-2xl bg-[#F5F5F7] text-xs space-y-1.5"></div>
+        <div id="relistPreviewList" class="max-h-36 overflow-y-auto rounded-xl bg-white border border-black/5 p-2 text-[11px] space-y-1"></div>
+      </div>
+
+      <div id="relistProgressPanel" class="hidden space-y-3">
+        <div id="relistLivePhaseBox" class="p-3 rounded-2xl bg-[#FFF7ED] border border-[#FF9500]/40 flex items-center justify-between gap-2 text-xs font-semibold text-[#9A3412]">
+          <div class="flex items-center gap-2 min-w-0">
+            <span id="relistLiveDot" class="w-2.5 h-2.5 rounded-full bg-[#FF9500] animate-pulse flex-shrink-0"></span>
+            <span id="relistLivePhaseText" class="truncate">等待启动...</span>
+          </div>
+          <button id="btnRetryRelistPoll" type="button" class="hidden shrink-0 px-2.5 py-1 rounded-full bg-[#007AFF] hover:bg-[#0062CC] text-[11px] font-semibold text-white transition">重新连接</button>
+        </div>
+        <div class="space-y-1.5">
+          <div class="flex justify-between text-xs font-medium">
+            <span id="relistStepCounter" class="text-[#515154]">0 / 0 件</span>
+            <span id="relistProgressPct" class="text-sm font-bold text-[#FF9500]">0%</span>
+          </div>
+          <div class="w-full h-3 rounded-full bg-[#E5E5EA] overflow-hidden">
+            <div id="relistProgressBar" class="h-full bg-[#FF9500] transition-all duration-300" style="width: 0%"></div>
+          </div>
+        </div>
+        <div class="grid grid-cols-4 gap-2 text-center">
+          <div class="p-2 rounded-xl bg-[#F5F5F7]"><div class="text-[10px] text-[#86868B]">已撤回</div><div id="relistKpiCancelled" class="text-base font-bold text-[#1D1D1F]">0</div></div>
+          <div class="p-2 rounded-xl bg-[#ECFDF5]"><div class="text-[10px] text-[#86868B]">✅ 成功重挂</div><div id="relistKpiRepriced" class="text-base font-bold text-[#166534]">0</div></div>
+          <div class="p-2 rounded-xl bg-[#FFF7ED]"><div class="text-[10px] text-[#86868B]">📱 其中待手机确认</div><div id="relistKpiPending" class="text-base font-bold text-[#C93400]">0</div></div>
+          <div class="p-2 rounded-xl bg-[#FEF2F2]"><div class="text-[10px] text-[#86868B]">❌ 失败/异常</div><div id="relistKpiFailed" class="text-base font-bold text-[#D70015]">0</div></div>
+        </div>
+
+        <div id="relistSucceededSection" class="bg-[#ECFDF5] border border-[#34C759]/30 rounded-2xl p-3 space-y-2">
+          <div id="relistSucceededTitle" class="text-xs font-bold text-[#166534]">✅ 已成功重挂饰品（暂无）</div>
+          <div id="relistSucceededList" class="max-h-40 overflow-y-auto space-y-1.5 text-[11px]"></div>
+        </div>
+
+        <div id="relistResultsSection" class="space-y-1">
+          <div class="text-xs font-bold text-[#1D1D1F]">逐笔处理记录</div>
+          <div id="relistResultsList" class="max-h-40 overflow-y-auto rounded-xl bg-white border border-black/5 p-2 text-[11px] space-y-1"></div>
+        </div>
+      </div>
+
+      <div class="flex justify-end gap-2 pt-2">
+        <button id="btnAbortBatchRelist" type="button" class="hidden px-4 py-2 rounded-full bg-[#FF3B30]/10 hover:bg-[#FF3B30]/15 text-xs font-semibold text-[#D70015] transition">中止后续队列</button>
+        <button id="btnStartBatchRelist" type="button" class="px-5 py-2 rounded-full bg-[#FF9500] hover:bg-[#E08600] text-xs font-semibold text-white shadow-sm transition disabled:opacity-50">开始一键批量重挂</button>
+        <button id="btnDoneBatchRelist" type="button" class="hidden px-5 py-2 rounded-full bg-[#1D1D1F] hover:bg-black text-xs font-semibold text-white shadow-sm transition">完成</button>
       </div>
     </div>
   </div>
@@ -1148,6 +1261,10 @@
       myActiveListedTotal: 0,
       myPendingTotal: 0,
       myUnverifiedTotal: 0,
+      interruptedRelistCount: 0,
+      myStaleTotal: 0,
+      staleRepriceDays: 3,
+      sortMyListedByAge: false,
       repriceNotice: null,
       sessionExpired: false,
       protectedContextError: "",
@@ -1580,6 +1697,7 @@
     }
 
     function renderAll() {
+      updateBatchRelistHeaderButton();
       syncStrategyControlsUI();
       updateDataSourceBadges();
       const syncing = Boolean(state.inventorySync && state.inventorySync.inProgress);
@@ -1719,6 +1837,8 @@
           const totalPendingUnits = myItems.reduce((a, x) => a + (Number(x.myPendingCount) || 0), 0);
           const totalUnverifiedUnits = myItems.reduce((a, x) => a + (Number(x.myUnverifiedCount) || 0), 0);
           const overpricedUnits = myItems.reduce((a, x) => a + (Number(x.myOverpricedCount) || 0), 0);
+          const staleUnits = myItems.reduce((a, x) => a + (Number(x.myStaleCount) || 0), 0);
+          const staleItemsCount = myItems.filter(x => (Number(x.myStaleCount) || 0) > 0).length;
           const titleEl = document.getElementById("myListingsBannerTitle");
           if (titleEl) {
             const lSync = state.listingSync || {};
@@ -1726,7 +1846,14 @@
               ? " · ⚠️ Steam挂单接口临时限流(展示缓存快照)"
               : lSync.state === "error" ? " · ⚠️ " + lSync.phaseText
               : (lSync.inProgress ? " · 🔄 正在后台核对挂单..." : "");
-            titleEl.textContent = `🏷️ 我挂在市场上的饰品：共 ${myItems.length} 款 (在售 ${totalListedUnits} 件 · 待确认 ${totalPendingUnits} 件 · 待核对 ${totalUnverifiedUnits} 件)${overpricedUnits > 0 ? ` · ⚠️ 其中 ${overpricedUnits} 件明显高于建议价` : ""}${rateTag}`;
+            const staleTag = staleUnits > 0 ? ` · ⏳ 滞销 ${staleItemsCount} 款/${staleUnits} 件` : "";
+            titleEl.textContent = `🏷️ 我挂在市场上的饰品：共 ${myItems.length} 款 (在售 ${totalListedUnits} 件 · 待确认 ${totalPendingUnits} 件 · 待核对 ${totalUnverifiedUnits} 件)${overpricedUnits > 0 ? ` · ⚠️ 其中 ${overpricedUnits} 件明显高于建议价` : ""}${staleTag}${rateTag}`;
+          }
+          const sortBtn = document.getElementById("btnSortMyListedByAge");
+          if (sortBtn) {
+            sortBtn.className = state.sortMyListedByAge
+              ? "px-2.5 py-1 rounded-full bg-[#FF9500] text-[11px] font-semibold text-white shadow-sm transition"
+              : "px-2.5 py-1 rounded-full bg-white hover:bg-[#FFF0EE] text-[11px] font-semibold text-[#C93400] border border-[#FF9500]/30 transition";
           }
         }
       }
@@ -1760,6 +1887,9 @@
         }
         return true;
       });
+      if (state.filterMode === "mylisted" && state.sortMyListedByAge) {
+        filtered.sort((a, b) => (Number(b.myMaxAgeHours || -1) - Number(a.myMaxAgeHours || -1)));
+      }
 
       if (!filtered.length) {
         const sync = state.inventorySync || {};
@@ -1935,10 +2065,19 @@
         const myOnHoldTag = myOnHoldCnt > 0
           ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#007AFF]/15 text-[#0051D5]">⏸️ 暂挂 ${myOnHoldCnt}件</span>`
           : "";
+        const ageText = String(item.myMaxAgeText || "");
+        const staleStage = String(item.myStaleStage || "");
+        const myAgeTag = ageText
+          ? (staleStage === "deep_stale"
+              ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#FF3B30]/15 text-[#D70015]">🔥 滞销 ${escapeHtml(ageText)}</span>`
+              : staleStage === "stale"
+                ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#FF9500]/18 text-[#C93400]">⏳ 滞销 ${escapeHtml(ageText)}</span>`
+                : `<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#F5F5F7] text-[#515154]">🕒 已挂 ${escapeHtml(ageText)}</span>`)
+          : "";
         const gameTag = Number(item.appId) === 570
           ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#B91C1C]/12 text-[#B91C1C]">Dota 2</span>`
           : "";
-        const statusTag = gameTag + marketWatchTag + myListedTag + myPendingTag + myUnverifiedTag + myOnHoldTag + cooldownTag + protectedTag + dlTag + (item.haltedByPump
+        const statusTag = gameTag + marketWatchTag + myListedTag + myPendingTag + myUnverifiedTag + myOnHoldTag + myAgeTag + cooldownTag + protectedTag + dlTag + (item.haltedByPump
           ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#FF3B30] text-white">防卖飞锁仓</span>`
           : (item.belowReservation
             ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#FF9500] text-white">低于底价跳过</span>`
@@ -2296,50 +2435,598 @@
     }
     window.syncMyActiveListingsFromSteam = syncMyActiveListingsFromSteam;
 
-    let repriceInFlight = false;
+    // -----------------------------------------------------------------------
+    // Batch relist (cancel + relist): real backend queue with live progress
+    // -----------------------------------------------------------------------
+    let relistPollTimer = null;
+    let relistActive = false; window.__safRelistActive = false;
+    let relistModalMode = "recommended";
+    let relistPreviewData = null;
+    let relistTargetedCtx = null;
+    let relistPollFailCount = 0;
+    let lastRelistJobIdHandled = 0;
+    let relistStripDismissedJob = 0;
+    let relistLastStatus = null;
+    let relistPreviewSeq = 0;
+    let relistPollSeq = 0;
+    let relistStatusReqSeq = 0;
+    let relistActiveJobId = 0;
+    let relistStarting = false;
+    let relistPreviewAbortCtrl = null;
+    let relistPollAbortCtrl = null;
+    const MAX_RELIST_POLL_FAILURES = 5;
+
+    function isStaleRelistJob(status) {
+      const jid = Number((status && status.jobId) || 0);
+      if (relistActiveJobId > 0 && jid > 0 && jid < relistActiveJobId) return true;
+      if (jid > 0 && jid === lastRelistJobIdHandled && Boolean(status && status.running)) return true;
+      return false;
+    }
+
+    function relistMoney(v) {
+      return `¥${Number(v || 0).toFixed(2)}`;
+    }
+
+    function relistById(id) {
+      return document.getElementById(id);
+    }
+
+    function setRelistActive(flag) {
+      relistActive = Boolean(flag);
+      window.__safRelistActive = relistActive;
+    }
+
+    function syncTargetedCtxFromStatus(status) {
+      if (status && status.mode === "targeted") {
+        relistTargetedCtx = {
+          hashName: String(status.targetHashName || ""),
+          action: String(status.action || "")
+        };
+      } else {
+        relistTargetedCtx = null;
+      }
+    }
+
+    function setRelistRetryVisible(visible) {
+      const b1 = relistById("btnRetryRelistPoll");
+      const b2 = relistById("btnRetryRelistStrip");
+      if (b1) b1.classList.toggle("hidden", !visible);
+      if (b2) b2.classList.toggle("hidden", !visible);
+    }
+
+    function setRelistModalView(view) {
+      const running = view === "running";
+      const done = view === "done";
+      const targeted = Boolean(relistTargetedCtx);
+      relistById("relistModeSelector").classList.toggle("hidden", view !== "preview" || targeted);
+      relistById("relistPreviewSection").classList.toggle("hidden", view !== "preview");
+      relistById("relistProgressPanel").classList.toggle("hidden", view === "preview");
+      relistById("btnStartBatchRelist").classList.toggle("hidden", view !== "preview");
+      relistById("btnAbortBatchRelist").classList.toggle("hidden", !running);
+      relistById("btnDoneBatchRelist").classList.toggle("hidden", !done);
+      relistById("batchRelistModalTitle").textContent = targeted
+        ? (relistTargetedCtx.action === "cancel_only" ? "撤回挂单回库存" : "撤回并改价重挂")
+        : "一键批量撤回重挂";
+    }
+
+    function relistRowHtml(r) {
+      const icon = r.needsReconciliation ? "⚠️"
+        : (r.requiresConfirmation ? "📱"
+          : (r.repriced ? "✅"
+            : (r.outcomeUnknown ? "⚠️"
+              : (r.skipped ? "⏭️"
+                : (r.success ? "✅" : "❌")))));
+      const priceTxt = Number(r.newBuyerCny || 0) > 0
+        ? `${relistMoney(r.oldBuyerCny)} → ${relistMoney(r.newBuyerCny)}`
+        : relistMoney(r.oldBuyerCny);
+      const cls = r.needsReconciliation ? "text-[#C93400]"
+        : (r.skipped ? "text-[#6E6E73]"
+          : (r.success ? "text-[#1D1D1F]" : "text-[#D70015]"));
+      return `<div class="flex justify-between gap-2 ${cls}">
+        <span class="truncate">${icon} ${escapeHtml(r.nameCn || r.hashName || r.listingId)}</span>
+        <span class="text-right">${escapeHtml(priceTxt)} · ${escapeHtml(r.message || "")}</span>
+      </div>`;
+    }
+
+    function relistSucceededRowHtml(it) {
+      const badge = it.pendingCount > 0
+        ? (it.listedCount > 0
+          ? `✅ ${it.listedCount} 件已上架 · 📱 ${it.pendingCount} 件待手机确认`
+          : "📱 待手机确认")
+        : "✅ 已上架";
+      return `<div class="flex justify-between gap-2 text-[#14532D]">
+        <span class="truncate font-semibold">${escapeHtml(it.nameCn || it.hashName)} ×${Number(it.count || 0)} 件</span>
+        <span class="whitespace-nowrap">${escapeHtml(relistMoney(it.oldBuyerCny))} → <strong>${escapeHtml(relistMoney(it.newBuyerCny))}</strong> · ${escapeHtml(badge)}</span>
+      </div>`;
+    }
+
+    function updateBatchRelistHeaderButton() {
+      const btn = relistById("btnBatchRelist");
+      if (!btn) return;
+      const label = relistById("btnBatchRelistLabel");
+      const badge = relistById("btnBatchRelistBadge");
+      const s = (relistLastStatus && relistLastStatus.summary) || {};
+      if (relistActive) {
+        label.textContent = `重挂中 ${Number(s.processed || 0)}/${Number(s.total || 0)}`;
+        badge.classList.add("hidden");
+        return;
+      }
+      label.textContent = "一键批量重挂";
+      const ids = new Set();
+      (state.items || []).forEach(it => {
+        (Array.isArray(it.myListingTiers) ? it.myListingTiers : []).forEach(t => {
+          if (String(t.status || "listed") !== "listed") return;
+          const src = t.isOverpriced ? t.listingIds : t.staleListingIds;
+          (Array.isArray(src) ? src : []).forEach(id => ids.add(String(id)));
+        });
+      });
+      badge.textContent = String(ids.size);
+      badge.classList.toggle("hidden", ids.size <= 0);
+    }
+
+    function renderBatchRelistStatus(status) {
+      if (!status) return;
+      const incomingJob = Number(status.jobId || 0);
+      if (relistActiveJobId > 0 && incomingJob > 0 && incomingJob < relistActiveJobId) {
+        return;
+      }
+      if (incomingJob > relistActiveJobId) {
+        relistActiveJobId = incomingJob;
+      }
+      relistLastStatus = status;
+      const s = status.summary || {};
+      const total = Number(s.total || 0);
+      const processed = Number(s.processed || 0);
+      const running = Boolean(status.running);
+      const pct = total > 0
+        ? Math.min(100, Math.round(processed / total * 100))
+        : (running ? 0 : 100);
+      const sr = status.skippedReasons || {};
+      const driftCnt = Number(sr.priceDrifted || 0);
+      const skipNotes = [
+        driftCnt > 0 ? `${driftCnt} 件价格波动超5%已跳过` : "",
+        Number(sr.selfUse || 0) > 0 ? `${Number(sr.selfUse)} 件自用保护跳过` : "",
+        Number(sr.exclusionCorrupted || 0) > 0 ? `${Number(sr.exclusionCorrupted)} 件自用配置异常跳过` : ""
+      ].filter(Boolean);
+      const skipSuffix = skipNotes.length ? `（${skipNotes.join(" · ")}）` : "";
+      const rawPhaseText = (running ? status.phaseText : "") || status.message || status.phaseText || "";
+      const phaseText = rawPhaseText && skipSuffix && !rawPhaseText.includes("波动") && !rawPhaseText.includes("自用")
+        ? `${rawPhaseText} ${skipSuffix}`
+        : (rawPhaseText || (skipSuffix ? `跳过明细${skipSuffix}` : ""));
+
+      relistById("relistProgressBar").style.width = `${pct}%`;
+      relistById("relistProgressPct").textContent = `${pct}%`;
+      relistById("relistStepCounter").textContent = driftCnt > 0
+        ? `${processed} / ${total} 件 · 波动跳过 ${driftCnt} 件`
+        : `${processed} / ${total} 件`;
+      relistById("relistLivePhaseText").textContent = phaseText || "等待启动...";
+      relistById("relistLiveDot").classList.toggle("animate-pulse", running);
+      relistById("relistKpiCancelled").textContent = String(Number(s.cancelled || 0));
+      relistById("relistKpiRepriced").textContent = String(Number(s.repriced || 0));
+      relistById("relistKpiPending").textContent = String(Number(s.pending || 0));
+      relistById("relistKpiFailed").textContent = String(Number(s.failed || 0));
+
+      const succeeded = Array.isArray(status.succeededItems) ? status.succeededItems : [];
+      const succCnt = succeeded.reduce((a, it) => a + Number(it.count || 0), 0);
+      const distinctItemCount = Number(
+        status.succeededItemCount || new Set(succeeded.map(x => String(x.hashName || ""))).size
+      );
+      relistById("relistSucceededTitle").textContent = succeeded.length
+        ? `✅ 已成功重挂饰品（共 ${distinctItemCount} 个饰品 · ${succCnt} 件）`
+        : "✅ 已成功重挂饰品（暂无）";
+      relistById("relistSucceededList").innerHTML = succeeded.map(relistSucceededRowHtml).join("");
+
+      const results = Array.isArray(status.results) ? status.results : [];
+      const resBox = relistById("relistResultsList");
+      const sliced = results.length > 200 ? results.slice(-200) : results;
+      const headNote = results.length > 200
+        ? `<div class="text-[10px] text-[#86868B] pb-1">仅展示最近 200 条逐笔记录（共 ${results.length} 笔）</div>`
+        : "";
+      resBox.innerHTML = headNote + sliced.map(relistRowHtml).join("");
+      resBox.scrollTop = resBox.scrollHeight;
+
+      const strip = relistById("batchRelistProgressStrip");
+      const jobId = incomingJob;
+      const showStrip = jobId > 0 && (running || (jobId !== relistStripDismissedJob && total > 0));
+      strip.classList.toggle("hidden", !showStrip);
+      if (showStrip) {
+        relistById("relistStripBar").style.width = `${pct}%`;
+        relistById("relistStripPct").textContent = `${pct}%`;
+        relistById("relistStripTitle").textContent = running
+          ? `批量重挂进行中 ${processed}/${total}`
+          : (status.aborted ? "批量重挂已中止" : "批量重挂已完成");
+        relistById("relistStripDot").classList.toggle("animate-pulse", running);
+        relistById("relistStripSub").textContent = phaseText;
+        relistById("btnAbortRelistFromStrip").classList.toggle("hidden", !running);
+        relistById("btnCloseRelistStrip").classList.toggle("hidden", running);
+        const succBox = relistById("relistStripSucceeded");
+        if (succeeded.length) {
+          succBox.classList.remove("hidden");
+          succBox.innerHTML = `<div class="font-semibold">✅ 成功重挂饰品（${distinctItemCount} 个 · ${succCnt} 件）</div>` +
+            succeeded.map(it => `<div>${escapeHtml(it.nameCn || it.hashName)} ×${Number(it.count || 0)} · ${escapeHtml(relistMoney(it.oldBuyerCny))} → ${escapeHtml(relistMoney(it.newBuyerCny))}${it.pendingCount > 0 ? " 📱待确认" : ""}</div>`).join("");
+        } else {
+          succBox.classList.add("hidden");
+          succBox.innerHTML = "";
+        }
+      }
+      updateBatchRelistHeaderButton();
+    }
+
+    function stopRelistPoll() {
+      if (relistPollTimer) clearTimeout(relistPollTimer);
+      relistPollTimer = null;
+      if (relistPollAbortCtrl) {
+        try { relistPollAbortCtrl.abort(); } catch (_e) {}
+        relistPollAbortCtrl = null;
+      }
+    }
+
+    function handleRelistFinished(status) {
+      if (isStaleRelistJob(status)) return;
+      const jobId = Number(status.jobId || 0);
+      if (jobId > relistActiveJobId) relistActiveJobId = jobId;
+      relistStarting = false;
+      setRelistActive(false);
+      setRelistRetryVisible(false);
+      stopRelistPoll();
+      relistById("btnStartBatchRelist").disabled = false;
+      syncTargetedCtxFromStatus(status);
+      setRelistModalView("done");
+      renderBatchRelistStatus(status);
+      if (jobId === lastRelistJobIdHandled) return;
+      lastRelistJobIdHandled = jobId;
+      const s = status.summary || {};
+      if (relistTargetedCtx) {
+        const hn = relistTargetedCtx.hashName;
+        if (Number(s.repriced || 0) > 0 && relistTargetedCtx.action !== "cancel_only") {
+          const done = (status.results || []).filter(r => r.repriced && !r.needsReconciliation);
+          state.repriceNotice = {
+            hashName: hn,
+            message: status.message || "",
+            requiresConfirmation: Boolean(status.requiresConfirmation || Number(s.pending || 0) > 0),
+            pendingConfirmation: Number(s.pending || 0),
+            repriced: Number(s.repriced || 0),
+            newBuyerCny: done.length ? Number(done[done.length - 1].newBuyerCny || 0) : 0
+          };
+        } else if (state.repriceNotice && state.repriceNotice.hashName === hn) {
+          state.repriceNotice = null;
+        }
+      }
+      fetch("/api/state")
+        .then(r => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
+        .then(p => {
+          if (p && p.data && typeof window.applyBackendStatePayload === "function") {
+            window.applyBackendStatePayload(p.data);
+          }
+        })
+        .catch(() => {
+          showToast("⚠️ 重挂已完成，但自动刷新最新状态失败，请点击顶部「刷新」", 4500);
+        });
+      showToast(status.message || "批量重挂完成", status.requiresConfirmation ? 6500 : 4000);
+    }
+
+    function pollBatchRelistStatus() {
+      stopRelistPoll();
+      const seq = ++relistPollSeq;
+      const statusSeq = ++relistStatusReqSeq;
+      relistPollAbortCtrl = typeof AbortController === "function" ? new AbortController() : null;
+      const fetchOpts = relistPollAbortCtrl ? {signal: relistPollAbortCtrl.signal} : {};
+      fetch("/api/batch_relist/status", fetchOpts)
+        .then(r => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
+        .then(status => {
+          if (seq !== relistPollSeq || statusSeq !== relistStatusReqSeq || isStaleRelistJob(status)) return;
+          relistPollFailCount = 0;
+          setRelistRetryVisible(false);
+          syncTargetedCtxFromStatus(status);
+          renderBatchRelistStatus(status);
+          if (status.running) {
+            setRelistActive(true);
+            relistPollTimer = setTimeout(pollBatchRelistStatus, 600);
+          } else {
+            handleRelistFinished(status);
+          }
+        })
+        .catch(err => {
+          if (seq !== relistPollSeq || statusSeq !== relistStatusReqSeq || (err && err.name === "AbortError")) return;
+          relistPollFailCount += 1;
+          if (relistPollFailCount >= MAX_RELIST_POLL_FAILURES) {
+            const msg = `⚠️ 连续 ${MAX_RELIST_POLL_FAILURES} 次获取重挂进度失败（任务可能仍在后台运行，已保持防冲突锁定）：${(err && err.message) || err}`;
+            relistById("relistLivePhaseText").textContent = msg;
+            relistById("relistStripSub").textContent = msg;
+            setRelistRetryVisible(true);
+            showToast("⚠️ 本地服务连接中断，请点击「重新连接」恢复进度同步");
+            updateBatchRelistHeaderButton();
+            return;
+          }
+          relistPollTimer = setTimeout(pollBatchRelistStatus, 1500);
+        });
+    }
+
+    function applyRelistStartResponse(res) {
+      if (isStaleRelistJob(res)) return;
+      relistStarting = false;
+      const jid = Number(res && res.jobId || 0);
+      if (jid > relistActiveJobId) relistActiveJobId = jid;
+      syncTargetedCtxFromStatus(res);
+      renderBatchRelistStatus(res);
+      if (!res.running) {
+        handleRelistFinished(res);
+        return;
+      }
+      setRelistActive(true);
+      setRelistRetryVisible(false);
+      relistPollFailCount = 0;
+      setRelistModalView("running");
+      pollBatchRelistStatus();
+    }
+
+    function loadBatchRelistPreview(mode) {
+      relistModalMode = mode;
+      const seq = ++relistPreviewSeq;
+      if (relistPreviewAbortCtrl) {
+        try { relistPreviewAbortCtrl.abort(); } catch (_e) {}
+      }
+      relistPreviewAbortCtrl = typeof AbortController === "function" ? new AbortController() : null;
+      document.querySelectorAll(".relist-mode-btn").forEach(btn => {
+        const on = btn.getAttribute("data-relist-mode") === mode;
+        btn.classList.toggle("bg-[#FF9500]", on);
+        btn.classList.toggle("text-white", on);
+        btn.classList.toggle("bg-[#F5F5F7]", !on);
+        btn.classList.toggle("text-[#515154]", !on);
+      });
+      relistById("relistSummaryBox").textContent = "正在计算重挂方案...";
+      relistById("relistPreviewList").innerHTML = "";
+      relistById("btnStartBatchRelist").disabled = true;
+      const previewInit = {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({mode: mode})
+      };
+      if (relistPreviewAbortCtrl) previewInit.signal = relistPreviewAbortCtrl.signal;
+      return fetch("/api/batch_relist/preview", previewInit)
+        .then(async (r) => {
+          const txt = await r.text();
+          let data = null;
+          try { data = txt ? JSON.parse(txt) : {}; } catch (_e) { data = null; }
+          if (!r.ok || !data || data.ok === false) {
+            throw new Error((data && (data.error || data.message)) || `HTTP ${r.status}`);
+          }
+          return data;
+        })
+        .then(res => {
+          if (seq !== relistPreviewSeq || mode !== relistModalMode || relistActive || relistStarting) return;
+          relistPreviewData = res;
+          const mc = res.modeCounts || {};
+          ["recommended", "overpriced", "stale", "all_to_ask1"].forEach(m => {
+            relistById(`relistModeCount_${m}`).textContent = String(Number(mc[m] || 0));
+          });
+          const sr = res.skippedReasons || {};
+          const extraSkips = [
+            Number(sr.selfUse || 0) > 0 ? `${Number(sr.selfUse)} 自用保护跳过` : "",
+            Number(sr.exclusionCorrupted || 0) > 0 ? `${Number(sr.exclusionCorrupted)} 自用配置异常跳过` : "",
+            Number(sr.priceDrifted || 0) > 0 ? `${Number(sr.priceDrifted)} 价格波动超限跳过` : ""
+          ].filter(Boolean).join(" · ");
+          relistById("relistSummaryBox").innerHTML = `
+            <div class="flex justify-between"><span>待撤回重挂:</span><strong>${Number(res.total || 0)} 件 (${Number(res.itemCount || 0)} 组)</strong></div>
+            <div class="flex justify-between"><span>已自动跳过:</span><strong>${Number(sr.pumpHalted || 0)} 熔断 · ${Number(sr.belowFloor || 0)} 低于底价 · ${Number(sr.missingQuote || 0)} 缺盘口 · ${Number(sr.alreadyOptimal || 0)} 价格已合理${extraSkips ? " · " + extraSkips : ""}</strong></div>`;
+          const items = Array.isArray(res.previewItems) ? res.previewItems : [];
+          relistById("relistPreviewList").innerHTML = items.length ? items.map(it => `
+            <div class="flex justify-between gap-2">
+              <span class="truncate">${escapeHtml(it.nameCn || it.hashName)} ×${Number(it.count || 0)}</span>
+              <span class="whitespace-nowrap">${escapeHtml(relistMoney(it.oldBuyerCny))} → <strong>${escapeHtml(relistMoney(it.newBuyerCny))}</strong> · <span class="px-1.5 py-0.5 rounded bg-[#FFF4E5] text-[#C93400]">${escapeHtml(it.reasonTag || "")}</span></span>
+            </div>`).join("") : '<div class="text-[#86868B]">当前没有需要撤回重挂的挂单</div>';
+          relistById("btnStartBatchRelist").disabled = Number(res.total || 0) <= 0;
+        })
+        .catch(err => {
+          if (seq !== relistPreviewSeq || (err && err.name === "AbortError")) return;
+          relistById("relistSummaryBox").textContent = `⚠️ 计算重挂方案失败：${(err && err.message) || err}`;
+        });
+    }
+
+    function openBatchRelistModal(opts) {
+      opts = opts || {};
+      relistById("modalBatchRelist").classList.remove("hidden");
+      if (relistActive || relistStarting) {
+        if (relistLastStatus) syncTargetedCtxFromStatus(relistLastStatus);
+        setRelistModalView("running");
+        if (relistLastStatus) renderBatchRelistStatus(relistLastStatus);
+        return;
+      }
+      const statusSeq = ++relistStatusReqSeq;
+      fetch("/api/batch_relist/status")
+        .then(r => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
+        .then(status => {
+          if (statusSeq !== relistStatusReqSeq || relistActive || relistStarting || isStaleRelistJob(status)) return;
+          if (status.running) {
+            syncTargetedCtxFromStatus(status);
+            setRelistActive(true);
+            setRelistRetryVisible(false);
+            relistPollFailCount = 0;
+            setRelistModalView("running");
+            renderBatchRelistStatus(status);
+            pollBatchRelistStatus();
+          } else if (opts.showLastResult && Number(status.jobId || 0) > 0) {
+            syncTargetedCtxFromStatus(status);
+            setRelistModalView("done");
+            renderBatchRelistStatus(status);
+          } else {
+            relistTargetedCtx = null;
+            setRelistModalView("preview");
+            loadBatchRelistPreview(relistModalMode);
+          }
+        })
+        .catch(() => {
+          if (statusSeq !== relistStatusReqSeq || relistActive || relistStarting) return;
+          relistTargetedCtx = null;
+          setRelistModalView("preview");
+          loadBatchRelistPreview(relistModalMode);
+        });
+    }
+    window.openBatchRelistModal = openBatchRelistModal;
+
+    function startTargetedRelist(hashName, listingIds, action, targetBuyerCny) {
+      relistStatusReqSeq += 1;
+      relistPollSeq += 1;
+      relistPreviewSeq += 1;
+      relistStarting = true;
+      relistTargetedCtx = {hashName: hashName, action: action};
+      relistById("modalBatchRelist").classList.remove("hidden");
+      setRelistModalView("running");
+      setRelistRetryVisible(false);
+      relistById("relistLivePhaseText").textContent = "正在启动撤回重挂队列...";
+      relistById("relistProgressBar").style.width = "0%";
+      relistById("relistProgressPct").textContent = "0%";
+      relistById("relistSucceededList").innerHTML = "";
+      relistById("relistResultsList").innerHTML = "";
+      setRelistActive(true);
+      const body = {
+        mode: "targeted",
+        hashName: hashName,
+        action: action,
+        targetBuyerCny: Number(targetBuyerCny) || 0,
+        async_mode: true
+      };
+      if (Array.isArray(listingIds)) {
+        body.listingIds = listingIds;
+      }
+      postJson("/api/batch_relist", body)
+        .then(res => applyRelistStartResponse(res))
+        .catch(err => {
+          relistStarting = false;
+          setRelistActive(false);
+          const payload = err && err.payload;
+          if (payload && payload.summary) renderBatchRelistStatus(payload);
+          setRelistModalView("done");
+          relistById("relistLivePhaseText").textContent = `⚠️ ${(err && err.message) || err}`;
+          relistById("relistLiveDot").classList.remove("animate-pulse");
+          updateBatchRelistHeaderButton();
+          showToast(`⚠️ 撤单/改价失败：${(err && err.message) || err}`);
+        });
+    }
+
     function repriceMyListings(hashName, listingIds, action = "reprice_to_ask1", targetBuyerCny = 0) {
       if (!hashName) return;
-      if (repriceInFlight) {
+      if (relistActive || relistStarting || window.__safBatchActive) {
         showToast("⏳ 正在处理中，请稍候...");
         return;
       }
-      repriceInFlight = true;
-      showToast(action === "cancel_only" ? "⏳ 正在撤回挂单回库存..." : "⏳ 正在撤回偏高挂单并按新价格重挂...");
-      fetch("/api/reprice_my_listing", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({
-          hashName: hashName,
-          listingIds: Array.isArray(listingIds) ? listingIds : [],
-          action: action,
-          targetBuyerCny: Number(targetBuyerCny) || 0
-        })
-      })
-        .then(r => r.json())
-        .then(res => {
-          repriceInFlight = false;
-          if (res && res.ok && action !== "cancel_only" && Number(res.repriced || 0) > 0) {
-            state.repriceNotice = {
-              hashName: hashName,
-              message: res.message || "",
-              requiresConfirmation: Boolean(res.requiresConfirmation || Number(res.pendingConfirmation || 0) > 0),
-              pendingConfirmation: Number(res.pendingConfirmation || 0),
-              repriced: Number(res.repriced || 0),
-              newBuyerCny: Number(res.newBuyerCny || 0)
-            };
-          } else if (state.repriceNotice && state.repriceNotice.hashName === hashName) {
-            state.repriceNotice = null;
-          }
-          if (res && res.state && typeof window.applyBackendStatePayload === "function") {
-            window.applyBackendStatePayload(res.state);
-          }
-          showToast((res && res.message) || "操作完成", (res && res.requiresConfirmation) ? 6500 : 3500);
-        })
-        .catch(err => {
-          repriceInFlight = false;
-          showToast(`⚠️ 撤单/改价失败：${err.message || err}`);
-        });
+      startTargetedRelist(hashName, listingIds, action, targetBuyerCny);
     }
+
+    function abortBatchRelist() {
+      const abortSeq = relistStatusReqSeq;
+      postJson("/api/batch_relist/abort", {})
+        .then(status => {
+          if (abortSeq !== relistStatusReqSeq || relistStarting || isStaleRelistJob(status)) return;
+          renderBatchRelistStatus(status);
+        })
+        .catch(err => showToast(`中止请求发送失败：${(err && err.message) || err}`));
+    }
+
+    function initBatchRelistUi() {
+      const on = (id, evt, fn) => {
+        const el = relistById(id);
+        if (el) el.addEventListener(evt, fn);
+      };
+      const modal = relistById("modalBatchRelist");
+      on("btnBatchRelist", "click", () => {
+        if (window.__safBatchActive) {
+          showToast("当前正在执行批量上架，请等待完成后再批量重挂");
+          return;
+        }
+        openBatchRelistModal({showLastResult: false});
+      });
+      document.querySelectorAll(".relist-mode-btn").forEach(btn => {
+        btn.addEventListener("click", () => loadBatchRelistPreview(btn.getAttribute("data-relist-mode")));
+      });
+      on("btnCloseBatchRelistModal", "click", () => modal.classList.add("hidden"));
+      on("btnDoneBatchRelist", "click", () => modal.classList.add("hidden"));
+      on("btnOpenRelistModalFromStrip", "click", () => {
+        modal.classList.remove("hidden");
+        if (relistLastStatus) syncTargetedCtxFromStatus(relistLastStatus);
+        setRelistModalView(relistActive ? "running" : "done");
+        if (relistLastStatus) renderBatchRelistStatus(relistLastStatus);
+      });
+      on("btnCloseRelistStrip", "click", () => {
+        relistStripDismissedJob = Number((relistLastStatus && relistLastStatus.jobId) || 0);
+        relistById("batchRelistProgressStrip").classList.add("hidden");
+      });
+      const retryPoll = () => {
+        relistPollFailCount = 0;
+        setRelistRetryVisible(false);
+        pollBatchRelistStatus();
+      };
+      on("btnRetryRelistPoll", "click", retryPoll);
+      on("btnRetryRelistStrip", "click", retryPoll);
+      on("btnAbortBatchRelist", "click", abortBatchRelist);
+      on("btnAbortRelistFromStrip", "click", abortBatchRelist);
+      on("btnStartBatchRelist", "click", () => {
+        if (relistActive || relistStarting || !relistPreviewData || Number(relistPreviewData.total || 0) <= 0) return;
+        relistStatusReqSeq += 1;
+        relistPollSeq += 1;
+        relistPreviewSeq += 1;
+        relistStarting = true;
+        relistTargetedCtx = null;
+        setRelistActive(true);
+        setRelistRetryVisible(false);
+        relistById("btnStartBatchRelist").disabled = true;
+        setRelistModalView("running");
+        relistById("relistLivePhaseText").textContent = "正在创建撤回重挂队列...";
+        relistById("relistProgressBar").style.width = "0%";
+        relistById("relistProgressPct").textContent = "0%";
+        relistById("relistSucceededList").innerHTML = "";
+        relistById("relistResultsList").innerHTML = "";
+        postJson("/api/batch_relist", {
+          mode: relistModalMode,
+          listingIds: Array.isArray(relistPreviewData.listingIds) ? relistPreviewData.listingIds : [],
+          planId: String(relistPreviewData.planId || ""),
+          async_mode: true
+        })
+          .then(res => applyRelistStartResponse(res))
+          .catch(err => {
+            relistStarting = false;
+            setRelistActive(false);
+            relistById("btnStartBatchRelist").disabled = false;
+            setRelistModalView("preview");
+            showToast(`⚠️ 批量重挂启动失败：${(err && err.message) || err}`);
+          });
+      });
+      if (modal) {
+        modal.addEventListener("click", (e) => {
+          if (e.target === modal) modal.classList.add("hidden");
+        });
+      }
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && modal) modal.classList.add("hidden");
+      });
+      // Resume progress display when the page is reloaded mid-job.
+      const bootSeq = ++relistStatusReqSeq;
+      fetch("/api/batch_relist/status")
+        .then(r => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
+        .then(status => {
+          if (bootSeq !== relistStatusReqSeq || relistActive || relistStarting || isStaleRelistJob(status)) return;
+          if (status && status.running) {
+            syncTargetedCtxFromStatus(status);
+            setRelistActive(true);
+            renderBatchRelistStatus(status);
+            pollBatchRelistStatus();
+          }
+        })
+        .catch(() => {});
+    }
+    initBatchRelistUi();
     window.repriceMyListings = repriceMyListings;
 
     let unverifiedBusy = false;
@@ -2382,13 +3069,14 @@
       const onHoldCnt = Number(item.myOnHoldCount) || 0;
       const pendingCnt = Number(item.myPendingCount) || 0;
       const unverifiedCnt = Number(item.myUnverifiedCount) || Number(item.unverifiedQuantity) || 0;
+      const interruptedCnt = Number(state.interruptedRelistCount) || 0;
       const unverifiedTotal = Math.max(unverifiedCnt, Number(state.myUnverifiedTotal) || 0);
       const verifyBtn = document.getElementById("btnVerifyUnverifiedHistory");
       verifyBtn.classList.toggle("hidden", unverifiedTotal <= 0);
       verifyBtn.textContent = `🔎 深度核销历史（共 ${unverifiedTotal} 件待核对）`;
       verifyBtn.disabled = unverifiedBusy;
       const unverifiedHint = "点击顶部「刷新」或同步库存时会自动核销近期成交（冷却 5 分钟，防止 429 限流）。更早的成交可点「🔎 深度核销历史」查多页，或核实后点「✅ 手动确认已售出」。";
-      if (!totalCnt && !unverifiedTotal && state.filterMode !== "mylisted") {
+      if (!totalCnt && !unverifiedTotal && !interruptedCnt && state.filterMode !== "mylisted") {
         card.classList.add("hidden");
         return;
       }
@@ -2397,6 +3085,7 @@
       const headline = document.getElementById("myListedCompareHeadline");
       const listEl = document.getElementById("myListingTiersList");
       const btnRepriceAll = document.getElementById("btnRepriceAllOverpricedToAsk1");
+      const btnRepriceStale = document.getElementById("btnRepriceAllStale");
 
       const avgBuyer = Number(item.myAvgListedBuyerCny || 0);
       const avgActiveBuyer = Number(item.myAvgActiveListedBuyerCny || 0);
@@ -2413,8 +3102,11 @@
 
       if (!totalCnt) {
         if (btnRepriceAll) btnRepriceAll.classList.add("hidden");
+        if (btnRepriceStale) btnRepriceStale.classList.add("hidden");
         if (headline) {
-          headline.textContent = "当前饰品没有在售挂单。若刚在 Steam 上架，请点击顶部「刷新」同步。";
+          headline.textContent = interruptedCnt > 0
+            ? `⚠️ 检测到 ${interruptedCnt} 笔上次重挂中途中断记录（已锁定防重卖），请点击顶部「刷新」同步最新挂单状态。`
+            : "当前饰品没有在售挂单。若刚在 Steam 上架，请点击顶部「刷新」同步。";
         }
         if (listEl) listEl.replaceChildren();
         document.getElementById("myRepriceNoticeBanner").classList.add("hidden");
@@ -2464,6 +3156,9 @@
           addText(headline, "strong", "text-[#515154]", ` ⚠️ 待核对 ${unverifiedCnt} 件，暂不重复上架。`);
           addText(headline, "span", "", unverifiedHint);
         }
+        if (interruptedCnt > 0) {
+          addText(headline, "strong", "text-[#C93400]", ` ⚠️ 检测到 ${interruptedCnt} 笔重挂中断记录（已锁定），请点击顶部「刷新」对账。`);
+        }
       }
 
       const noticeBanner = document.getElementById("myRepriceNoticeBanner");
@@ -2499,11 +3194,24 @@
       }
 
       const overpricedLids = [];
+      const staleLids = [];
       tiers.forEach(t => {
         if (t.isOverpriced && Array.isArray(t.listingIds)) {
           overpricedLids.push(...t.listingIds);
         }
+        if (Array.isArray(t.staleListingIds) && t.staleListingIds.length > 0 && Number(t.staleSuggestedBuyerCny || 0) > 0 && !t.staleBlockedByFloor) {
+          staleLids.push(...t.staleListingIds);
+        }
       });
+      if (btnRepriceStale) {
+        if (staleLids.length > 0) {
+          btnRepriceStale.classList.remove("hidden");
+          btnRepriceStale.textContent = `⏳ 一键调降 ${staleLids.length} 件滞销挂单`;
+          btnRepriceStale.onclick = () => repriceMyListings(item.hashName, staleLids, "reprice_stale", 0);
+        } else {
+          btnRepriceStale.classList.add("hidden");
+        }
+      }
       if (btnRepriceAll) {
         if (overpricedCnt > 0 && overpricedLids.length > 0) {
           btnRepriceAll.classList.remove("hidden");
@@ -2536,6 +3244,17 @@
         const title = addText(info, "div", "flex items-center justify-between gap-2", "");
         const tier = addText(title, "span", "text-xs font-bold text-[#1D1D1F]", `挂单档位 #${idx + 1} `);
         addText(tier, "span", `px-1.5 py-0.5 rounded text-[10px] ${badgeColor} ${textColor}`, label);
+        const tierAgeText = String(t.ageText || "");
+        if (tierAgeText) {
+          const tierStale = String(t.staleStage || "");
+          const ageCls = tierStale === "deep_stale"
+            ? "bg-[#FF3B30]/15 text-[#D70015]"
+            : tierStale === "stale"
+              ? "bg-[#FF9500]/18 text-[#C93400]"
+              : "bg-[#F5F5F7] text-[#515154]";
+          const agePrefix = tierStale === "deep_stale" ? "🔥 " : (tierStale === "stale" ? "⏳ " : "🕒 ");
+          addText(tier, "span", `ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold ${ageCls}`, `${agePrefix}${tierAgeText}`);
+        }
         addText(title, "span", "px-2 py-0.5 rounded-full bg-[#F5F5F7] text-xs font-bold text-[#1D1D1F]", `${t.count} 件`);
         const prices = addText(info, "div", "mt-1.5 flex items-baseline justify-between gap-2", "");
         const price = addText(prices, "div", "text-xs text-[#86868B]", "我挂的价格");
@@ -2545,6 +3264,27 @@
         addText(net, "strong", "", `¥${sCny.toFixed(2)}`);
         if (tRatio !== "--") addText(net, "strong", "", ` · ${tRatio}折`);
         addText(info, "div", `mt-1 text-[11px] font-medium ${actionable ? priceColor : textColor}`, t.diagnosisText || "");
+        const tierStaleCount = Number(t.staleCount || 0);
+        const tierStaleIds = Array.isArray(t.staleListingIds) ? t.staleListingIds : [];
+        const tierStalePrice = Number(t.staleSuggestedBuyerCny || 0);
+        const tierStaleBlocked = Boolean(t.staleBlockedByFloor);
+        if (status === "listed" && (tierStaleCount > 0 || tierStaleBlocked)) {
+          const staleBox = addText(info, "div", "mt-1.5 p-2 rounded-lg bg-[#FFF9F0] border border-[#FF9500]/30 text-[11px] space-y-0.5", "");
+          if (tierStaleCount > 0 && tierStaleCount < Number(t.count || 0)) {
+            addText(staleBox, "div", "font-semibold text-[#C93400]", `其中 ${tierStaleCount} 件已超 ${Number(state.staleRepriceDays || 3)} 天滞销阈值`);
+          }
+          if (tierStalePrice > 0 && !tierStaleBlocked) {
+            const deltaVal = Number(t.staleNetDeltaCny || 0);
+            const deltaStr = `${deltaVal >= 0 ? "+" : ""}¥${deltaVal.toFixed(2)}`;
+            const discOld = Number(t.staleCurrentDiscount10 || 0);
+            const discNew = Number(t.staleSuggestedDiscount10 || 0);
+            const discText = (discOld > 0 && discNew > 0) ? ` · ${discOld.toFixed(2)}折 → ${discNew.toFixed(2)}折` : "";
+            addText(staleBox, "div", "font-semibold text-[#C93400]", `建议调降到 ¥${tierStalePrice.toFixed(2)}（税后净变化 ${deltaStr}${discText}）`);
+          }
+          if (t.staleReason) {
+            addText(staleBox, "div", "text-[10px] text-[#6E6E73]", String(t.staleReason));
+          }
+        }
 
         const actions = addText(cardEl, "div", "flex flex-wrap items-center justify-end gap-1.5 pt-1.5 border-t border-black/5", "");
         function addAction(classes, text, onClick) {
@@ -2554,6 +3294,10 @@
           return btn;
         }
         if (actionable && lids.length > 0) {
+          if (tierStaleIds.length > 0 && tierStalePrice > 0 && !tierStaleBlocked) {
+            addAction("btn-tier-stale-reprice bg-[#FF9500] hover:bg-[#E08600] text-white", `⏳ 仅改超期单 (¥${tierStalePrice.toFixed(2)})`,
+              () => repriceMyListings(item.hashName, tierStaleIds, "reprice_stale", 0));
+          }
           addAction("btn-tier-reprice bg-[#007AFF] hover:bg-[#0062CC] text-white", `⚡ 改挂卖一 (¥${ask1.toFixed(2)})`,
             () => repriceMyListings(item.hashName, lids, "reprice_to_ask1", ask1));
           addAction("btn-tier-cancel bg-[#F5F5F7] hover:bg-[#E5E5EA] text-[#515154]", "❌ 撤回回库存",
@@ -3379,6 +4123,13 @@
       };
       document.getElementById("filterAll").addEventListener("click", () => setFilter("all", "filterAll"));
       document.getElementById("filterSale").addEventListener("click", () => setFilter("sale", "filterSale"));
+      const btnSortMyListedByAge = document.getElementById("btnSortMyListedByAge");
+      if (btnSortMyListedByAge) {
+        btnSortMyListedByAge.addEventListener("click", () => {
+          state.sortMyListedByAge = !state.sortMyListedByAge;
+          renderInventoryList();
+        });
+      }
       const setGameFilter = (gf, activeId) => {
         state.gameFilter = gf;
         [["gameFilterAll", "all"], ["gameFilter730", "730"], ["gameFilter570", "570"]].forEach(([id, val]) => {
@@ -3602,7 +4353,6 @@
         }
         if (!isNaN(oVal) && oVal > 0) {
           item.overrideBuyer = oVal;
-          item.haltedByPump = false;
         } else {
           item.overrideBuyer = null;
         }
@@ -4013,8 +4763,7 @@
 
       function openBatchModal() {
         const activeItems = state.items.filter(i => {
-          const hasOverride = Number(i.overrideBuyer || 0) > 0;
-          return !i.isMarketWatch && !i.excludedSelfUse && !i.quoteIsPlaceholder && (hasOverride || (!i.haltedByPump && !i.belowReservation)) && batchQty(i) > 0;
+          return !i.isMarketWatch && !i.excludedSelfUse && !i.quoteIsPlaceholder && !i.haltedByPump && !i.belowReservation && batchQty(i) > 0;
         });
         confirmedBatchItems = activeItems.map(i => ({hashName: i.hashName}));
         const totalQty = activeItems.reduce((acc, i) => acc + batchQty(i), 0);

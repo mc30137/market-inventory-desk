@@ -33,6 +33,7 @@ a = Analysis(
         'src.cdp_auto_auth',
         'src.listing_patrol_mixin',
         'src.batch_sell_flow',
+        'src.batch_relist_flow',
         'src.inventory_sync_flow',
         'src.apple_server',
         'src.start_menu',

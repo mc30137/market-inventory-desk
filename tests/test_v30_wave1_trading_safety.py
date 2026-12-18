@@ -252,6 +252,7 @@ class TestWave1TradingSafety(_Base):
 
         backend2, _ = self._make_backend()
         backend2._ensure_wallet_fee_synced = mock.Mock()
+        backend2.valuations = [_make_valuation([], ask1=5.0, hash_name=h)]
         backend2.active_market_listings = [
             ActiveListing("88001", "reprice_a1", h, 5.0)
         ]
@@ -466,6 +467,7 @@ class TestWave1TradingSafety(_Base):
 
         backend_b, _ = self._make_backend()
         backend_b._ensure_wallet_fee_synced = mock.Mock()
+        backend_b.valuations = [_make_valuation([], ask1=5.0, hash_name=h)]
         backend_b.active_market_listings = [
             ActiveListing("88001", "a4", h, 5.0)
         ]

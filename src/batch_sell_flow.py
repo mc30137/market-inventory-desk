@@ -10,6 +10,7 @@ structured per-asset results.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import inspect
 import threading
@@ -20,6 +21,7 @@ from src.models import (
     ItemValuation,
     PyramidBatch,
     SellResult,
+    write_rate_limit_message,
 )
 from src.storage import ListedAssetLedger, PersistenceManager
 
@@ -30,12 +32,13 @@ def filter_batches_for_ledger(
     enable_pyramid: bool,
     blocked_asset_ids: Set[str],
     reference: bool = False,
+    reservation_floor_cny: float = 0.0,
 ) -> List[PyramidBatch]:
     """Clone batches with already-listed / pending assets removed."""
     source = (
         valuation.get_reference_batches(strategy, enable_pyramid)
         if reference
-        else valuation.get_active_batches(strategy, enable_pyramid)
+        else valuation.get_active_batches(strategy, enable_pyramid, reservation_floor_cny)
     )
     out: List[PyramidBatch] = []
     for batch in source:
@@ -74,6 +77,12 @@ class BatchSellCoordinator:
         self._snapshot: Dict[str, Any] = self._empty_snapshot()
         self.on_batch_complete: Optional[Callable[[Dict[str, Any]], None]] = None
         self.account_guard: Optional[Callable[[], Tuple[int, str]]] = None
+        self._worker_active = False
+        self.worker_registry_lock = threading.RLock()
+        self.on_worker_started: Optional[Callable[[threading.Thread], None]] = None
+        self.shared_start_lock: Optional[threading.RLock] = None
+        self.other_running_check: Optional[Callable[[], bool]] = None
+        self.stale_asset_ids_fn: Optional[Callable[[], Set[str]]] = None
         self.preflight_item_check: Optional[
             Callable[[ItemValuation, PyramidBatch, str, str], Optional[str]]
         ] = None
@@ -105,6 +114,13 @@ class BatchSellCoordinator:
             snap["ok"] = True
             return snap
 
+    def reset_for_account_change(self) -> None:
+        with self._lock:
+            self._abort_event.set()
+            self._job_id += 1
+            self._snapshot = self._empty_snapshot()
+            self._snapshot["jobId"] = self._job_id
+
     def abort(self) -> Dict[str, Any]:
         self._abort_event.set()
         with self._lock:
@@ -118,6 +134,8 @@ class BatchSellCoordinator:
         strategy: str,
         enable_pyramid: bool,
         items: Optional[Sequence[Dict[str, Any]]] = None,
+        stale_fallback_ids: Optional[Set[str]] = None,
+        price_ttl_sec: Optional[float] = None,
     ) -> Tuple[List[Tuple[ItemValuation, PyramidBatch, str]], int]:
         """Build (valuation, batch, asset_id) entries without trusting client prices."""
         selected: Optional[Dict[str, Optional[Set[int]]]] = None
@@ -146,28 +164,19 @@ class BatchSellCoordinator:
         seen: Set[str] = set()
         skipped = 0
 
+        config_floor = self.config.reservation_floor()
+        ttl = self.config.price_cache_ttl_sec if price_ttl_sec is None else price_ttl_sec
+        if stale_fallback_ids is None and self.stale_asset_ids_fn is not None:
+            stale_fallback_ids = self.stale_asset_ids_fn()
+        blocked = blocked.union(stale_fallback_ids or ())
         for valuation in valuations:
             group = valuation.group
-            has_override = bool(
-                valuation.override_buyer_cny and valuation.override_buyer_cny > 0
+            batches = valuation.get_active_batches(
+                strategy, enable_pyramid, reservation_floor_cny=config_floor
             )
-            if getattr(valuation, "quote_is_placeholder", False):
-                skipped += len(group.asset_ids) + len(
-                    getattr(group, "cooldown_asset_ids", [])
-                )
+            if group.excluded_self_use or not batches or not valuation.trade_quote_is_fresh(ttl):
+                skipped += len(group.asset_ids) + len(group.cooldown_asset_ids)
                 continue
-            if group.excluded_self_use:
-                skipped += len(group.asset_ids) + len(
-                    getattr(group, "cooldown_asset_ids", [])
-                )
-                continue
-            if (valuation.halted_by_circuit_breaker or valuation.reservation_blocks(strategy)) and not has_override:
-                skipped += len(group.asset_ids) + len(
-                    getattr(group, "cooldown_asset_ids", [])
-                )
-                continue
-
-            batches = valuation.get_active_batches(strategy, enable_pyramid)
             if selected is not None and group.market_hash_name not in selected:
                 continue
             tiers = selected.get(group.market_hash_name) if selected is not None else None
@@ -192,103 +201,158 @@ class BatchSellCoordinator:
         enable_pyramid: bool = True,
         items: Optional[Sequence[Dict[str, Any]]] = None,
         async_mode: bool = False,
+        stale_fallback_ids: Optional[Set[str]] = None,
+        price_ttl_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
-        with self._lock:
-            if self._snapshot.get("running"):
-                snap = copy.deepcopy(self._snapshot)
-                snap["ok"] = False
-                snap["message"] = "已有批量上架任务在运行，请等待完成或先中止"
-                return snap
-
-            if getattr(self.ledger, "load_corrupted", False):
-                self._job_id += 1
-                self._snapshot = self._empty_snapshot()
-                self._snapshot["ok"] = False
-                self._snapshot["jobId"] = self._job_id
-                self._snapshot["message"] = (
-                    "挂单台账文件 (listed_assets.json) 已损坏，为防止重复上架已停止发单；请先检查备份文件"
-                )
-                return copy.deepcopy(self._snapshot)
-
-            excl_corrupted, excl_err = PersistenceManager.is_exclusion_file_corrupted(
-                getattr(self.config, "exclusion_file", "")
-            )
-            if excl_corrupted:
-                self._job_id += 1
-                self._snapshot = self._empty_snapshot()
-                self._snapshot["ok"] = False
-                self._snapshot["jobId"] = self._job_id
-                self._snapshot["message"] = (
-                    "自用记忆文件已损坏，为防止误上架自用饰品已停止发单：" + excl_err
-                )
-                return copy.deepcopy(self._snapshot)
-
-            validate = getattr(self.client, "validate_session_credentials", None)
-            if callable(validate):
-                valid, valid_msg = validate()
-                if not valid:
+        start_cm = (
+            self.shared_start_lock
+            if self.shared_start_lock is not None
+            else contextlib.nullcontext()
+        )
+        with start_cm:
+            with self._lock:
+                if self._worker_active or self._snapshot.get("running"):
+                    snap = copy.deepcopy(self._snapshot)
+                    snap["ok"] = False
+                    snap["message"] = "已有批量上架任务在运行，请等待完成或先中止"
+                    return snap
+                if callable(self.other_running_check) and self.other_running_check():
                     self._job_id += 1
                     self._snapshot = self._empty_snapshot()
                     self._snapshot["ok"] = False
                     self._snapshot["jobId"] = self._job_id
-                    self._snapshot["message"] = valid_msg
+                    self._snapshot["message"] = (
+                        "当前正在执行批量重挂任务，请等待完成或先中止后再执行批量上架"
+                    )
                     return copy.deepcopy(self._snapshot)
 
-            plan, skipped = self.build_plan(
-                valuations, strategy, enable_pyramid, items
-            )
-            self._job_id += 1
-            self._abort_event.clear()
-            self._snapshot = {
-                "ok": True,
-                "jobId": self._job_id,
-                "running": bool(plan),
-                "aborted": False,
-                "message": "",
-                "summary": {
-                    "total": len(plan),
-                    "processed": 0,
-                    "accepted": 0,
-                    "pending": 0,
-                    "listed": 0,
-                    "failed": 0,
-                    "skipped": skipped,
-                    "unverified": 0,
-                },
-                "results": [],
-            }
+                if getattr(self.ledger, "load_corrupted", False):
+                    self._job_id += 1
+                    self._snapshot = self._empty_snapshot()
+                    self._snapshot["ok"] = False
+                    self._snapshot["jobId"] = self._job_id
+                    self._snapshot["message"] = (
+                        "挂单台账文件 (listed_assets.json) 已损坏，为防止重复上架已停止发单；请先检查备份文件"
+                    )
+                    return copy.deepcopy(self._snapshot)
 
-            if not plan:
-                self._snapshot["running"] = False
-                self._snapshot["message"] = (
-                    "当前没有可上架的商品（已全部排除自用、防卖飞锁仓、"
-                    "低于心理底价或已在待确认队列中）"
+                excl_corrupted, excl_err = PersistenceManager.is_exclusion_file_corrupted(
+                    getattr(self.config, "exclusion_file", "")
                 )
-                return copy.deepcopy(self._snapshot)
+                if excl_corrupted:
+                    self._job_id += 1
+                    self._snapshot = self._empty_snapshot()
+                    self._snapshot["ok"] = False
+                    self._snapshot["jobId"] = self._job_id
+                    self._snapshot["message"] = (
+                        "自用记忆文件已损坏，为防止误上架自用饰品已停止发单：" + excl_err
+                    )
+                    return copy.deepcopy(self._snapshot)
 
-            start_acct = self.account_guard() if callable(self.account_guard) else None
+                validate = getattr(self.client, "validate_session_credentials", None)
+                if callable(validate):
+                    valid, valid_msg = validate()
+                    if not valid:
+                        self._job_id += 1
+                        self._snapshot = self._empty_snapshot()
+                        self._snapshot["ok"] = False
+                        self._snapshot["jobId"] = self._job_id
+                        self._snapshot["message"] = valid_msg
+                        return copy.deepcopy(self._snapshot)
 
-            if async_mode:
-                self._thread = threading.Thread(
-                    target=self._run,
-                    args=(plan, strategy, start_acct),
-                    daemon=True,
-                    name="SteamAutoFlipBatchSell",
+                plan, skipped = self.build_plan(
+                    valuations, strategy, enable_pyramid, items, stale_fallback_ids, price_ttl_sec
                 )
-                self._thread.start()
-                return copy.deepcopy(self._snapshot)
+                self._job_id += 1
+                self._abort_event.clear()
+                self._snapshot = {
+                    "ok": True,
+                    "jobId": self._job_id,
+                    "running": bool(plan),
+                    "aborted": False,
+                    "message": "",
+                    "summary": {
+                        "total": len(plan),
+                        "processed": 0,
+                        "accepted": 0,
+                        "pending": 0,
+                        "listed": 0,
+                        "failed": 0,
+                        "skipped": skipped,
+                        "unverified": 0,
+                    },
+                    "results": [],
+                }
+
+                if not plan:
+                    self._snapshot["running"] = False
+                    self._snapshot["message"] = (
+                        "当前没有可上架的商品（已全部排除自用、防卖飞锁仓、"
+                        "低于心理底价或已在待确认队列中）"
+                    )
+                    return copy.deepcopy(self._snapshot)
+
+                run_steam_id = str(getattr(self.ledger, "active_steam_id", "") or "").strip()
+                start_acct = self.account_guard() if callable(self.account_guard) else None
+
+                self._worker_active = True
+                if async_mode:
+                    self._thread = threading.Thread(
+                        target=self._run,
+                        args=(plan, strategy, start_acct, run_steam_id),
+                        daemon=True,
+                        name="SteamAutoFlipBatchSell",
+                    )
+                    try:
+                        with self.worker_registry_lock:
+                            self._thread.start()
+                            if self.on_worker_started is not None:
+                                self.on_worker_started(self._thread)
+                    except Exception as exc:
+                        if self._thread.ident is not None:
+                            raise
+                        self._worker_active = False
+                        self._thread = None
+                        self._snapshot.update(ok=False, running=False, aborted=True,
+                                              message=f"交易线程启动失败: {exc}")
+                    return copy.deepcopy(self._snapshot)
 
         # Synchronous mode: run outside the lock so status() remains responsive
         # from another HTTP thread (tests use this mode).
-        self._run(plan, strategy, start_acct)
-        return self.status()
+        with self._lock:
+            run_job_id = self._job_id
+        self._run(plan, strategy, start_acct, run_steam_id)
+        with self._lock:
+            if self._job_id != run_job_id:
+                snap = copy.deepcopy(self._snapshot)
+                snap["aborted"] = True
+                snap["message"] = "账号已切换或登出，已中止旧账号批量上架队列"
+                return snap
+            snap = copy.deepcopy(self._snapshot)
+            snap["ok"] = True
+            return snap
 
-    def _run(
+    def is_worker_active(self) -> bool:
+        with self._lock:
+            return self._worker_active
+
+    def _run(self, *args, **kwargs) -> None:
+        try:
+            self._run_plan(*args, **kwargs)
+        finally:
+            with self._lock:
+                self._worker_active = False
+                self._snapshot["running"] = False
+
+    def _run_plan(
         self,
         plan: Sequence[Tuple[ItemValuation, PyramidBatch, str]],
         strategy: str = "T1",
         start_acct: Optional[Tuple[int, str]] = None,
+        run_steam_id: Optional[str] = None,
     ) -> None:
+        if run_steam_id is None:
+            run_steam_id = str(getattr(self.ledger, "active_steam_id", "") or "").strip()
         for valuation, batch, asset_id in plan:
             if self._abort_event.is_set():
                 break
@@ -299,12 +363,15 @@ class BatchSellCoordinator:
             ):
                 self._abort_event.set()
                 with self._lock:
+                    if not self._snapshot["running"]:
+                        return
                     self._snapshot["aborted"] = True
                     self._snapshot["message"] = "账号已切换或登出，已中止旧账号批量上架队列"
                 break
             try:
                 result = self._sell_one(
-                    valuation, batch, asset_id, strategy=strategy, start_acct=start_acct
+                    valuation, batch, asset_id, strategy=strategy, start_acct=start_acct,
+                    run_steam_id=run_steam_id,
                 )
             except Exception as exc:
                 err_msg = f"上架异常（结果未知，已锁定待核对）: {exc}"
@@ -335,15 +402,20 @@ class BatchSellCoordinator:
                         batch.buyer_pays_cny,
                         err_msg,
                         source="batch_sell_exception",
+                        steam_id=run_steam_id, app_id=valuation.group.app_id,
                     )
                 except Exception as save_exc:
                     self._abort_event.set()
                     with self._lock:
+                        if not self._snapshot["running"]:
+                            return
                         self._snapshot["aborted"] = True
                         self._snapshot["message"] = (
                             f"挂单台账持久化失败，已熔断停止后续队列: {save_exc}"
                         )
             with self._lock:
+                if not self._snapshot["running"]:
+                    return
                 self._snapshot["results"].append(result)
                 summary = self._snapshot["summary"]
                 summary["processed"] += 1
@@ -359,6 +431,10 @@ class BatchSellCoordinator:
                     summary["failed"] += 1
                     if result["status"] == ListedAssetLedger.STATUS_UNVERIFIED:
                         summary["unverified"] += 1
+                if result.get("rateLimited") or (not result["success"] and write_rate_limit_message(result["message"])):
+                    self._abort_event.set()
+                    self._snapshot["message"] = "Steam 写入限流 (HTTP 429)，已暂停批量上架，请稍后重试"
+                    break
                 if result.get("sessionExpired"):
                     self._abort_event.set()
                     self._snapshot["aborted"] = True
@@ -367,6 +443,8 @@ class BatchSellCoordinator:
                     )
 
         with self._lock:
+            if not self._snapshot["running"]:
+                return
             self._snapshot["running"] = False
             summary = self._snapshot["summary"]
             if not self._snapshot["message"]:
@@ -395,7 +473,10 @@ class BatchSellCoordinator:
         asset_id: str,
         strategy: str = "T1",
         start_acct: Optional[Tuple[int, str]] = None,
+        run_steam_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        if run_steam_id is None:
+            run_steam_id = str(getattr(self.ledger, "active_steam_id", "") or "").strip()
         group = valuation.group
 
         def _skip_result(status_str: str, msg: str) -> Dict[str, Any]:
@@ -514,7 +595,7 @@ class BatchSellCoordinator:
         status = ListedAssetLedger.STATUS_FAILED
         outcome_unknown = bool(getattr(result, "outcome_unknown", False))
         try:
-            if result.success:
+            if result.success and not outcome_unknown:
                 if result.requires_confirmation:
                     status = ListedAssetLedger.STATUS_PENDING_CONFIRMATION
                     self.ledger.mark_pending(
@@ -523,6 +604,7 @@ class BatchSellCoordinator:
                         result.seller_cents,
                         result.buyer_cny,
                         result.message,
+                        steam_id=run_steam_id, app_id=valuation.group.app_id,
                     )
                 else:
                     status = ListedAssetLedger.STATUS_LISTED
@@ -532,6 +614,7 @@ class BatchSellCoordinator:
                         result.seller_cents,
                         result.buyer_cny,
                         result.message,
+                        steam_id=run_steam_id, app_id=valuation.group.app_id,
                     )
             elif outcome_unknown:
                 status = ListedAssetLedger.STATUS_UNVERIFIED
@@ -542,6 +625,7 @@ class BatchSellCoordinator:
                     result.buyer_cny,
                     result.message or "发单结果未知，已锁定待核对",
                     source="sell_unknown",
+                    steam_id=run_steam_id, app_id=valuation.group.app_id,
                 )
             else:
                 self.ledger.mark_failed(
@@ -550,10 +634,13 @@ class BatchSellCoordinator:
                     result.seller_cents,
                     result.buyer_cny,
                     result.message,
+                    steam_id=run_steam_id, app_id=valuation.group.app_id,
                 )
         except Exception as save_exc:
             self._abort_event.set()
             with self._lock:
+                if not self._snapshot["running"]:
+                    raise
                 self._snapshot["aborted"] = True
                 self._snapshot["message"] = (
                     f"挂单台账持久化失败，已熔断停止后续队列: {save_exc}"
@@ -568,7 +655,7 @@ class BatchSellCoordinator:
             "tierLabel": batch.tier_note,
             "buyerCny": round(float(result.buyer_cny or batch.buyer_pays_cny), 2),
             "sellerCents": int(result.seller_cents or batch.seller_receives_cents),
-            "success": bool(result.success),
+            "success": bool(result.success and not outcome_unknown),
             "status": status,
             "outcomeUnknown": outcome_unknown,
             "skipped": False,
@@ -576,6 +663,7 @@ class BatchSellCoordinator:
             "needsMobileConfirmation": bool(result.needs_mobile_confirmation),
             "needsEmailConfirmation": bool(result.needs_email_confirmation),
             "httpStatus": int(result.http_status),
+            "rateLimited": bool(getattr(result, "rate_limited", False) or result.http_status == 429),
             "sessionExpired": bool(result.session_expired),
             "message": result.message,
         }

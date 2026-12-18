@@ -31,7 +31,7 @@ Usage
 Notes
 -----
 * ``POST /market/removelisting/<id>`` needs ``sessionid`` in the form plus
-  ``Origin``/``Referer`` headers; response body is empty on success.
+  ``Origin``/``Referer`` headers; empty responses require reconciliation.
 * Prices returned by ``mylistings`` are **buyer-pays** cents (fees included),
   i.e. the complement of the ``price`` field sent to ``sellitem``.
 """
@@ -43,11 +43,61 @@ import json
 import re
 import urllib.error
 import time
+import threading
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from src.models import (
+    CancelResult,
+    extract_response_diagnostics,
+    parse_json_no_duplicate_keys,
+    write_rate_limit_message,
+)
+
+
+def classify_cancel_failure(error: Any, *, response_body: bool = False) -> CancelResult:
+    text = str(error)
+    cause = getattr(error, "__cause__", None) or error
+    status = getattr(cause, "code", None)
+    if not response_body and isinstance(error, str) and status is None and re.fullmatch(r"HTTP (401|403|429)", text.strip()):
+        status = int(text.strip()[-3:])
+    if status == 429:
+        return CancelResult(False, text, rate_limited=True)
+    if status in (401, 403) or (isinstance(error, str) and text in ("未登录", "登录态已失效", "Not logged in")):
+        return CancelResult(False, text, session_expired=True)
+    rejected_texts = (
+        "listing not found", "listing does not exist", "already sold", "挂单不存在", "挂单已售出",
+    )
+    if not response_body:
+        rejected_texts = rejected_texts + ("撤单被拒绝",)
+    rejected = isinstance(error, str) and text.lower().strip() in rejected_texts
+    return CancelResult(False, text, outcome_unknown=not rejected,
+                        rate_limited=write_rate_limit_message(text))
+
+
 STEAM_COMMUNITY = "https://steamcommunity.com"
+
+
+@dataclass(frozen=True)
+class ListingFetchResult:
+    listings: Tuple[ActiveListing, ...]
+    complete: bool
+    error: str
+    rate_limited: bool
+    categories_ok: Dict[str, bool]
+    raw_row_count: int
+
+    @classmethod
+    def capture(cls, client: Any, listings: Iterable[ActiveListing],
+                raw_count: Optional[int] = None) -> "ListingFetchResult":
+        return cls(
+            tuple(listings), bool(getattr(client, "last_listings_fetch_complete", True)),
+            str(getattr(client, "last_listings_error", "") or ""),
+            bool(getattr(client, "last_listings_rate_limited", False)),
+            dict(getattr(client, "last_listings_categories_ok", {}) or {}),
+            raw_count if raw_count is not None else int(getattr(client, "_last_query_raw_row_count", 0) or 0),
+        )
 
 
 @dataclass
@@ -271,6 +321,199 @@ def patrol_decision(
     return False, f"在售 {age:.1f} 天，尚未到重挂窗口"
 
 
+def format_listing_age_cn(
+    age_hours: Optional[float], estimated: bool = False
+) -> str:
+    """Format active-listing age in human-friendly Chinese."""
+    if age_hours is None:
+        return ""
+    try:
+        hrs = float(age_hours)
+    except (TypeError, ValueError):
+        return ""
+    if hrs < 0:
+        return ""
+    prefix = "约" if estimated else ""
+    if hrs < 1.0:
+        mins = max(1, int(round(hrs * 60.0)))
+        return f"{prefix}{mins}分钟"
+    if hrs < 24.0:
+        return f"{prefix}{int(hrs)}小时"
+    if hrs < 72.0:
+        days_int = int(hrs // 24)
+        rem_hrs = int(hrs % 24)
+        return (
+            f"{prefix}{days_int}天{rem_hrs}小时"
+            if rem_hrs > 0
+            else f"{prefix}{days_int}天"
+        )
+    return f"{prefix}{hrs / 24.0:.1f}天"
+
+
+def compute_stale_markdown_plan(
+    *,
+    listed_buyer_cny: float,
+    age_hours: Optional[float],
+    current_ask1_cny: float,
+    current_bid1_cny: float = 0.0,
+    t1_buyer_cny: float = 0.0,
+    daily_volume_7d: float = 0.0,
+    stale_days: float = 3.0,
+    unit_buy_cost_cny: float = 0.0,
+    reservation_floor_cny: Optional[float] = None,
+    is_pump: bool = False,
+    quote_is_placeholder: bool = False,
+) -> Dict[str, Any]:
+    """Compute rational markdown suggestion for an overdue active market listing.
+
+    Two-stage decay:
+    - Mild stale (`stale_days <= age < max(7.0, stale_days + 3.0)`):
+      converge overpriced listings to `min(t1_buyer_cny, ask1)` (or `ask1`),
+      and gently step ahead (`ask1 - 0.01`, <=1% spread-bounded) if already at `ask1`.
+    - Deep stale (`age >= max(7.0, stale_days + 3.0)`):
+      undercut `ask1` directly to #1 (`ask1 - 0.01`), or concede up to 2.5%
+      (bounded by 45% of `ask1 - bid1` spread) if already at `ask1`.
+    Never undercuts `bid1` or Steam minimum, and respects `reservation_floor_cny` & pump halt.
+    """
+    from src.models import SteamFeeCalculator
+
+    stale_days_eff = max(0.5, float(stale_days or 3.0))
+    deep_days = max(7.0, stale_days_eff + 3.0)
+    age_days = (float(age_hours) / 24.0) if (age_hours is not None and age_hours >= 0) else None
+
+    if age_days is None or age_days < stale_days_eff:
+        return {
+            "is_stale": False,
+            "stage": "normal",
+            "should_reprice": False,
+            "suggested_buyer_cny": 0.0,
+            "suggested_seller_net_cny": 0.0,
+            "suggested_seller_cents": 0,
+            "current_seller_net_cny": 0.0,
+            "net_delta_cny": 0.0,
+            "current_discount_10": 0.0,
+            "suggested_discount_10": 0.0,
+            "blocked_by_floor": False,
+            "blocked_reason": "",
+            "reason": "",
+        }
+
+    stage = "deep_stale" if age_days >= deep_days else "stale"
+    base_res: Dict[str, Any] = {
+        "is_stale": True,
+        "stage": stage,
+        "should_reprice": False,
+        "suggested_buyer_cny": 0.0,
+        "suggested_seller_net_cny": 0.0,
+        "suggested_seller_cents": 0,
+        "current_seller_net_cny": 0.0,
+        "net_delta_cny": 0.0,
+        "current_discount_10": 0.0,
+        "suggested_discount_10": 0.0,
+        "blocked_by_floor": False,
+        "blocked_reason": "",
+        "reason": "",
+    }
+    if is_pump:
+        base_res["blocked_reason"] = "已触发防卖飞熔断，暂停滞销降价"
+        return base_res
+    if quote_is_placeholder or current_ask1_cny <= 0:
+        base_res["blocked_reason"] = "缺少真实市场卖一价，暂不建议降价"
+        return base_res
+
+    min_buyer = SteamFeeCalculator.min_buyer_cny()
+    ask1 = round(float(current_ask1_cny), 2)
+    bid1 = round(float(current_bid1_cny or 0.0), 2)
+    listed = round(float(listed_buyer_cny or 0.0), 2)
+    if listed <= 0:
+        base_res["blocked_reason"] = "缺少当前挂单价格"
+        return base_res
+
+    if bid1 > 0 and ask1 > round(bid1 + 0.02, 2):
+        floor_bid = max(min_buyer, round(bid1 + 0.01, 2))
+    else:
+        floor_bid = max(min_buyer, bid1)
+
+    if stage == "stale":
+        if listed > round(ask1 + 0.02, 2):
+            if t1_buyer_cny > 0 and float(t1_buyer_cny) <= ask1:
+                target = round(float(t1_buyer_cny), 2)
+                strategy_note = f"已挂 {age_days:.1f} 天未成交且高于卖一，收拢至 T+1 快出价"
+            else:
+                target = ask1
+                strategy_note = f"已挂 {age_days:.1f} 天未成交且高于卖一，贴近当前卖一 ¥{ask1:.2f} 抢出"
+        else:
+            if ask1 < 20.0:
+                step = 0.01
+            else:
+                max_step = round(ask1 * 0.01, 2)
+                spread_cap = round(max(0.0, ask1 - bid1) * 0.35, 2) if bid1 > 0 else max_step
+                step = max(0.01, min(max_step, spread_cap))
+            target = round(ask1 - step, 2)
+            strategy_note = f"贴近卖一仍 {age_days:.1f} 天未成交，温和让步 ¥{step:.2f} 排前位"
+    else:
+        if listed > round(ask1 + 0.02, 2):
+            target = round(ask1 - 0.01, 2)
+            strategy_note = f"深度滞销 {age_days:.1f} 天，直接压卖一 ¥0.01 抢占第一顺位"
+        else:
+            spread = max(0.0, ask1 - bid1) if bid1 > 0 else round(ask1 * 0.04, 2)
+            step = max(0.01, min(round(ask1 * 0.025, 2), round(spread * 0.45, 2)))
+            target = round(ask1 - step, 2)
+            strategy_note = f"深度滞销 {age_days:.1f} 天，按买卖价差适度下探 ¥{step:.2f} 加速出清"
+
+    listed_cents = int(round(float(listed_buyer_cny) * 100))
+    floor_bid_cents = int(round(floor_bid * 100))
+    res_floor_cents = int(round(float(reservation_floor_cny or 0) * 100))
+    target = max(floor_bid, target)
+    s_cents, s_yuan, actual_buyer = SteamFeeCalculator.buyer_yuan_to_seller(target)
+    actual_buyer_cents = int(round(actual_buyer * 100))
+    if actual_buyer_cents < floor_bid_cents:
+        # The inverse fee calculation rounds down to the last attainable price.
+        s_cents += 1
+        actual_buyer_cents = SteamFeeCalculator.seller_to_buyer_cents(s_cents)
+        s_yuan, actual_buyer = s_cents / 100.0, actual_buyer_cents / 100.0
+
+    if res_floor_cents > 0 and actual_buyer_cents < res_floor_cents:
+        base_res["blocked_by_floor"] = True
+        base_res["blocked_reason"] = (
+            f"建议价 ¥{actual_buyer:.2f} 低于心理底价 ¥{float(reservation_floor_cny):.2f}，已暂停降价建议"
+        )
+        return base_res
+
+    if not floor_bid_cents <= actual_buyer_cents < listed_cents:
+        base_res["blocked_reason"] = "当前挂单已是合理低位，暂无需继续降价"
+        return base_res
+
+    _, cur_net, _ = SteamFeeCalculator.buyer_yuan_to_seller(listed)
+    cur_disc = (
+        round((float(unit_buy_cost_cny) / cur_net) * 10.0, 2)
+        if (unit_buy_cost_cny > 0 and cur_net > 0)
+        else 0.0
+    )
+    new_disc = (
+        round((float(unit_buy_cost_cny) / s_yuan) * 10.0, 2)
+        if (unit_buy_cost_cny > 0 and s_yuan > 0)
+        else 0.0
+    )
+    net_delta = round(s_yuan - cur_net, 2)
+
+    return {
+        "is_stale": True,
+        "stage": stage,
+        "should_reprice": True,
+        "suggested_buyer_cny": actual_buyer,
+        "suggested_seller_net_cny": s_yuan,
+        "suggested_seller_cents": s_cents,
+        "current_seller_net_cny": cur_net,
+        "net_delta_cny": net_delta,
+        "current_discount_10": cur_disc,
+        "suggested_discount_10": new_disc,
+        "blocked_by_floor": False,
+        "blocked_reason": "",
+        "reason": strategy_note,
+    }
+
+
 class ListingPatrolMixin:
     """Mixin for fetching active market listings and cancelling them."""
 
@@ -432,6 +675,8 @@ class ListingPatrolMixin:
             raw_rows = []
             has_known_rows_key = False
         self._last_query_raw_row_count = len(raw_rows)
+        self._fetch_raw_rows = getattr(self, "_fetch_raw_rows", 0) + len(raw_rows)
+        self._last_query_raw_ids = []
 
         cfg_obj = getattr(self, "config", None)
         cfg_app_id = getattr(cfg_obj, "app_id", None)
@@ -460,22 +705,35 @@ class ListingPatrolMixin:
             if not isinstance(asset, dict):
                 asset = {}
 
-            raw_appid = desc.get("appid") or asset.get("appid")
-            item_app_id = int(cfg_app_id or 730)
-            if raw_appid:
-                try:
-                    item_app_id = int(raw_appid)
-                except (TypeError, ValueError):
-                    pass
-                if allowed_app_ids and item_app_id not in allowed_app_ids:
-                    continue
-            matched_app_rows += 1
-
             lid = str(listing.get("listingid") or "").strip()
             if not lid:
                 skipped_bad_rows += 1
                 continue
-            aid = str(asset.get("id") or asset.get("assetid") or "").strip()
+            self._last_query_raw_ids.append(lid)
+            row_asset = entry.get("asset")
+            if not isinstance(row_asset, dict):
+                row_asset = {}
+            apps = [obj[key] for obj in (desc, asset, row_asset, listing, entry)
+                    for key in ("appid", "app_id") if key in obj]
+            if any(type(a) not in (int, str) or str(a) not in ("730", "570") for a in apps):
+                skipped_bad_rows += 1
+                continue
+            item_app_id = int(apps[0] if apps else cfg_app_id or 730)
+            if any(int(a) != item_app_id for a in apps):
+                skipped_bad_rows += 1
+                continue
+            currencies = [listing[k] for k in ("currencyid", "currency") if k in listing]
+            is_cny = all(type(c) in (int, str) and str(c) in ("23", "2023")
+                         for c in (currencies or [getattr(cfg_obj, "currency", 23)]))
+            if not is_cny:
+                skipped_bad_rows += 1
+            if allowed_app_ids and item_app_id not in allowed_app_ids:
+                continue
+            matched_app_rows += 1
+            aid = str(asset.get("id") or asset.get("assetid")
+                      or row_asset.get("id") or row_asset.get("assetid") or "").strip()
+            if not aid:
+                skipped_bad_rows += 1
 
             try:
                 orig_unit = listing.get("original_price_per_unit")
@@ -500,23 +758,6 @@ class ListingPatrolMixin:
                     from src.models import SteamFeeCalculator
 
                     buyer_cents = SteamFeeCalculator.seller_to_buyer_cents(seller_cents)
-                raw_cur = (
-                    listing.get("currencyid")
-                    if listing.get("currencyid") is not None
-                    else listing.get("currency")
-                )
-                if raw_cur is not None:
-                    try:
-                        cur_int = int(raw_cur)
-                    except (TypeError, ValueError):
-                        cur_int = -1
-                    # Steam may return either the bare ECurrencyCode (23) or
-                    # the 2000-offset form (2023 = 2000 + CNY).  Treat both as
-                    # CNY instead of silently zeroing every real listing price.
-                    norm_cur = cur_int - 2000 if 2000 < cur_int < 3000 else cur_int
-                    is_cny = norm_cur == 23
-                else:
-                    is_cny = int(getattr(self.config, "currency", 23) or 23) == 23
                 if not is_cny:
                     buyer_cents = 0
                     seller_cents = 0
@@ -577,11 +818,17 @@ class ListingPatrolMixin:
                     app_id=item_app_id,
                 )
             )
-        has_c_total = inner.get("cTotal") is not None
-        try:
-            c_total = int(inner.get("cTotal") or 0)
-        except (TypeError, ValueError):
-            c_total = 0
+        total = inner.get("cTotal")
+        if total is None:
+            total = inner.get("cTotalListings")
+        has_c_total = total is not None
+        c_total = (int(total) if type(total) in (int, str) and str(total).isdecimal()
+                   else -1 if has_c_total else 0)
+        if (inner.get("bMore") is None and not has_c_total) or c_total < 0 or (
+            inner.get("bMore") is not None and not isinstance(inner["bMore"], bool)
+        ):
+            self.last_listings_fetch_complete = False
+            self.last_listings_error = "QueryMyListings 分页信息缺失或无效，已跳过对账"
 
         if not has_known_rows_key:
             self.last_listings_fetch_complete = False
@@ -610,7 +857,7 @@ class ListingPatrolMixin:
                 "QueryMyListings 返回结构或币种异常，已跳过对账"
             )
 
-        if "bMore" in inner:
+        if inner.get("bMore") is not None:
             has_more = bool(inner.get("bMore"))
         elif has_c_total:
             has_more = len(raw_rows) > 0 and (int(cursor) + len(raw_rows) < c_total)
@@ -623,7 +870,24 @@ class ListingPatrolMixin:
                 self.last_listings_error = (
                     f"QueryMyListings 存在 {skipped_bad_rows} 条损坏/缺字段挂单行，已跳过对账"
                 )
-        if has_c_total and not has_more and (int(cursor) + len(raw_rows)) < c_total:
+        # The cursor counts raw rows, including disabled games and malformed rows.
+        totals = self.__dict__.setdefault("_category_totals", {})
+        if not cursor:
+            totals.pop(category, None)
+        established_total = totals.get(category)
+        if established_total is None and has_c_total and c_total >= 0:
+            totals[category] = established_total = c_total
+        consumed = int(cursor) + len(raw_rows)
+        if established_total is not None and (
+            (has_c_total and c_total != established_total)
+            or consumed > established_total
+            or (not has_more and consumed != established_total)
+            or (has_more and consumed >= established_total)
+        ):
+            self.last_listings_fetch_complete = False
+            if not self.last_listings_error:
+                self.last_listings_error = f"QueryMyListings {category} 跨页总数矛盾，已跳过对账"
+        if has_c_total and not has_more and (int(cursor) + len(raw_rows)) != c_total:
             self.last_listings_fetch_complete = False
             if not self.last_listings_error:
                 self.last_listings_error = (
@@ -1162,12 +1426,39 @@ class ListingPatrolMixin:
             "source": "", "error": "Steam 成交历史两个通道均被限流 (HTTP 429)，请稍后再试",
         }
 
+    def _parse_next_listing_page(self, data: Any, category: str, cursor: int):
+        """Keep earlier errors without discarding valid rows from subsequent pages."""
+        previous_error = self.last_listings_error
+        self.last_listings_error = ""
+        try:
+            items, more = self._parse_query_action_listings_response(data, category, cursor)
+            return items, more, bool(self.last_listings_error)
+        finally:
+            self.last_listings_error = previous_error or self.last_listings_error
+
+    def _append_listing_page(self, items, seen, out, category: str) -> bool:
+        """A repeated or stalled page cannot prove absence of a listing."""
+        raw_ids = self._last_query_raw_ids
+        ids = set(raw_ids)
+        if len(ids) != len(raw_ids) or ids.intersection(seen) or (
+            not ids and self._last_query_raw_row_count > 0
+        ):
+            self.last_listings_fetch_complete = False
+            self.last_listings_categories_ok[category] = False
+            if not self.last_listings_error:
+                self.last_listings_error = f"QueryMyListings {category} 分页重复或游标停滞，已跳过对账"
+            return False
+        seen.update(ids)
+        out.extend(items)
+        return True
+
     def _fetch_my_listings_from_ssr_page(
         self,
         fast_mode: bool = True,
         existing_items: Optional[List[ActiveListing]] = None,
         existing_seen: Optional[set] = None,
         skip_categories: Optional[set] = None,
+        preserve_prior_error: bool = False,
     ) -> List[ActiveListing]:
         try:
             html_text = self._request_listings_ssr_html(fast_mode=fast_mode)
@@ -1176,7 +1467,8 @@ class ListingPatrolMixin:
             if status in (401, 403):
                 self.last_listings_fetch_complete = False
                 self.last_listings_rate_limited = False
-                self.last_listings_error = str(exc)
+                if not self.last_listings_error:
+                    self.last_listings_error = str(exc)
                 raise RuntimeError(
                     f"Steam 登录态已过期 (HTTP {status})，无法读取市场在售挂单"
                 ) from exc
@@ -1184,13 +1476,15 @@ class ListingPatrolMixin:
                 if hasattr(self, "_trip_listings_ssr_breaker"):
                     self._trip_listings_ssr_breaker(str(exc))  # type: ignore[attr-defined]
                 self.last_listings_fetch_complete = False
-                self.last_listings_error = str(exc)
+                if not self.last_listings_error:
+                    self.last_listings_error = str(exc)
                 raise RuntimeError(
                     "HTTP 429 (activelistings SSR)，挂单接口已暂停请求"
                 ) from exc
             self.last_listings_fetch_complete = False
             self.last_listings_rate_limited = False
-            self.last_listings_error = str(exc)
+            if not self.last_listings_error:
+                self.last_listings_error = str(exc)
             raise
 
         try:
@@ -1198,7 +1492,8 @@ class ListingPatrolMixin:
         except Exception as exc:
             self.last_listings_fetch_complete = False
             self.last_listings_rate_limited = False
-            self.last_listings_error = str(exc)
+            if not self.last_listings_error:
+                self.last_listings_error = str(exc)
             raise
 
         if hasattr(self, "_listings_ssr_available"):
@@ -1212,13 +1507,18 @@ class ListingPatrolMixin:
                 "pendingconfirmation": False,
                 "onhold": False,
             }
-        skipped_all_ok = all(
-            bool(self.last_listings_categories_ok.get(c, False)) for c in skip
+        prior_ok = (
+            not preserve_prior_error
+            and (
+                True
+                if existing_items is None
+                else (bool(skip) and all(bool(self.last_listings_categories_ok.get(c, False)) for c in skip))
+            )
         )
-        self.last_listings_error = "" if skipped_all_ok else str(
+        self.last_listings_error = "" if prior_ok else str(
             getattr(self, "last_listings_error", "") or ""
         )
-        self.last_listings_fetch_complete = skipped_all_ok
+        self.last_listings_fetch_complete = prior_ok
 
         out = list(existing_items or [])
         seen = set(existing_seen or set())
@@ -1234,24 +1534,21 @@ class ListingPatrolMixin:
                 if not self.last_listings_error:
                     self.last_listings_error = f"挂单页面缺少 {cat} 分类数据，已跳过对账"
                 continue
-            cat_items, has_more = self._parse_query_action_listings_response(
-                payloads[cat], cat, cursor=0
-            )
-            if cat_items is None or self.last_listings_error:
+            cat_items, has_more, page_error = self._parse_next_listing_page(payloads[cat], cat, 0)
+            if cat_items is None or page_error:
                 self.last_listings_fetch_complete = False
                 self.last_listings_categories_ok[cat] = False
                 continue
-            for item in cat_items:
-                if item.listing_id not in seen:
-                    seen.add(item.listing_id)
-                    out.append(item)
+            if not self._append_listing_page(cat_items, seen, out, cat):
+                continue
             if has_more:
                 self.last_listings_fetch_complete = False
                 self.last_listings_categories_ok[cat] = False
                 c_total = payloads[cat].get("cTotal") or len(cat_items)
-                self.last_listings_error = (
-                    f"挂单分类 {cat} 共 {c_total} 件超过首屏 50 件，分页接口限流中，已保留本地挂单不删减"
-                )
+                if not self.last_listings_error:
+                    self.last_listings_error = (
+                        f"挂单分类 {cat} 共 {c_total} 件超过首屏 50 件，分页接口限流中，已保留本地挂单不删减"
+                    )
             else:
                 self.last_listings_categories_ok[cat] = True
 
@@ -1260,6 +1557,38 @@ class ListingPatrolMixin:
         return out
 
     def fetch_my_active_listings(
+        self,
+        start: int = 0,
+        count: int = 100,
+        max_pages: int = 20,
+        fast_mode: bool = True,
+        force_probe: bool = False,
+        include_secondary_categories: bool = True,
+    ) -> List[ActiveListing]:
+        return list(self.fetch_my_active_listings_result(
+            start, count, max_pages, fast_mode, force_probe, include_secondary_categories
+        ).listings)
+
+    def fetch_my_active_listings_result(
+        self,
+        start: int = 0,
+        count: int = 100,
+        max_pages: int = 20,
+        fast_mode: bool = True,
+        force_probe: bool = False,
+        include_secondary_categories: bool = True,
+    ) -> ListingFetchResult:
+        # Keep legacy diagnostics coherent even for concurrent direct client calls.
+        with self.__dict__.setdefault("_listings_fetch_lock", threading.RLock()):
+            self._last_query_raw_row_count = 0
+            self._category_totals = {}
+            self._fetch_raw_rows = 0
+            rows = self._fetch_listing_pages(
+                start, count, max_pages, fast_mode, force_probe, include_secondary_categories
+            )
+            return ListingFetchResult.capture(self, rows, self._fetch_raw_rows)
+
+    def _fetch_listing_pages(
         self,
         start: int = 0,
         count: int = 100,
@@ -1354,10 +1683,8 @@ class ListingPatrolMixin:
                     self.last_listings_rate_limited = False  # type: ignore[attr-defined]
                 if not self.last_listings_error:
                     self.last_listings_categories_ok["active"] = True
-                for item in parsed_first:
-                    if item.listing_id not in seen:
-                        seen.add(item.listing_id)
-                        out.append(item)
+                if not self._append_listing_page(parsed_first, seen, out, "active"):
+                    return out
                 # Paginate remaining active pages using actual raw_rows length
                 page = 1
                 first_step = int(getattr(self, "_last_query_raw_row_count", 0) or 0)
@@ -1373,11 +1700,13 @@ class ListingPatrolMixin:
                     p_data = self._request_listings_json(
                         p_url, extra_headers=query_headers, fast_mode=fast_mode
                     )
-                    p_items, b_more = self._parse_query_action_listings_response(
+                    p_items, b_more, page_error = self._parse_next_listing_page(
                         p_data, "active", cursor=next_cursor
                     )
                     step = int(getattr(self, "_last_query_raw_row_count", 0) or 0)
-                    if p_items is None or self.last_listings_error:
+                    if p_items is None or page_error:
+                        if p_items is not None:
+                            self._append_listing_page(p_items, seen, out, "active")
                         self.last_listings_fetch_complete = False
                         self.last_listings_categories_ok["active"] = False
                         if not self.last_listings_error:
@@ -1385,12 +1714,10 @@ class ListingPatrolMixin:
                                 "QueryMyListings 分页结构异常，已跳过对账"
                             )
                         break
-                    for item in p_items:
-                        if item.listing_id not in seen:
-                            seen.add(item.listing_id)
-                            out.append(item)
+                    if not self._append_listing_page(p_items, seen, out, "active"):
+                        break
                     if step <= 0:
-                        if b_more:
+                        if b_more or p_items:
                             self.last_listings_fetch_complete = False
                             self.last_listings_categories_ok["active"] = False
                             if not self.last_listings_error:
@@ -1422,16 +1749,16 @@ class ListingPatrolMixin:
                                     extra_headers=query_headers,
                                     fast_mode=fast_mode,
                                 )
-                                c_items, cat_more = (
-                                    self._parse_query_action_listings_response(
-                                        c_data, cat, cursor=cat_cursor
-                                    )
+                                c_items, cat_more, page_error = self._parse_next_listing_page(
+                                    c_data, cat, cat_cursor
                                 )
                             except Exception as cat_exc:
+                                had_prior_error = bool(self.last_listings_error)
                                 self.last_listings_fetch_complete = False
                                 self.last_listings_categories_ok[cat] = False
-                                self.last_listings_error = str(cat_exc)
                                 cat_msg = str(cat_exc)
+                                if not self.last_listings_error:
+                                    self.last_listings_error = cat_msg
                                 if self._listing_http_status(cat_exc) == 429:
                                     if hasattr(self, "_trip_listings_breaker"):
                                         self._trip_listings_breaker(cat_msg)  # type: ignore[attr-defined]
@@ -1446,11 +1773,14 @@ class ListingPatrolMixin:
                                             existing_items=out,
                                             existing_seen=seen,
                                             skip_categories=skip,
+                                            preserve_prior_error=had_prior_error,
                                         )
                                 secondary_abort = True
                                 break
                             c_step = int(getattr(self, "_last_query_raw_row_count", 0) or 0)
-                            if c_items is None or self.last_listings_error:
+                            if c_items is None or page_error:
+                                if c_items is not None:
+                                    self._append_listing_page(c_items, seen, out, cat)
                                 self.last_listings_fetch_complete = False
                                 self.last_listings_categories_ok[cat] = False
                                 if not self.last_listings_error:
@@ -1459,12 +1789,10 @@ class ListingPatrolMixin:
                                     )
                                 secondary_abort = True
                                 break
-                            for item in c_items:
-                                if item.listing_id not in seen:
-                                    seen.add(item.listing_id)
-                                    out.append(item)
+                            if not self._append_listing_page(c_items, seen, out, cat):
+                                return out
                             if c_step <= 0:
-                                if cat_more:
+                                if cat_more or c_items:
                                     self.last_listings_fetch_complete = False
                                     self.last_listings_categories_ok[cat] = False
                                     if not self.last_listings_error:
@@ -1486,8 +1814,10 @@ class ListingPatrolMixin:
                         return out
                 return out
         except Exception as exc:
+            had_prior_error = bool(self.last_listings_error)
             self.last_listings_fetch_complete = False
-            self.last_listings_error = str(exc)
+            if not self.last_listings_error:
+                self.last_listings_error = str(exc)
             status = self._listing_http_status(exc)
             if status in (401, 403):
                 raise RuntimeError(f"Steam 登录态已过期 (HTTP {status})，无法读取市场在售挂单") from exc
@@ -1495,7 +1825,10 @@ class ListingPatrolMixin:
                 if hasattr(self, "_trip_listings_breaker"):
                     self._trip_listings_breaker(str(exc))
                 if self._can_use_ssr_listings_fallback():
-                    return self._fetch_my_listings_from_ssr_page(fast_mode=fast_mode)
+                    return self._fetch_my_listings_from_ssr_page(
+                        fast_mode=fast_mode,
+                        preserve_prior_error=had_prior_error,
+                    )
                 raise RuntimeError("HTTP 429 (QueryMyListings)，挂单接口已暂停请求") from exc
             # Do not turn transport failures into HTTP 429 or retry the retired endpoint.
             raise
@@ -1521,6 +1854,7 @@ class ListingPatrolMixin:
                 page_items, fresh, row_count = self._parse_legacy_listings_page(
                     data, seen
                 )
+                self._fetch_raw_rows += row_count
                 out.extend(page_items)
                 if row_count < count:
                     legacy_complete = True
@@ -1536,66 +1870,95 @@ class ListingPatrolMixin:
 
     # -- write -----------------------------------------------------------
     def cancel_market_listing(self, listing_id: str) -> Tuple[bool, str]:
-        """Remove one market listing. Returns ``(ok, message)``."""
-        if not getattr(self.config, "session_id", ""):  # type: ignore[attr-defined]
-            return False, "缺少 sessionid，无法撤单"
-        url = f"{STEAM_COMMUNITY}/market/removelisting/{listing_id}"
-        form = {"sessionid": self.config.session_id}  # type: ignore[attr-defined]
+        result = self.cancel_market_listing_structured(listing_id)
+        return result.ok, result.message
+
+    def cancel_market_listing_structured(self, listing_id: str) -> CancelResult:
+        if getattr(self, "_write_429_until", 0.0) > time.time():
+            return CancelResult(False, "Steam 写入限流 (HTTP 429)，请稍后重试", rate_limited=True)
         try:
-            resp_text = self.request_text(  # type: ignore[attr-defined]
-                url,
-                method="POST",
-                form_data=form,
+            result = self._cancel_market_listing_once(listing_id)
+        except Exception as exc:
+            result = classify_cancel_failure(exc)
+            result.message = f"撤单失败 ({listing_id}): {exc}"
+        if result.rate_limited:
+            self._write_429_until = time.time() + 120.0
+        return result
+
+    def _cancel_market_listing_once(self, listing_id: str) -> CancelResult:
+        if not getattr(self.config, "session_id", ""):
+            return CancelResult(False, "缺少 sessionid，无法撤单")
+        if not str(listing_id or "").strip():
+            return CancelResult(False, "缺少挂单 ID")
+        from_mutation = False
+        try:
+            text = self.request_text(
+                f"{STEAM_COMMUNITY}/market/removelisting/{listing_id}",
+                method="POST", form_data={"sessionid": self.config.session_id},
                 extra_headers=self._listing_headers(),
             )
-            stripped = str(resp_text or "").strip()
-            if not stripped:
-                return True, f"已撤回挂单 {listing_id}"
-            if stripped.startswith("<"):
-                return False, f"撤单失败 ({listing_id}): Steam 返回登录页/HTML"
+        except Exception as exc:
+            if not hasattr(self, "_mutation_action") or self._listing_http_status(exc) not in (400, 404, 405):
+                raise
+            from_mutation = True
+            parsed = self._mutation_action("/market/actions", "CancelSellListing", str(listing_id))
+            if type(parsed) is int and parsed == 1:
+                return CancelResult(True, "已撤单")
+        else:
             try:
-                parsed = json.loads(stripped)
-            except Exception:
-                return False, f"撤单失败 ({listing_id}): Steam 返回非 JSON 响应"
-            if parsed == []:
-                return True, f"已撤回挂单 {listing_id}"
-            if isinstance(parsed, dict):
-                if parsed.get("error"):
-                    return False, f"撤单失败 ({listing_id}): {parsed.get('error')}"
-                if "success" in parsed:
-                    raw_ok = parsed.get("success")
-                    if not (
-                        raw_ok is True
-                        or raw_ok == 1
-                        or str(raw_ok).strip().lower() in ("true", "1")
-                    ):
-                        return False, f"撤单失败 ({listing_id}): {parsed.get('message') or 'Steam 拒绝'}"
-                    return True, f"已撤回挂单 {listing_id}"
-                if "eResult" in parsed:
-                    try:
-                        if int(parsed.get("eResult") or 0) != 1:
-                            return False, f"撤单失败 ({listing_id}): eResult={parsed.get('eResult')}"
-                    except (TypeError, ValueError):
-                        return False, f"撤单失败 ({listing_id}): eResult 异常"
-                    return True, f"已撤回挂单 {listing_id}"
-                if not parsed:
-                    return True, f"已撤回挂单 {listing_id}"
-                return False, f"撤单失败 ({listing_id}): 未识别的响应字段"
-            return False, f"撤单失败 ({listing_id}): Steam 返回异常结构"
-        except Exception as e:  # network / HTTP 4xx-5xx
-            if hasattr(self, "_mutation_action") and self._listing_http_status(e) in (400, 404, 405):
-                try:
-                    res = self._mutation_action(  # type: ignore[attr-defined]
-                        "/market/actions", "CancelSellListing", str(listing_id)
-                    )
-                    if res == 1 or (
-                        isinstance(res, dict) and int(res.get("eResult") or 0) == 1
-                    ):
-                        return True, f"已撤回挂单 {listing_id}"
-                    return False, f"撤单失败 ({listing_id}): CancelSellListing 返回异常 ({res})"
-                except Exception as mut_exc:
-                    return False, f"撤单失败 ({listing_id}): {mut_exc}"
-            return False, f"撤单失败 ({listing_id}): {e}"
+                parsed = parse_json_no_duplicate_keys(text)
+            except (ValueError, TypeError):
+                return CancelResult(False, "Steam 返回非 JSON 响应", outcome_unknown=True,
+                                    rate_limited=write_rate_limit_message(text))
+        raw_diag, has_429_hint = extract_response_diagnostics(parsed)
+        if isinstance(parsed, dict):
+            flags = [parsed[k] for k in ("success", "eResult") if k in parsed]
+            has_success_flag = bool(flags) and all(
+                (v is True)
+                or (type(v) is int and v == 1)
+                or (isinstance(v, str) and v.strip().lower() in ("true", "1"))
+                for v in flags
+            )
+            has_contradiction_flag = has_success_flag or parsed.get("data") in (True, 1, "true", "1")
+            if (not from_mutation and has_success_flag
+                    and set(parsed.keys()).issubset({"success", "eResult"})
+                    and not raw_diag and not has_429_hint):
+                return CancelResult(True, "已撤单")
+            recognized_status_fail = all(
+                (parsed[k] is False)
+                or (type(parsed[k]) is int and parsed[k] != 1)
+                or (isinstance(parsed[k], str) and parsed[k].strip().lower() in ("false", "0"))
+                for k in ("success", "eResult") if k in parsed
+            )
+            diag_types_ok = all(isinstance(parsed[k], str) for k in ("error", "message") if k in parsed)
+            clean_diag_fields = [
+                parsed[k].strip()
+                for k in ("error", "message")
+                if isinstance(parsed.get(k), str) and parsed[k].strip()
+            ]
+            clean_rejection_envelope = (
+                not from_mutation
+                and not has_contradiction_flag
+                and set(parsed.keys()).issubset({"success", "eResult", "error", "message"})
+                and recognized_status_fail
+                and diag_types_ok
+                and bool(clean_diag_fields)
+            )
+            if clean_rejection_envelope:
+                res = classify_cancel_failure(" | ".join(clean_diag_fields), response_body=True)
+                if has_429_hint:
+                    res.rate_limited = True
+                return res
+            if raw_diag:
+                res = classify_cancel_failure(raw_diag, response_body=True)
+                res.outcome_unknown = True
+                if has_429_hint:
+                    res.rate_limited = True
+                return res
+        msg = "Steam 未明确确认撤单，需核对挂单"
+        if raw_diag and has_429_hint:
+            msg = f"{msg} ({raw_diag})"
+        return CancelResult(False, msg, outcome_unknown=True, rate_limited=has_429_hint)
 
     def cancel_stale_or_pumped(
         self,

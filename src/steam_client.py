@@ -24,7 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from statistics import median
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.cdp_auto_auth import is_steam_cookie_expired, parse_steam_jwt_expiry
 from src.listing_patrol_mixin import ListingPatrolMixin
@@ -35,6 +35,9 @@ from src.models import (
     OrderTier,
     PricePoint,
     SellResult,
+    extract_response_diagnostics,
+    parse_json_no_duplicate_keys,
+    write_rate_limit_message,
     SteamFeeCalculator,
 )
 
@@ -201,6 +204,7 @@ class SteamClient(ListingPatrolMixin):
         # v1.7: session-level breaker for the heavy `/market/orderbook` channel.
         # `None` = not probed yet, `False` = fast-fallback to priceoverview.
         self._query_action_available: Optional[bool] = None
+        self._write_429_until = 0.0
         self._orderbook_breaker_until: float = 0.0
         self._priceoverview_breaker_until: float = 0.0
         # v1.8: the new `QueryPriceHistory` action can be unreachable behind
@@ -453,8 +457,15 @@ class SteamClient(ListingPatrolMixin):
             return False
         return not is_box_or_sticker
 
+    def write_429_remaining_sec(self) -> float:
+        return max(0.0, self._write_429_until - time.time())
+
+    def is_write_rate_limited(self) -> bool:
+        return self.write_429_remaining_sec() > 0
+
     def reset_market_channel_state(self) -> None:
         """Forget the session-level breakers (e.g. after a proxy change)."""
+        self._write_429_until = 0.0
         self._query_action_available = None
         self._orderbook_breaker_until = 0.0
         self._priceoverview_breaker_until = 0.0
@@ -525,7 +536,7 @@ class SteamClient(ListingPatrolMixin):
         )
         self._listings_breaker_until = time.time() + cooldown
         self.last_listings_rate_limited = True
-        if reason:
+        if reason and not self.last_listings_error:
             self.last_listings_error = str(reason)
 
     def _trip_listings_ssr_breaker(self, reason: str = "") -> None:
@@ -535,7 +546,7 @@ class SteamClient(ListingPatrolMixin):
         )
         self._listings_ssr_breaker_until = time.time() + cooldown
         self.last_listings_rate_limited = True
-        if reason:
+        if reason and not self.last_listings_error:
             self.last_listings_error = str(reason)
 
     def listings_breaker_remaining_sec(self) -> int:
@@ -808,6 +819,8 @@ class SteamClient(ListingPatrolMixin):
         assets_all: List[Dict[str, Any]] = []
         desc_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
         start_assetid: Optional[str] = None
+        visited_cursors: Set[str] = set()
+        max_pages = 50
         is_secondary = int(context_id) != int(self.config.context_id)
         if is_secondary and is_primary_app:
             self.last_protected_context_error = ""
@@ -873,10 +886,16 @@ class SteamClient(ListingPatrolMixin):
                     )
                     self.last_inventory_auth_suspected_expired = True
 
-            if data.get("more_items") and data.get("last_assetid"):
-                start_assetid = str(data["last_assetid"])
-            else:
+            if not data.get("more_items"):
                 break
+            start_assetid = str(data.get("last_assetid") or "").strip()
+            if not start_assetid:
+                raise RuntimeError("库存分页返回 more_items=True 但缺少 last_assetid 游标")
+            if start_assetid in visited_cursors:
+                raise RuntimeError("库存分页游标重复停滞，拒绝不完整快照")
+            if len(visited_cursors) + 1 >= max_pages:
+                raise RuntimeError("库存分页超过最大页数限制")
+            visited_cursors.add(start_assetid)
         return assets_all, desc_map
 
     def fetch_inventory_groups(
@@ -960,7 +979,8 @@ class SteamClient(ListingPatrolMixin):
                     tp_assets, tp_desc = self._fetch_context_assets(
                         protected_ctx, strict=False, app_id=730, is_primary_app=True
                     )
-                except Exception:
+                except Exception as exc:
+                    self.last_protected_context_error = str(exc)
                     tp_assets, tp_desc = [], {}
                 for k, v in tp_desc.items():
                     desc_by_ctx[(aid_int, protected_ctx, k[0], k[1])] = v
@@ -1158,10 +1178,24 @@ class SteamClient(ListingPatrolMixin):
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
             with opener.open(req, timeout=20.0) as resp:
-                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                raw_text = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"HTTP {e.code} ({url})") from e
-        if isinstance(payload, dict) and "data" in payload:
+        try:
+            payload = parse_json_no_duplicate_keys(raw_text)
+        except (ValueError, TypeError) as exc:
+            snippet = raw_text.strip()[:240]
+            if write_rate_limit_message(raw_text) and not write_rate_limit_message(snippet):
+                snippet = f"HTTP 429 Too Many Requests: {snippet}"
+            raise RuntimeError(f"Steam 返回非 JSON 响应: {snippet}") from exc
+        if (isinstance(payload, dict) and payload.get("data") is not None
+                and set(payload.keys()).issubset({"data", "success", "eResult"})
+                and all(
+                    (payload[k] is True)
+                    or (type(payload[k]) is int and payload[k] == 1)
+                    or (isinstance(payload[k], str) and payload[k].strip().lower() in ("true", "1"))
+                    for k in ("success", "eResult") if k in payload
+                )):
             return payload["data"]
         return payload
 
@@ -1191,7 +1225,7 @@ class SteamClient(ListingPatrolMixin):
         return payload if isinstance(payload, dict) else {}
 
     def fetch_wallet_fee_info(self) -> Optional[Dict[str, Any]]:
-        """Query Steam's live `wallet_info` (`wallet_fee_minimum`, rates) and apply it."""
+        """Retrieve wallet info. The backend applies fees after checking account identity."""
         if not getattr(self.config, "steam_login_secure", ""):
             return None
         try:
@@ -1203,7 +1237,6 @@ class SteamClient(ListingPatrolMixin):
             )
             if isinstance(wallet_info, dict) and wallet_info:
                 self.last_session_auth_failed = False
-                SteamFeeCalculator.configure_from_wallet_info(wallet_info)
                 return wallet_info
         except Exception as exc:
             msg = str(exc)
@@ -1348,18 +1381,23 @@ class SteamClient(ListingPatrolMixin):
             self._trip_orderbook_breaker()
             raise RuntimeError(f"订单簿返回结构异常: {market_hash_name}")
 
-        raw_cur = book.get("eCurrency")
-        if raw_cur is not None:
-            try:
-                e_cur = int(raw_cur)
-            except (TypeError, ValueError):
-                e_cur = 0
-            if e_cur > 0 and e_cur != int(self.config.currency):
-                if e_cur == 1 and int(self.config.currency) == 23:
+        for source in (book, payload):
+            for key in ("eCurrency", "currency"):
+                if key not in source:
+                    continue
+                raw_cur = source[key]
+                if (
+                    not isinstance(raw_cur, bool)
+                    and isinstance(raw_cur, (int, str))
+                    and str(raw_cur).strip() == "23"
+                    and int(self.config.currency) == 23
+                ):
+                    continue
+                if str(raw_cur).strip() == "1":
                     self.last_session_auth_failed = True
                 self._trip_orderbook_breaker()
                 raise RuntimeError(
-                    f"订单簿返回非人民币币种 (eCurrency={e_cur})，已降级为人民币最低挂单价"
+                    f"订单簿返回非人民币币种 ({key}={raw_cur!r})，已降级为人民币最低挂单价"
                 )
 
         tiers: List[OrderTier] = []
@@ -1422,6 +1460,7 @@ class SteamClient(ListingPatrolMixin):
         app_id: Optional[int] = None,
         *,
         prefer_median: bool = False,
+        allow_median_fallback: bool = False,
     ) -> float:
         """Lightweight real ask1 (or median_price) fallback from Steam."""
         if not self._priceoverview_channel_open():
@@ -1456,7 +1495,11 @@ class SteamClient(ListingPatrolMixin):
         if prefer_median:
             raw_orig = str(data.get("median_price") or data.get("lowest_price") or "").strip()
         else:
-            raw_orig = str(data.get("lowest_price") or data.get("median_price") or "").strip()
+            raw_orig = str(data.get("lowest_price") or "").strip()
+            if not raw_orig and allow_median_fallback:
+                raw_orig = str(data.get("median_price") or "").strip()
+            if not raw_orig:
+                raise RuntimeError(f"价格概览无有效最低价: {market_hash_name}")
         if not raw_orig:
             raise RuntimeError(f"价格概览无有效价格: {market_hash_name}")
         if int(getattr(self.config, "currency", 23) or 23) == 23:
@@ -1803,6 +1846,10 @@ class SteamClient(ListingPatrolMixin):
             seller_cents=int(seller_cents),
             buyer_cny=float(buyer_cny or 0.0),
         )
+        if self.is_write_rate_limited():
+            result.rate_limited = True
+            result.message = "Steam 写入限流 (HTTP 429)，请稍后重试"
+            return result
         if int(seller_cents) < 1:
             result.message = "卖家实收分值不能低于 1 分 (¥0.01)"
             return result
@@ -1829,8 +1876,18 @@ class SteamClient(ListingPatrolMixin):
             "amount": 1,
             "price": int(seller_cents),
         }
-        status, text = self._post_form_with_status(url, form, hdr)
+        try:
+            status, text = self._post_form_with_status(url, form, hdr)
+        except Exception as exc:
+            status = getattr(exc, "code", None) or getattr(exc.__cause__, "code", 0)
+            text = str(exc)
         result.http_status = status
+        if status == 429 or (status == 0 and write_rate_limit_message(text)):
+            self._write_429_until = time.time() + 120.0
+            result.rate_limited = True
+            result.outcome_unknown = status != 429
+            result.message = text if result.outcome_unknown else "Steam 写入限流 (HTTP 429)，已暂停 120 秒"
+            return result
 
         if status == 0:
             result.outcome_unknown = True
@@ -1849,13 +1906,20 @@ class SteamClient(ListingPatrolMixin):
 
         stripped = (text or "").lstrip()
         if stripped.startswith("<"):
+            result.rate_limited = write_rate_limit_message(stripped)
+            if result.rate_limited:
+                self._write_429_until = time.time() + 120.0
+                result.outcome_unknown = 200 <= status < 300
             result.session_expired = True
             result.message = "Steam 返回登录页/HTML，登录态已过期，请重新登录"
             return result
 
         try:
-            data = json.loads(text)
+            data = parse_json_no_duplicate_keys(text)
         except Exception:
+            if write_rate_limit_message(stripped):
+                result.rate_limited = True
+                self._write_429_until = time.time() + 120.0
             if 200 <= status < 300:
                 result.outcome_unknown = True
                 result.message = (
@@ -1867,6 +1931,9 @@ class SteamClient(ListingPatrolMixin):
                 )
             return result
         if not isinstance(data, dict):
+            if write_rate_limit_message(stripped):
+                result.rate_limited = True
+                self._write_429_until = time.time() + 120.0
             if 200 <= status < 300:
                 result.outcome_unknown = True
                 result.message = (
@@ -1876,11 +1943,18 @@ class SteamClient(ListingPatrolMixin):
                 result.message = f"Steam 返回结构异常 (HTTP {status})"
             return result
 
+        error_text, has_429_hint = extract_response_diagnostics(data)
+        if data.get("success") not in (True, 1, "true", "1") and has_429_hint:
+            self._write_429_until = time.time() + 120.0
+            result.rate_limited = True
+            # A text hint pauses the queue but cannot confirm rejection.
+
         if 200 <= status < 300:
+            detail_suffix = f" ({error_text})" if error_text else ""
             if "success" not in data:
                 result.outcome_unknown = True
                 result.message = (
-                    f"Steam 返回 2xx 缺少 success 字段 (HTTP {status})，上架结果未知，已锁定待核对"
+                    f"Steam 返回 2xx 缺少 success 字段 (HTTP {status})，上架结果未知，已锁定待核对{detail_suffix}"
                 )
                 return result
             raw_ok = data.get("success")
@@ -1891,7 +1965,7 @@ class SteamClient(ListingPatrolMixin):
             else:
                 result.outcome_unknown = True
                 result.message = (
-                    f"Steam 返回 2xx 无法识别的 success 值 ({raw_ok!r})，上架结果未知，已锁定待核对"
+                    f"Steam 返回 2xx 无法识别的 success 值 ({raw_ok!r})，上架结果未知，已锁定待核对{detail_suffix}"
                 )
                 return result
         else:

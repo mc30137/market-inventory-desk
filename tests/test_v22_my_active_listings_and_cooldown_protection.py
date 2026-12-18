@@ -293,6 +293,14 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
 
     def test_reprice_requires_confirmation_returns_mobile_confirm_prompt(self) -> None:
         backend = AppleDesktopBackend(self.cfg)
+        backend.valuations = [
+            backend.engine.evaluate_item(
+                InventoryGroup("Kilowatt Case", "千瓦武器箱", 730, 2, True, "普通级 武器箱", []),
+                [OrderTier(7.50, 10, 10)],
+                7.35,
+                [],
+            )
+        ]
         backend.active_market_listings = [
             ActiveListing(
                 listing_id="88002",
@@ -338,6 +346,14 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
 
     def test_reprice_without_confirmation_sets_requires_confirmation_false(self) -> None:
         backend = AppleDesktopBackend(self.cfg)
+        backend.valuations = [
+            backend.engine.evaluate_item(
+                InventoryGroup("Kilowatt Case", "千瓦武器箱", 730, 2, True, "普通级 武器箱", []),
+                [OrderTier(7.50, 10, 10)],
+                7.35,
+                [],
+            )
+        ]
         backend.active_market_listings = [
             ActiveListing(
                 listing_id="88003",
@@ -379,6 +395,12 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
 
     def test_patrol_relist_requires_confirmation_and_ui_banner_markers(self) -> None:
         backend = AppleDesktopBackend(self.cfg)
+        backend.valuations = [backend.engine.evaluate_item(
+            InventoryGroup("Kilowatt Case", "千瓦武器箱", 730, 2, True, "普通级 武器箱", []),
+            [OrderTier(7.50, 10, 10)], 7.35, [],
+        )]
+        backend.valuations[0].quote_source = "orderbook"
+        backend.valuations[0].cached_at = dt.datetime.now().timestamp()
         old_listing = ActiveListing(
             listing_id="88004",
             asset_id="99004",

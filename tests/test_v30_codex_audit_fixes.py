@@ -346,7 +346,13 @@ class TestCodexP1AndP2Findings(unittest.TestCase):
             val.override_buyer_cny = 6.0
             backend.valuations = [val]
 
-            # State payload aligns with build_plan when halted item has manual override
+            val.halted_by_circuit_breaker = True
+            item = backend.get_state_payload()["items"][0]
+            self.assertEqual(item["sellableQuantity"], 0)
+            self.assertEqual(item["batches"], [])
+            self.assertEqual(backend.batch_coordinator.build_plan([val], "T1", True)[0], [])
+
+            val.halted_by_circuit_breaker = False
             state = backend.get_state_payload()
             self.assertEqual(state["items"][0]["sellableQuantity"], 2)
             self.assertTrue(len(state["items"][0]["batches"]) > 0)

@@ -37,7 +37,7 @@ class _FakeClient(ListingPatrolMixin):
 
     def request_text(self, url, **kwargs):
         self.text_calls.append((url, kwargs))
-        return ""
+        return '{"success": true}'
 
 
 class TestPatrolDecision(unittest.TestCase):

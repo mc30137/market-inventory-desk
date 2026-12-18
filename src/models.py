@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import json
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NewType, Optional, Tuple
@@ -101,6 +103,7 @@ class AppConfig:
     strategy: str = "T1"  # "T1" | "T14" | "DEADLINE"
     target_sell_by_date: str = ""  # Global target sell-by date (YYYY-MM-DD)
     deadline_urgent_hours: float = 36.0  # Hours before deadline to proactively cancel & reprice
+    stale_reprice_days: float = 3.0  # Days before an active listing is flagged for stale markdown
     max_listings_per_item: int = 25
     enable_pyramid: bool = True
     pyramid_min_qty: int = 4
@@ -170,6 +173,9 @@ class AppConfig:
     purchase_ledger_file: str = "purchase_ledger.json"
     steam_direct: bool = True
     steam_proxy_fallback: bool = True
+
+    def reservation_floor(self) -> float:
+        return max(float(self.min_price_cny or 0.0), float(self.min_acceptable_price_cny or 0.0))
 
     def get_enabled_app_ids(self) -> List[int]:
         """Return normalized unique positive app IDs, ensuring `self.app_id` is included."""
@@ -478,6 +484,86 @@ class PyramidBatch:
     tier_note: str
 
 
+def write_rate_limit_message(message: str) -> bool:
+    # Queue brake only. Text cannot establish the outcome of a write.
+    detail = re.sub(r"https?://\S+|撤单失败 \(\d+\):", "", str(message))
+    return bool(re.search(r"(?<!\d)429(?!\d)|too many requests", detail, re.I))
+
+
+_DIAG_PRIORITY_KEYS = (
+    "error", "errors", "message", "detail", "reason", "err", "error_message", "status_message",
+)
+_DIAG_IGNORE_KEYS = {
+    "assetid", "listingid", "appid", "contextid",
+    "sessionid", "price", "fee", "requires_confirmation",
+    "needs_mobile_confirmation", "needs_email_confirmation",
+}
+_DIAG_STATUS_FLAG_KEYS = {"success", "eresult"}
+
+
+def extract_response_diagnostics(data: Any) -> Tuple[str, bool]:
+    """Return `(diagnostic_text, has_rate_limit_hint)` across arbitrary response JSON values."""
+    if not isinstance(data, (dict, list, str, int, float)) or isinstance(data, bool):
+        return "", False
+    priority_parts: List[str] = []
+    all_parts: List[str] = []
+
+    def _collect(node: Any, key_hint: str = "") -> None:
+        if isinstance(node, dict):
+            for k in _DIAG_PRIORITY_KEYS:
+                if k in node:
+                    _collect(node[k], k)
+            for k, v in node.items():
+                ks = str(k)
+                kl = ks.lower()
+                if ks in _DIAG_PRIORITY_KEYS or kl in _DIAG_IGNORE_KEYS:
+                    continue
+                if kl in _DIAG_STATUS_FLAG_KEYS and (
+                    isinstance(v, bool)
+                    or (isinstance(v, (int, float)) and v in (0, 1))
+                    or (isinstance(v, str) and v.strip().lower() in ("true", "false", "0", "1"))
+                ):
+                    continue
+                _collect(v, kl)
+        elif isinstance(node, list):
+            for item in node:
+                _collect(item, key_hint)
+        elif isinstance(node, str) or (isinstance(node, (int, float)) and not isinstance(node, bool)):
+            txt = str(node).strip()
+            if not txt:
+                return
+            all_parts.append(txt)
+            if key_hint in _DIAG_PRIORITY_KEYS or write_rate_limit_message(txt):
+                priority_parts.append(txt)
+
+    _collect(data)
+    chosen = priority_parts or all_parts
+    combined = " | ".join(dict.fromkeys(chosen))
+    has_429 = any(write_rate_limit_message(p) for p in all_parts)
+    return combined, has_429
+
+
+def parse_json_no_duplicate_keys(text: str) -> Any:
+    """Decode JSON while rejecting any object containing duplicate keys."""
+    def _pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        obj: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"Steam 响应包含重复 JSON 键: {k}")
+            obj[k] = v
+        return obj
+    return json.loads(text, object_pairs_hook=_pairs)
+
+
+@dataclass
+class CancelResult:
+    ok: bool
+    message: str
+    outcome_unknown: bool = False
+    rate_limited: bool = False
+    session_expired: bool = False
+
+
 @dataclass
 class SellResult:
     """Structured result of one `POST /market/sellitem/` call."""
@@ -494,6 +580,7 @@ class SellResult:
     message: str = ""
     seller_cents: int = 0
     buyer_cny: float = 0.0
+    rate_limited: bool = False
 
 
 @dataclass
@@ -534,6 +621,47 @@ class ItemValuation:
     deadline_below_reservation: bool = False
     pyramid_min_qty: int = 4
     quote_is_placeholder: bool = False
+    quote_source: str = ""
+    reservation_floor_cny: float = 0.0
+    restored_from_cache: bool = False
+    watch_is_display_only: bool = False
+
+    def live_quote(self, ttl_sec: float) -> bool:
+        """An unlabelled in-memory order book is allowed for direct engine valuations."""
+        source = getattr(self, "quote_source", "")
+        metrics = getattr(self, "metrics", None)
+        ask1 = float(getattr(metrics, "ask1_cny", 0.0) or 0.0)
+        return (
+            (source == "orderbook" or (not source and not getattr(self, "restored_from_cache", False)))
+            and not getattr(self, "quote_is_placeholder", False)
+            and not getattr(self, "watch_is_display_only", False)
+            and not getattr(self, "halted_by_circuit_breaker", False)
+            and not getattr(self, "below_reservation_price", False)
+            and math.isfinite(ask1) and ask1 > 0
+            and ItemValuation.trade_quote_is_fresh(self, ttl_sec, require_timestamp=True)
+        )
+
+    def trade_quote_is_fresh(self, ttl_sec: float, *, require_timestamp: bool = False) -> bool:
+        """Only an in-memory valuation can omit its timestamp unless require_timestamp=True."""
+        raw_ts = getattr(self, "cached_at", 0.0)
+        if isinstance(raw_ts, bool):
+            return False
+        if raw_ts == 0 and not require_timestamp and not getattr(self, "restored_from_cache", False):
+            return True
+        try:
+            stamp = float(raw_ts)
+            return math.isfinite(stamp) and stamp > 0 and -300 <= time.time() - stamp <= ttl_sec
+        except (ValueError, TypeError, OverflowError):
+            return False
+
+    def override_allowed(self, config_floor_cny: float = 0.0) -> bool:
+        if self.quote_is_placeholder or self.halted_by_circuit_breaker:
+            return False
+        if not (self.override_buyer_cny and self.override_buyer_cny > 0):
+            return False
+        attainable = SteamFeeCalculator.buyer_yuan_to_seller(self.override_buyer_cny)[2]
+        floor = max(float(self.reservation_floor_cny or 0.0), float(config_floor_cny or 0.0))
+        return attainable >= floor if floor > 0 else not self.below_reservation_price
 
     def reservation_blocks(self, strategy: str) -> bool:
         return self.below_reservation_price or (
@@ -599,14 +727,15 @@ class ItemValuation:
         """Batches for display only; ignores the reservation-price guard."""
         return self._raw_active_batches(strategy, enable_pyramid)
 
-    def get_active_batches(self, strategy: str, enable_pyramid: bool) -> List[PyramidBatch]:
-        if getattr(self, "quote_is_placeholder", False):
+    def get_active_batches(
+        self, strategy: str, enable_pyramid: bool, reservation_floor_cny: float = 0.0
+    ) -> List[PyramidBatch]:
+        if self.quote_is_placeholder or self.halted_by_circuit_breaker:
             return []
-        # A market price below the user's reservation floor must never be
-        # silently replaced by a fake higher listing.  Manual override wins.
-        if (self.reservation_blocks(strategy) or self.halted_by_circuit_breaker) and not (
-            self.override_buyer_cny and self.override_buyer_cny > 0
-        ):
+        if self.override_buyer_cny and self.override_buyer_cny > 0:
+            if not self.override_allowed(reservation_floor_cny):
+                return []
+        elif self.reservation_blocks(strategy):
             return []
         return self._raw_active_batches(strategy, enable_pyramid)
 
@@ -653,7 +782,8 @@ class ItemValuation:
         without re-querying the market.
         """
         return {
-            "cached_at": float(self.cached_at) if self.cached_at > 0 else float(time.time()),
+            "cached_at": (float(self.cached_at) if self.restored_from_cache or self.cached_at > 0
+                          else float(time.time())),
             # Never fall back to `time.time()` here: 0.0 means "unknown / never
             # fetched" and must stay 0.0 so the next sync re-pulls the curve.
             "history_fetched_at": float(self.history_fetched_at or 0.0),
@@ -675,6 +805,9 @@ class ItemValuation:
             "t14_buyer_cny": self.t14_buyer_cny,
             "t14_seller_cny": self.t14_seller_cny,
             "t14_reason": self.t14_reason,
+            "quote_is_placeholder": self.quote_is_placeholder,
+            "quote_source": self.quote_source,
+            "reservation_floor_cny": self.reservation_floor_cny,
             "halted_by_circuit_breaker": bool(self.halted_by_circuit_breaker),
             "halt_reason": self.halt_reason,
             "cost_source": self.cost_source,
@@ -821,6 +954,10 @@ class ItemValuation:
             t14_buyer_cny=t14_b,
             t14_seller_cny=t14_s,
             t14_reason=str(data.get("t14_reason") or ""),
+            quote_is_placeholder=bool(data.get("quote_is_placeholder") or data.get("currency_verified") is False),
+            quote_source=str(data.get("quote_source") or ""),
+            reservation_floor_cny=float(data.get("reservation_floor_cny") or 0.0),
+            restored_from_cache=True,
             halted_by_circuit_breaker=bool(data.get("halted_by_circuit_breaker")),
             halt_reason=str(data.get("halt_reason") or ""),
             effective_cost_cny=effective_cost,
@@ -895,6 +1032,13 @@ class SteamFeeCalculator:
     DEFAULT_STEAM_FEE_RATE: float = 0.05
     DEFAULT_PUBLISHER_FEE_RATE: float = 0.10
     DEFAULT_CURRENCY_INCREMENT_CENTS: int = 1
+
+    @classmethod
+    def reset_defaults(cls) -> None:
+        cls.DEFAULT_FEE_MINIMUM_CENTS = 7
+        cls.DEFAULT_STEAM_FEE_RATE = 0.05
+        cls.DEFAULT_PUBLISHER_FEE_RATE = 0.10
+        cls.DEFAULT_CURRENCY_INCREMENT_CENTS = 1
 
     @classmethod
     def get_fee_config(cls) -> Dict[str, Any]:

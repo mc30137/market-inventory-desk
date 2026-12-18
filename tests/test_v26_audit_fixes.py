@@ -188,7 +188,7 @@ class TestBatch2PricingAndFees(unittest.TestCase):
         self.assertEqual(val.metrics.ask1_cny, 0.0)
         self.assertEqual(val.get_active_batches("T1", True), [])
 
-    def test_override_respects_cap_and_bypasses_reservation_in_batch_plan(self) -> None:
+    def test_override_respects_cap_and_reservation_in_batch_plan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = AppConfig(max_listings_per_item=3, min_price_cny=5.0)
             g = InventoryGroup(
@@ -205,11 +205,14 @@ class TestBatch2PricingAndFees(unittest.TestCase):
             )
             self.assertTrue(val.below_reservation_price)
             val.override_buyer_cny = 1.20
-            batches = val.get_active_batches("T1", True)
-            self.assertEqual(sum(len(b.asset_ids) for b in batches), 3)
-
             ledger = ListedAssetLedger(os.path.join(tmp, "listed.json"))
             coord = BatchSellCoordinator(mock.MagicMock(), ledger, cfg)
+            self.assertEqual(val.get_active_batches("T1", True), [])
+            self.assertEqual(coord.build_plan([val], "T1", True)[0], [])
+
+            val.override_buyer_cny = 5.20
+            batches = val.get_active_batches("T1", True, cfg.reservation_floor())
+            self.assertEqual(sum(len(b.asset_ids) for b in batches), 3)
             plan, _ = coord.build_plan([val], "T1", True)
             self.assertEqual(len(plan), 3)
 
@@ -343,7 +346,7 @@ class TestReacceptanceRegressions(unittest.TestCase):
             # Set override -> clear override -> pump halt must still be intact
             backend.update_item_cost("Pump Case", 0.0, override_buyer=5.20)
             self.assertTrue(val.halted_by_circuit_breaker)
-            self.assertTrue(val.get_active_batches("T1", True))
+            self.assertEqual(val.get_active_batches("T1", True), [])
             backend.update_item_cost("Pump Case", 0.0, override_buyer=None)
             self.assertTrue(val.halted_by_circuit_breaker)
             self.assertEqual(val.get_active_batches("T1", True), [])

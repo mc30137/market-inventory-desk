@@ -10,8 +10,10 @@ self-use memory), `listed_assets.json`, and `inventory_cache.json` (v1.7
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
+import math
 import os
 import shutil
 import sys
@@ -154,6 +156,7 @@ class PersistenceManager:
             "strategy": cfg.strategy,
             "target_sell_by_date": getattr(cfg, "target_sell_by_date", ""),
             "deadline_urgent_hours": getattr(cfg, "deadline_urgent_hours", 36.0),
+            "stale_reprice_days": float(getattr(cfg, "stale_reprice_days", 3.0) or 3.0),
             "max_listings_per_item": cfg.max_listings_per_item,
             "enable_pyramid": cfg.enable_pyramid,
             "patrol_enabled": bool(getattr(cfg, "patrol_enabled", False)),
@@ -190,6 +193,10 @@ class PersistenceManager:
             if not isinstance(data, dict):
                 cls.last_exclusion_load_error = f"{path} 格式异常（非 JSON 对象）"
                 return {}, True
+            for key in ("buy_costs", "manual_buy_costs", "sell_by_dates"):
+                if key in data and not isinstance(data[key], dict):
+                    cls.last_exclusion_load_error = f"自用记忆字段 {key} 格式异常"
+                    return {}, True
             cls.last_exclusion_load_error = ""
             return data, False
         except Exception as exc:
@@ -210,6 +217,7 @@ class PersistenceManager:
                 "user_excluded_hashes": [],
                 "user_excluded_asset_ids": [],
                 "buy_costs": {},
+                "manual_buy_costs": {},
                 "sell_by_dates": {},
                 "legacy_cleared_hashes": [],
             }, False
@@ -226,6 +234,16 @@ class PersistenceManager:
                     costs[str(k)] = round(fv, 2)
             except (TypeError, ValueError):
                 continue
+
+        manual: Dict[str, float] = {}
+        for k, v in (data.get("manual_buy_costs") or {}).items():
+            try:
+                cost = round(float(v), 2)
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if math.isfinite(cost) and cost > 0 and not isinstance(v, bool):
+                manual[str(k)] = cost
+        costs.update(manual)
 
         dates: Dict[str, str] = {}
         for k, v in (data.get("sell_by_dates") or {}).items():
@@ -250,6 +268,7 @@ class PersistenceManager:
                 "user_excluded_hashes": [],
                 "user_excluded_asset_ids": [],
                 "buy_costs": costs,
+                "manual_buy_costs": manual,
                 "sell_by_dates": dates,
                 "legacy_cleared_hashes": sorted(set(existing_cleared + legacy)),
             }, True
@@ -263,6 +282,7 @@ class PersistenceManager:
                 {str(a) for a in (data.get("user_excluded_asset_ids") or []) if str(a).strip()}
             ),
             "buy_costs": costs,
+            "manual_buy_costs": manual,
             "sell_by_dates": dates,
             "legacy_cleared_hashes": sorted(set(existing_cleared)),
         }, False
@@ -277,9 +297,10 @@ class PersistenceManager:
             "user_excluded_asset_ids": sorted(
                 {str(a) for a in (data.get("user_excluded_asset_ids") or []) if str(a).strip()}
             ),
+            "manual_buy_costs": dict(data.get("manual_buy_costs") or {}),
             "buy_costs": {
                 str(k): round(float(v), 2)
-                for k, v in (data.get("buy_costs") or {}).items()
+                for k, v in {**data.get("buy_costs", {}), **data.get("manual_buy_costs", {})}.items()
                 if float(v or 0) > 0
             },
             "sell_by_dates": {
@@ -322,6 +343,35 @@ class PersistenceManager:
                 return False
 
     @staticmethod
+    def load_manual_buy_costs(path: str = "excluded_items.json") -> Dict[str, float]:
+        with _get_path_lock(path):
+            raw, corrupted = PersistenceManager._read_exclusion_state(path)
+            if corrupted:
+                return {}
+            return PersistenceManager._migrate_exclusion_dict(raw)[0]["manual_buy_costs"]
+
+    @staticmethod
+    def save_manual_buy_cost(hash_name: str, cost: float, path: str = "excluded_items.json") -> bool:
+        name = str(hash_name or "").strip()
+        if not name or isinstance(cost, bool) or not math.isfinite(cost) or round(cost, 2) <= 0:
+            return False
+        with _get_path_lock(path):
+            raw, corrupted = PersistenceManager._read_exclusion_state(path)
+            if corrupted:
+                return False
+            state, _ = PersistenceManager._migrate_exclusion_dict(raw)
+            state["manual_buy_costs"][name] = state["buy_costs"][name] = round(cost, 2)
+            try:
+                PersistenceManager._write_exclusion_file(path, state)
+                return True
+            except Exception:
+                return False
+
+    @staticmethod
+    def clear_manual_buy_cost(hash_name: str, path: str = "excluded_items.json") -> bool:
+        return PersistenceManager.clear_buy_cost(hash_name, path)
+
+    @staticmethod
     def clear_buy_cost(hash_name: str, path: str = "excluded_items.json") -> bool:
         """Explicitly remove a user's saved buy cost for `hash_name`."""
         name = str(hash_name or "").strip()
@@ -334,6 +384,7 @@ class PersistenceManager:
             state, _ = PersistenceManager._migrate_exclusion_dict(raw)
             costs = dict(state["buy_costs"])
             costs.pop(name, None)
+            state["manual_buy_costs"].pop(name, None)
             state["buy_costs"] = costs
             try:
                 PersistenceManager._write_exclusion_file(path, state)
@@ -501,6 +552,7 @@ class InventorySnapshotCache:
         self.valuations: Dict[str, Dict[str, Any]] = {}
         # v2.5 (Scheme C): persisted active-market-listings snapshot so a
         # QueryMyListings 429 shows the last known listings instead of 0.
+        self.stale_fallback_assets: Dict[str, List[str]] = {}
         self.active_listings: List[Dict[str, Any]] = []
         self.active_listings_updated_at: float = 0.0
         self.load()
@@ -522,12 +574,18 @@ class InventorySnapshotCache:
                 # Never mix two accounts' inventories or active listings.
                 self.asset_index = {}
                 self.valuations = {}
+                self.stale_fallback_assets = {}
                 self.active_listings = []
                 self.updated_at = 0.0
                 self.active_listings_updated_at = 0.0
                 return False
             if not self.steam_id and cached_id:
                 self.steam_id = cached_id
+            fallback = data.get("stale_fallback_assets", {})
+            self.stale_fallback_assets = {
+                str(app): [str(aid) for aid in ids if aid]
+                for app, ids in fallback.items() if isinstance(ids, list)
+            } if isinstance(fallback, dict) else {}
             raw_index = data.get("asset_index")
             if isinstance(raw_index, dict):
                 self.asset_index = {
@@ -565,6 +623,7 @@ class InventorySnapshotCache:
                 "schema_version": self.SCHEMA_VERSION,
                 "steam_id": self.steam_id,
                 "updated_at": float(self.updated_at or time.time()),
+                "stale_fallback_assets": self.stale_fallback_assets,
                 "asset_index": self.asset_index,
                 "valuations_by_hash": self.valuations,
                 "active_listings_snapshot": self.active_listings,
@@ -592,6 +651,7 @@ class InventorySnapshotCache:
         with self._lock:
             self.asset_index = {}
             self.valuations = {}
+            self.stale_fallback_assets = {}
             self.active_listings = []
             self.updated_at = 0.0
             self.active_listings_updated_at = 0.0
@@ -636,7 +696,7 @@ class InventorySnapshotCache:
             if ttl_sec <= 0 or hash_name not in self.valuations:
                 return False
             cached_at = self.price_cached_at(hash_name)
-            return cached_at > 0 and (time.time() - cached_at) <= float(ttl_sec)
+            return math.isfinite(cached_at) and cached_at > 0 and -300 <= time.time() - cached_at <= float(ttl_sec)
 
     # -- diff engine ---------------------------------------------------
     @staticmethod
@@ -897,7 +957,7 @@ class InventorySnapshotCache:
                         "app_id": int(g.app_id),
                         "context_id": int(g.context_id),
                         "currency": 23,
-                        "currency_verified": True,
+                        "currency_verified": not bool(getattr(v, "quote_is_placeholder", False)),
                         "assets": [str(a) for a in g.asset_ids],
                         "cooldown_assets": [str(a) for a in g.cooldown_asset_ids],
                         "trade_protected_assets": [
@@ -943,7 +1003,7 @@ class InventorySnapshotCache:
                     "app_id": int(g.app_id),
                     "context_id": int(g.context_id),
                     "currency": 23,
-                    "currency_verified": True,
+                    "currency_verified": not bool(getattr(valuation, "quote_is_placeholder", False)),
                     "assets": [str(a) for a in g.asset_ids],
                     "cooldown_assets": [str(a) for a in g.cooldown_asset_ids],
                     "trade_protected_assets": [
@@ -1004,6 +1064,8 @@ class ListedAssetLedger:
         self._lock = threading.RLock()
         self.path = path
         self.active_steam_id: str = str(steam_id or "").strip()
+        self._inflight_relists: Set[str] = set()
+        self.relist_journal: Dict[str, Dict[str, Any]] = {}
         self.listed: Dict[str, Dict[str, Any]] = {}
         self.load_corrupted: bool = False
         self.corrupt_backup_path: str = ""
@@ -1016,9 +1078,7 @@ class ListedAssetLedger:
     ) -> bool:
         cur = str(self.active_steam_id if steam_id is None else steam_id).strip()
         ent = str(entry.get("steam_id") or "").strip()
-        if cur and ent and cur != ent:
-            return False
-        return True
+        return not ent or cur == ent
 
     @staticmethod
     def _now() -> float:
@@ -1086,6 +1146,13 @@ class ListedAssetLedger:
                     data = json.load(f)
                 if not isinstance(data, dict):
                     raise ValueError("listed_assets.json 根节点不是 JSON 对象")
+                journal = data.pop("relist_journal", {})
+                if not isinstance(journal, dict) or any(
+                    not isinstance(row, dict) or row.get("phase") not in self.RELIST_PHASES
+                    for row in journal.values()
+                ):
+                    raise ValueError("重挂日志格式错误")
+                self.relist_journal = journal
                 self.listed = {
                     str(k): self._normalise_entry(str(k), v)
                     for k, v in data.items()
@@ -1112,7 +1179,7 @@ class ListedAssetLedger:
                 self.last_save_error = msg
                 raise RuntimeError(msg)
             try:
-                _atomic_write_json(self.path, self.listed)
+                _atomic_write_json(self.path, dict(self.listed, relist_journal=self.relist_journal))
                 self.last_save_error = ""
             except Exception as exc:
                 self.last_save_error = str(exc)
@@ -1123,6 +1190,70 @@ class ListedAssetLedger:
                 except Exception:
                     pass
                 raise
+
+    RELIST_PHASES = ("cancelling", "cancelled_pending_relist", "sell_requested")
+
+    @contextlib.contextmanager
+    def protect_relist(self, asset_id: str):
+        """A concurrent inventory snapshot cannot settle an outstanding write."""
+        with self._lock:
+            if asset_id in self._inflight_relists:
+                raise RuntimeError("该资产正在重挂")
+            self._inflight_relists.add(asset_id)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._inflight_relists.discard(asset_id)
+
+    def record_relist_phase(
+        self, asset_id, listing_id, hash_name, phase, *,
+        steam_id=None, app_id=0, target_buyer_cny=0.0,
+    ) -> None:
+        aid = str(asset_id or "").strip()
+        if not aid or phase not in self.RELIST_PHASES:
+            raise ValueError("重挂日志资产或阶段无效")
+        with self._lock:
+            old = self.relist_journal.get(aid)
+            if old and (phase == "cancelling" or not self._entry_matches_account(old, steam_id)):
+                raise RuntimeError("存在未核对的重挂记录，请先同步挂单与库存")
+            self.relist_journal[aid] = {
+                "asset_id": aid, "listing_id": str(listing_id), "market_hash_name": hash_name,
+                "steam_id": self.active_steam_id if steam_id is None else str(steam_id).strip(),
+                "app_id": int(app_id), "phase": phase, "updated_at": self._now(),
+                "target_buyer_cny": float(target_buyer_cny),
+            }
+            try:
+                self.save()
+            except Exception:
+                if old is None:
+                    del self.relist_journal[aid]
+                else:
+                    self.relist_journal[aid] = old
+                raise
+
+    def clear_relist_journal(self, asset_id, *, steam_id=None) -> None:
+        with self._lock:
+            aid = str(asset_id)
+            row = self.relist_journal.get(aid)
+            if row and self._entry_matches_account(row, steam_id):
+                del self.relist_journal[aid]
+                try:
+                    self.save()
+                except Exception:
+                    self.relist_journal[aid] = row
+                    raise
+
+    def has_unresolved_relist_journal(self, asset_id, steam_id=None) -> bool:
+        with self._lock:
+            row = self.relist_journal.get(str(asset_id))
+            return bool(row and row.get("phase") in self.RELIST_PHASES
+                        and self._entry_matches_account(row, steam_id))
+
+    def get_interrupted_relists(self, steam_id=None) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(row, asset_id=aid) for aid, row in self.relist_journal.items()
+                    if aid not in self._inflight_relists and self._entry_matches_account(row, steam_id)]
 
     def _write(
         self,
@@ -1135,6 +1266,8 @@ class ListedAssetLedger:
         listing_id: Optional[str] = None,
         source: Optional[str] = None,
         last_verified_at: Optional[float] = None,
+        steam_id: Optional[str] = None,
+        app_id: Optional[int] = None,
     ) -> None:
         with self._lock:
             now = self._now()
@@ -1149,20 +1282,32 @@ class ListedAssetLedger:
                 listed_at_val = now
             else:
                 listed_at_val = float(old.get("listed_at") or now)
+            effective_sid = (
+                str(steam_id).strip()
+                if steam_id is not None
+                else str(self.active_steam_id or old.get("steam_id") or "")
+            )
+            new_lifecycle = (status in self.BLOCKED_STATUSES and prev_status in (
+                self.STATUS_CANCELLED, self.STATUS_FAILED, self.STATUS_SOLD
+            ))
+            verified = float(last_verified_at or 0.0)
+            if not new_lifecycle and last_verified_at is None:
+                verified = float(old.get("last_verified_at") or old.get("verified_at") or 0.0)
+            if not math.isfinite(verified) or verified < 0:
+                verified = 0.0
             self.listed[aid] = {
                 "asset_id": aid,
                 "market_hash_name": market_hash_name or old.get("market_hash_name", ""),
                 "seller_cents": int(seller_cents or old.get("seller_cents", 0)),
                 "buyer_cny": round(float(buyer_cny or old.get("buyer_cny", 0.0)), 2),
                 "status": status,
-                "listing_id": new_listing_id or old_listing_id,
+                "listing_id": new_listing_id or ("" if new_lifecycle else old_listing_id),
+                "prev_listing_id": (old_listing_id if new_lifecycle else "") or old.get("prev_listing_id", ""),
+                "verified_at": verified,
                 "source": str(source or old.get("source") or ""),
-                "steam_id": str(self.active_steam_id or old.get("steam_id") or ""),
-                "last_verified_at": float(
-                    last_verified_at
-                    if last_verified_at is not None
-                    else (old.get("last_verified_at") or 0.0)
-                ),
+                "steam_id": effective_sid,
+                "app_id": app_id or old.get("app_id", 0),
+                "last_verified_at": verified,
                 "listed_at": listed_at_val,
                 "updated_at": now,
                 "message": message or "",
@@ -1179,6 +1324,8 @@ class ListedAssetLedger:
         listing_id: Optional[str] = None,
         source: Optional[str] = None,
         last_verified_at: Optional[float] = None,
+        steam_id: Optional[str] = None,
+        app_id: Optional[int] = None,
     ) -> None:
         self._write(
             asset_id,
@@ -1190,6 +1337,8 @@ class ListedAssetLedger:
             listing_id=listing_id,
             source=source,
             last_verified_at=last_verified_at,
+            steam_id=steam_id,
+            app_id=app_id,
         )
 
     def mark_listed(
@@ -1202,6 +1351,8 @@ class ListedAssetLedger:
         listing_id: Optional[str] = None,
         source: Optional[str] = None,
         last_verified_at: Optional[float] = None,
+        steam_id: Optional[str] = None,
+        app_id: Optional[int] = None,
     ) -> None:
         self._write(
             asset_id,
@@ -1213,6 +1364,8 @@ class ListedAssetLedger:
             listing_id=listing_id,
             source=source,
             last_verified_at=last_verified_at,
+            steam_id=steam_id,
+            app_id=app_id,
         )
 
     def mark_on_hold(
@@ -1225,6 +1378,8 @@ class ListedAssetLedger:
         listing_id: Optional[str] = None,
         source: Optional[str] = None,
         last_verified_at: Optional[float] = None,
+        steam_id: Optional[str] = None,
+        app_id: Optional[int] = None,
     ) -> None:
         self._write(
             asset_id,
@@ -1236,6 +1391,8 @@ class ListedAssetLedger:
             listing_id=listing_id,
             source=source,
             last_verified_at=last_verified_at,
+            steam_id=steam_id,
+            app_id=app_id,
         )
 
     def mark_unverified(
@@ -1248,6 +1405,8 @@ class ListedAssetLedger:
         listing_id: Optional[str] = None,
         source: Optional[str] = None,
         last_verified_at: Optional[float] = None,
+        steam_id: Optional[str] = None,
+        app_id: Optional[int] = None,
     ) -> None:
         self._write(
             asset_id,
@@ -1259,6 +1418,8 @@ class ListedAssetLedger:
             listing_id=listing_id,
             source=source,
             last_verified_at=last_verified_at,
+            steam_id=steam_id,
+            app_id=app_id,
         )
 
     def mark_sold(
@@ -1287,6 +1448,8 @@ class ListedAssetLedger:
         seller_cents: int,
         buyer_cny: float,
         message: str = "",
+        steam_id: Optional[str] = None,
+        app_id: Optional[int] = None,
     ) -> None:
         self._write(
             asset_id,
@@ -1295,6 +1458,8 @@ class ListedAssetLedger:
             buyer_cny,
             self.STATUS_FAILED,
             message,
+            steam_id=steam_id,
+            app_id=app_id,
         )
 
     def mark_cancelled(
@@ -1302,6 +1467,8 @@ class ListedAssetLedger:
         asset_id: str,
         market_hash_name: str = "",
         message: str = "已撤单/下架",
+        steam_id: Optional[str] = None,
+        app_id: Optional[int] = None,
     ) -> None:
         with self._lock:
             old = self.listed.get(str(asset_id)) or {}
@@ -1312,6 +1479,8 @@ class ListedAssetLedger:
                 float(old.get("buyer_cny", 0.0)),
                 self.STATUS_CANCELLED,
                 message,
+                steam_id=steam_id,
+                app_id=app_id,
             )
 
     def get_status(self, asset_id: str) -> str:
@@ -1327,6 +1496,9 @@ class ListedAssetLedger:
     def is_blocked(self, asset_id: str, pending_ttl_sec: float = 1800.0) -> bool:
         """Pure read: never mutates or persists a terminal state."""
         with self._lock:
+            row = self.relist_journal.get(str(asset_id))
+            if row and self._entry_matches_account(row):
+                return True
             entry = self.listed.get(str(asset_id))
             if not entry or not self._entry_matches_account(entry):
                 return False
@@ -1377,7 +1549,7 @@ class ListedAssetLedger:
                 if isinstance(entry, dict)
                 and self._entry_matches_account(entry)
                 and str(entry.get("status", "")) in self.BLOCKED_STATUSES
-            }
+            } | {aid for aid, row in self.relist_journal.items() if self._entry_matches_account(row)}
 
     def get_status_counts(self) -> Dict[str, int]:
         with self._lock:
@@ -1469,7 +1641,7 @@ class ListedAssetLedger:
                         returned += 1
                     else:
                         continue
-                entry.update(last_verified_at=now, updated_at=now)
+                entry.update(last_verified_at=now, verified_at=now, updated_at=now)
             if sold or returned:
                 self.save()
         return {
@@ -1507,7 +1679,7 @@ class ListedAssetLedger:
                     skipped += 1
                     continue
                 entry.update(status=resolution, source=source, message=message,
-                             last_verified_at=now, updated_at=now)
+                             last_verified_at=now, verified_at=now, updated_at=now)
                 updated += 1
             if updated:
                 self.save()
@@ -1524,6 +1696,7 @@ class ListedAssetLedger:
         inventory_asset_ids: Optional[set] = None,
         snapshot_ts: Optional[float] = None,
         inventory_synced_at: Optional[float] = None,
+        queried_app_ids: Optional[Set[int]] = None,
     ) -> Dict[str, int]:
         """Reconcile the local ledger with a *classified* Steam response."""
         with self._lock:
@@ -1551,6 +1724,7 @@ class ListedAssetLedger:
                 if entry is None:
                     entry = {
                         "asset_id": aid,
+                        "steam_id": self.active_steam_id,
                         "market_hash_name": "",
                         "seller_cents": 0,
                         "buyer_cny": 0.0,
@@ -1561,15 +1735,45 @@ class ListedAssetLedger:
                 new_listing_id = str(listing_id or "").strip()
                 entry["listing_id"] = new_listing_id or old_listing_id
                 entry["source"] = source
-                entry["last_verified_at"] = now
+                entry["verified_at"] = entry["last_verified_at"] = now
                 entry["status"] = status
                 entry["updated_at"] = now
                 entry["message"] = message
                 changed += 1
 
+            resolved = {}
+            if complete:
+                for aid, row in self.relist_journal.items():
+                    if aid in self._inflight_relists or not self._entry_matches_account(row):
+                        continue
+                    updated = float(row.get("updated_at") or 0)
+                    if snapshot_ts is not None and updated >= snapshot_ts:
+                        continue
+                    if queried_app_ids is not None and row.get("app_id") and row["app_id"] not in queried_app_ids:
+                        continue
+                    returned = (inventory and aid in inventory and aid not in pending and aid not in on_hold
+                                and (inventory_synced_at is None or inventory_synced_at > updated))
+                    if aid in active or returned:
+                        resolved[aid] = row
+
+            restricted = queried_app_ids is not None and not {730, 570}.issubset(queried_app_ids)
             for aid, entry in list(self.listed.items()):
                 if not isinstance(entry, dict) or not self._entry_matches_account(entry):
                     continue
+                in_fresh_inv = (
+                    inventory is not None
+                    and aid in inventory
+                    and self._is_inventory_fresh_for_entry(entry, inventory_synced_at)
+                )
+                if queried_app_ids is not None:
+                    try:
+                        app_id = int(entry.get("app_id") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if restricted and app_id <= 0 and not in_fresh_inv:
+                        continue
+                    if app_id > 0 and app_id not in queried_app_ids:
+                        continue
                 if (
                     snapshot_ts is not None
                     and float(entry.get("updated_at") or 0.0) >= float(snapshot_ts)
@@ -1595,11 +1799,6 @@ class ListedAssetLedger:
                 if not complete:
                     continue
 
-                in_fresh_inv = (
-                    inventory is not None
-                    and aid in inventory
-                    and self._is_inventory_fresh_for_entry(entry, inventory_synced_at)
-                )
                 if status == self.STATUS_PENDING_CONFIRMATION:
                     if in_fresh_inv:
                         _touch(aid, self.STATUS_CANCELLED, "已退回背包，可重新上架")
@@ -1632,8 +1831,14 @@ class ListedAssetLedger:
                 if aid not in self.listed:
                     _touch(aid, self.STATUS_PENDING_CONFIRMATION, "对账发现待手机确认")
 
-            if changed:
-                self.save()
+            if changed or resolved:
+                for aid in resolved:
+                    del self.relist_journal[aid]
+                try:
+                    self.save()
+                except Exception:
+                    self.relist_journal.update(resolved)
+                    raise
             return self.get_status_counts()
 
     def migrate_false_timeout_cancellations(self, inventory_asset_ids: set) -> int:
@@ -1656,7 +1861,7 @@ class ListedAssetLedger:
                     continue
                 if aid in inventory:
                     entry["message"] = "已确认回到背包，可重新上架"
-                    entry["last_verified_at"] = now
+                    entry["verified_at"] = entry["last_verified_at"] = now
                 else:
                     entry["status"] = self.STATUS_UNVERIFIED
                     entry["source"] = "migration"
@@ -1664,7 +1869,7 @@ class ListedAssetLedger:
                         "上次确认超时但不在背包中，等待 Steam 挂单接口核对"
                     )
                     entry["updated_at"] = now
-                    entry["last_verified_at"] = now
+                    entry["verified_at"] = entry["last_verified_at"] = now
                 migrated += 1
             if migrated:
                 self.save()

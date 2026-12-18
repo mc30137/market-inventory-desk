@@ -191,6 +191,14 @@ class TestV25StartupAnd429Optimization(unittest.TestCase):
 
     def test_reprice_cancel_failure_surfaces_error_instead_of_green_zero(self):
         backend = AppleDesktopBackend(self.cfg)
+        backend.valuations = [
+            backend.engine.evaluate_item(
+                InventoryGroup("2020 RMR Contenders", "2020 RMR", 730, 2, True, "胶囊", []),
+                [OrderTier(1.81, 10, 10)],
+                1.70,
+                [],
+            )
+        ]
         backend.active_market_listings = [
             ActiveListing(
                 listing_id="L1",
