@@ -50,9 +50,12 @@ def _group(hash_name: str, assets: List[str], excluded: bool = False) -> Invento
 
 
 def _valuation(group: InventoryGroup, ask1: float = 9.0) -> ItemValuation:
+    now_utc = dt.datetime.now(dt.timezone.utc).replace(
+        tzinfo=None, minute=0, second=0, microsecond=0
+    )
     history = [
-        PricePoint(dt.datetime(2026, 12, 1, 20, 0), ask1, 50),
-        PricePoint(dt.datetime(2026, 12, 2, 20, 0), ask1, 60),
+        PricePoint(now_utc - dt.timedelta(days=1), ask1, 50),
+        PricePoint(now_utc, ask1, 60),
     ]
     metrics = MarketMetrics(
         ask1_cny=ask1,

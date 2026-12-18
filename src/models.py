@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import inspect
 import json
 import math
 import re
@@ -19,6 +20,40 @@ from typing import Any, Dict, List, NewType, Optional, Tuple
 
 SellerCents = NewType("SellerCents", int)
 BuyerCents = NewType("BuyerCents", int)
+SUPPORTED_APP_IDS = (730, 570)
+
+
+def strict_supported_app_id(raw: Any) -> int:
+    if isinstance(raw, str) and raw in ("730", "570"):
+        return int(raw)
+    return raw if type(raw) is int and raw in SUPPORTED_APP_IDS else 0
+
+
+def supported_kwargs(func: Any, **options: Any) -> Dict[str, Any]:
+    """Filter optional adapter keywords before invocation. Never retry a failed call."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return options
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return options
+    kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    return {k: v for k, v in options.items() if k in params and params[k].kind in kinds}
+
+
+def ledger_listing_timestamp(rec: Optional[Dict[str, Any]], lid: str) -> float:
+    if not rec:
+        return 0.0
+    rec_lid = str(rec.get("listing_id") or "").strip()
+    prev = str(rec.get("prev_listing_id") or "").strip()
+    if lid and rec_lid != lid and (rec_lid or prev == lid):
+        return 0.0
+    try:
+        ts = float(rec.get("listed_at") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return ts if math.isfinite(ts) and ts > 0 else 0.0
+
 
 THEME = {
     "bg_root": "#0B1120",       # Deepest slate background
@@ -178,23 +213,15 @@ class AppConfig:
         return max(float(self.min_price_cny or 0.0), float(self.min_acceptable_price_cny or 0.0))
 
     def get_enabled_app_ids(self) -> List[int]:
-        """Return normalized unique positive app IDs, ensuring `self.app_id` is included."""
-        primary = int(self.app_id or 730)
+        """Respect explicit subsets, using the primary app only as a fallback."""
         raw = getattr(self, "enabled_app_ids", None)
         out: List[int] = []
         if isinstance(raw, (list, tuple, set)):
             for item in raw:
-                try:
-                    val = int(item)
-                except (TypeError, ValueError):
-                    continue
-                if val > 0 and val not in out:
+                val = strict_supported_app_id(item)
+                if val and val not in out:
                     out.append(val)
-        if not out:
-            out = [primary]
-        elif primary > 0 and primary not in out:
-            out.insert(0, primary)
-        return out
+        return out or [strict_supported_app_id(self.app_id) or 730]
 
 
 @dataclass
@@ -1129,23 +1156,24 @@ class SteamFeeCalculator:
             ),
         )
         target_buyer_cents = max(1, int(target_buyer_cents))
-        min_buyer = cls.seller_to_buyer_cents(floor_c, fee_min_cents=floor_c)
+        inc = max(1, int(cls.DEFAULT_CURRENCY_INCREMENT_CENTS))
+        # Search in whole currency steps, including the lower bound.
+        lo = (floor_c + inc - 1) // inc
+        best_seller = lo * inc
+        min_buyer = cls.seller_to_buyer_cents(best_seller, fee_min_cents=floor_c)
         if target_buyer_cents <= min_buyer:
-            inc = max(1, int(cls.DEFAULT_CURRENCY_INCREMENT_CENTS))
-            min_seller = int(math.ceil(floor_c / inc)) * inc if inc > 1 else floor_c
-            return min_seller, min_buyer
+            return best_seller, min_buyer
 
-        lo = floor_c
-        hi = max(floor_c, target_buyer_cents - 2 * floor_c)
-        best_seller = floor_c
+        hi = (target_buyer_cents - 2 * floor_c) // inc
         while lo <= hi:
-            mid = (lo + hi) // 2
+            step = (lo + hi) // 2
+            mid = step * inc
             b = cls.seller_to_buyer_cents(mid, fee_min_cents=floor_c)
             if b <= target_buyer_cents:
                 best_seller = mid
-                lo = mid + 1
+                lo = step + 1
             else:
-                hi = mid - 1
+                hi = step - 1
         return best_seller, cls.seller_to_buyer_cents(
             best_seller, fee_min_cents=floor_c
         )

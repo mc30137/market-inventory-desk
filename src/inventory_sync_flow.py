@@ -10,10 +10,13 @@ The HTTP API can therefore return immediately and the UI can render a real
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
 from typing import Any, Callable, Dict, Optional
+
+from src.models import supported_kwargs
 
 ProgressCallback = Callable[[str, int, int, str], None]
 
@@ -144,9 +147,11 @@ class InventorySyncCoordinator:
                 )
                 try:
                     self.backend.sync_buff_orders("")
-                except Exception:
+                except Exception as exc:
                     # BUFF failure must never prevent Steam inventory loading.
-                    pass
+                    warning = f"BUFF 成本同步失败 ({type(exc).__name__})"
+                    logging.getLogger(__name__).warning(warning)
+                    self._set(job_id=jid, warning=warning)
 
             if ev.is_set():
                 self._finish_cancelled(job_id=jid)
@@ -165,19 +170,13 @@ class InventorySyncCoordinator:
                 totalGroups=0,
                 currentItemName="",
             )
-            try:
-                ok, message = self.backend.fetch_real_inventory(
-                    progress_cb=_prog_cb,
-                    cancel_event=ev,
-                    incremental=incremental,
-                    force_listing_sync=force_listing_sync,
-                )
-            except TypeError:
-                ok, message = self.backend.fetch_real_inventory(
-                    progress_cb=_prog_cb,
-                    cancel_event=ev,
-                    incremental=incremental,
-                )
+            fetch = self.backend.fetch_real_inventory
+            ok, message = fetch(
+                progress_cb=_prog_cb,
+                cancel_event=ev,
+                incremental=incremental,
+                **supported_kwargs(fetch, force_listing_sync=force_listing_sync),
+            )
             if ev.is_set():
                 self._finish_cancelled(job_id=jid)
                 return

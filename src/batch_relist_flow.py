@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from src.listing_patrol_mixin import classify_cancel_failure, compute_stale_markdown_plan
+from src.models import SUPPORTED_APP_IDS, ledger_listing_timestamp, strict_supported_app_id
 from src.models import AppConfig, CancelResult, ItemValuation, SellResult, SteamFeeCalculator, write_rate_limit_message
 from src.storage import ListedAssetLedger, PersistenceManager
 
@@ -70,7 +71,6 @@ def _price_drifted(entry: "RelistPlanEntry", expected: Dict[str, float]) -> bool
     return round(entry.new_buyer_cny * 100) * 100 < round(price * 100) * 95
 
 GLOBAL_MODES = ("recommended", "overpriced", "stale", "all_to_ask1")
-SUPPORTED_APP_IDS = (730, 570)
 TARGETED_ACTIONS = (
     "reprice_to_ask1",
     "reprice_to_t1",
@@ -101,20 +101,6 @@ def _is_real_listing_id(listing_id: Any) -> bool:
     return bool(lid) and not lid.startswith("confirm_") and not lid.startswith("relisted_")
 
 
-def strict_supported_app_id(raw: Any) -> int:
-    if isinstance(raw, bool):
-        return 0
-    if isinstance(raw, int):
-        aid = raw
-    elif isinstance(raw, str):
-        if raw not in ("730", "570"):
-            return 0
-        aid = int(raw)
-    else:
-        return 0
-    return aid if aid in SUPPORTED_APP_IDS else 0
-
-
 def _resolve_valuation(
     val_map: Dict[Any, Any], app_id: int, hash_name: str
 ) -> Optional[ItemValuation]:
@@ -132,44 +118,57 @@ def _resolve_valuation(
     return val
 
 
+def _merge_succeeded_row(groups: Dict, index: Dict, items: List[Dict[str, Any]],
+                         r: Dict[str, Any]) -> Optional[str]:
+    if r.get("repriced") is not True or r.get("needsReconciliation"):
+        return None
+    hname = str(r.get("hashName") or "")
+    new_p = round(float(r.get("newBuyerCny") or 0.0), 2)
+    old_p = float(r.get("oldBuyerCny") or 0.0)
+    key = (hname, new_p)
+    g = groups.get(key)
+    if g is None:
+        g = {
+            "hashName": hname,
+            "nameCn": str(r.get("nameCn") or hname),
+            "count": 0,
+            "listedCount": 0,
+            "pendingCount": 0,
+            "_oldSum": 0.0,
+            "oldBuyerCny": 0.0,
+            "oldPriceMin": old_p,
+            "oldPriceMax": old_p,
+            "newBuyerCny": new_p,
+            "reasonTag": str(r.get("reasonTag") or ""),
+            "requiresConfirmation": False,
+        }
+        groups[key] = g
+        index[key] = len(items)
+        items.append({})
+    g["count"] += 1
+    if r.get("requiresConfirmation"):
+        g["pendingCount"] += 1
+    else:
+        g["listedCount"] += 1
+    g["_oldSum"] += old_p
+    g["oldBuyerCny"] = round(g["_oldSum"] / g["count"], 2)
+    g["oldPriceMin"] = round(min(g["oldPriceMin"], old_p), 2)
+    g["oldPriceMax"] = round(max(g["oldPriceMax"], old_p), 2)
+    g["requiresConfirmation"] = g["pendingCount"] > 0
+    idx = index[key]
+    items[idx] = {
+        k: v for k, v in g.items() if k != "_oldSum"
+    }
+    return hname
+
+
 def _aggregate_succeeded_items(results: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Group clean, persisted re-listed rows by (hashName, newBuyerCny)."""
-    groups: Dict[Tuple[str, float], Dict[str, Any]] = {}
-    order: List[Tuple[str, float]] = []
-    for r in results:
-        if r.get("repriced") is not True or r.get("needsReconciliation"):
-            continue
-        key = (str(r.get("hashName") or ""), round(float(r.get("newBuyerCny") or 0.0), 2))
-        g = groups.get(key)
-        if g is None:
-            g = {
-                "hashName": key[0],
-                "nameCn": str(r.get("nameCn") or key[0]),
-                "count": 0,
-                "listedCount": 0,
-                "pendingCount": 0,
-                "_old": [],
-                "newBuyerCny": key[1],
-                "reasonTag": str(r.get("reasonTag") or ""),
-            }
-            groups[key] = g
-            order.append(key)
-        g["count"] += 1
-        if r.get("requiresConfirmation"):
-            g["pendingCount"] += 1
-        else:
-            g["listedCount"] += 1
-        g["_old"].append(float(r.get("oldBuyerCny") or 0.0))
-    out: List[Dict[str, Any]] = []
-    for key in order:
-        g = groups[key]
-        olds = g.pop("_old")
-        g["oldBuyerCny"] = round(sum(olds) / len(olds), 2) if olds else 0.0
-        g["oldPriceMin"] = round(min(olds), 2) if olds else 0.0
-        g["oldPriceMax"] = round(max(olds), 2) if olds else 0.0
-        g["requiresConfirmation"] = g["pendingCount"] > 0
-        out.append(g)
-    return out
+    groups: Dict = {}
+    index: Dict = {}
+    items: List[Dict[str, Any]] = []
+    for row in results:
+        _merge_succeeded_row(groups, index, items, row)
+    return items
 
 
 class BatchRelistCoordinator:
@@ -222,6 +221,7 @@ class BatchRelistCoordinator:
     def _empty_snapshot(cls) -> Dict[str, Any]:
         return {
             "ok": True,
+            "resultSeq": 0,
             "jobId": 0,
             "mode": "recommended",
             "action": "",
@@ -240,15 +240,40 @@ class BatchRelistCoordinator:
             "results": [],
         }
 
-    def status(self) -> Dict[str, Any]:
+    def _advance(self) -> None:
+        self._snapshot["resultSeq"] += 1
+
+    def status(self, since_seq: Optional[int] = None,
+               max_results: Optional[int] = None) -> Dict[str, Any]:
         with self._lock:
-            snap = copy.deepcopy(self._snapshot)
-            snap["ok"] = bool(self._snapshot.get("ok", True))
-            return snap
+            snap = self._snapshot
+            if since_seq == snap["resultSeq"]:
+                return {
+                    "ok": snap["ok"], "unchanged": True, "jobId": snap["jobId"],
+                    "resultSeq": since_seq, "running": snap["running"],
+                    "currentPhase": snap["currentPhase"], "summary": dict(snap["summary"]),
+                    "results": [], "succeededItems": [],
+                }
+            if since_seq is None and max_results is None:
+                return copy.deepcopy(snap)
+            # Slice before copying. Group totals always cover the entire job.
+            limit = 100 if max_results is None else max(0, max_results)
+            rows = snap["results"]
+            succ = snap["succeededItems"]
+            return copy.deepcopy({
+                **snap,
+                "results": rows[-limit:] if limit else [],
+                "resultsTruncated": len(rows) > limit,
+                "totalResultsCount": len(rows),
+                "succeededItems": succ[-limit:] if limit else [],
+                "succeededTruncated": len(succ) > limit,
+                "totalSucceededGroupCount": len(succ),
+            })
 
     def abort(self) -> Dict[str, Any]:
         with self._lock:
             self._abort_event.set()
+            self._advance()
             self._snapshot["aborted"] = True
             self._snapshot["message"] = "已请求中止：当前正在处理的 1 笔完成后停止后续重挂队列"
             return copy.deepcopy(self._snapshot)
@@ -265,6 +290,7 @@ class BatchRelistCoordinator:
             self._succ_hashes = set()
             snap = self._empty_snapshot()
             snap["jobId"] = self._job_id
+            snap["resultSeq"] = self._snapshot["resultSeq"] + 1
             self._snapshot = snap
 
     # -- planning ---------------------------------------------------------
@@ -290,11 +316,8 @@ class BatchRelistCoordinator:
                 rec = self.ledger.get_entry_copy(aid)
             except Exception:
                 rec = None
-            if rec is not None:
-                try:
-                    l_ts = float(rec.get("listed_at") or 0.0)
-                except (TypeError, ValueError):
-                    l_ts = 0.0
+            lid = str(getattr(listing, "listing_id", "") or "").strip()
+            l_ts = ledger_listing_timestamp(rec, lid)
         if l_ts <= 0:
             return None
         return max(0.0, (now_ts - l_ts) / 3600.0)
@@ -703,6 +726,7 @@ class BatchRelistCoordinator:
         snap["ok"] = False
         snap["jobId"] = self._job_id
         snap["message"] = message
+        snap["resultSeq"] = self._snapshot["resultSeq"] + 1
         self._snapshot = snap
         return copy.deepcopy(snap)
 
@@ -830,6 +854,7 @@ class BatchRelistCoordinator:
                 if plan:
                     first = plan[0]
                     snap["phaseText"] = f"正在准备撤回重挂队列（共 {len(plan)} 件）：{first.market_name_cn}..."
+                snap["resultSeq"] = self._snapshot["resultSeq"] + 1
                 self._snapshot = snap
                 if not plan:
                     hints: List[str] = []
@@ -872,6 +897,7 @@ class BatchRelistCoordinator:
                             raise
                         self._worker_active = False
                         self._thread = None
+                        self._advance()
                         self._snapshot.update(ok=False, running=False, aborted=True,
                                               message=f"交易线程启动失败: {exc}")
                     return copy.deepcopy(self._snapshot)
@@ -899,6 +925,7 @@ class BatchRelistCoordinator:
             if self._job_id != run_job_id:
                 return
             run_abort_event.set()
+            self._advance()
             self._snapshot["aborted"] = True
             self._snapshot["message"] = message
 
@@ -912,7 +939,9 @@ class BatchRelistCoordinator:
         finally:
             with self._lock:
                 self._worker_active = False
-                self._snapshot["running"] = False
+                if self._snapshot["running"]:
+                    self._advance()
+                    self._snapshot["running"] = False
 
     def _run_plan(
         self,
@@ -938,6 +967,7 @@ class BatchRelistCoordinator:
             if _price_drifted(entry, expected):
                 with self._lock:
                     if self._job_id == run_job_id:
+                        self._advance()
                         self._snapshot["skippedReasons"]["priceDrifted"] += 1
                 return False, None, "priceDrifted：价格较预览下降超过 5%，已跳过"
             return True, entry, ""
@@ -1008,6 +1038,7 @@ class BatchRelistCoordinator:
                 with self._lock:
                     if self._job_id != run_job_id:
                         return
+                    self._advance()
                     self._snapshot["currentIndex"] = idx
                     self._snapshot["currentPhase"] = "cancelling"
                     self._snapshot["currentItem"] = {
@@ -1096,6 +1127,7 @@ class BatchRelistCoordinator:
                     )
                     with self._lock:
                         if self._job_id == run_job_id:
+                            self._advance()
                             self._snapshot["summary"]["cancelled"] += 1
                     self._record_row(run_job_id, row, failed=True)
                     break
@@ -1118,6 +1150,7 @@ class BatchRelistCoordinator:
                         pass
                 with self._lock:
                     if self._job_id == run_job_id:
+                        self._advance()
                         self._snapshot["summary"]["cancelled"] += 1
 
                 # Abort stops the next cancellation. Finish the in-flight pair.
@@ -1148,6 +1181,7 @@ class BatchRelistCoordinator:
                 with self._lock:
                     if self._job_id != run_job_id:
                         return
+                    self._advance()
                     self._snapshot["currentPhase"] = "relisting"
                     self._snapshot["phaseText"] = (
                         f"正在重挂 ({idx}/{total})：{entry.market_name_cn} → ¥{entry.new_buyer_cny:.2f}..."
@@ -1286,6 +1320,7 @@ class BatchRelistCoordinator:
                 cb_snapshot: Optional[Dict[str, Any]] = None
                 with self._lock:
                     if self._job_id == run_job_id:
+                        self._advance()
                         s = self._snapshot["summary"]
                         n_items = len(self._succ_hashes)
                         self._snapshot["succeededItemCount"] = n_items
@@ -1321,6 +1356,7 @@ class BatchRelistCoordinator:
             except Exception as fin_exc:
                 with self._lock:
                     if self._job_id == run_job_id:
+                        self._advance()
                         self._snapshot["aborted"] = True
                         if not self._snapshot.get("message"):
                             self._snapshot["message"] = f"批量重挂收尾异常: {fin_exc}"
@@ -1328,6 +1364,7 @@ class BatchRelistCoordinator:
             finally:
                 with self._lock:
                     if self._job_id == run_job_id:
+                        self._advance()
                         self._snapshot["running"] = False
                         self._snapshot["currentPhase"] = "done"
                         self._snapshot["currentItem"] = None
@@ -1343,6 +1380,7 @@ class BatchRelistCoordinator:
         with self._lock:
             if self._job_id != run_job_id:
                 return
+            self._advance()
             snap = self._snapshot
             snap["results"].append(row)
             s = snap["summary"]
@@ -1369,41 +1407,8 @@ class BatchRelistCoordinator:
             snap["succeededItemCount"] = len(self._succ_hashes)
 
     def _append_succeeded_incremental(self, r: Dict[str, Any]) -> None:
-        hname = str(r.get("hashName") or "")
-        new_p = round(float(r.get("newBuyerCny") or 0.0), 2)
-        old_p = float(r.get("oldBuyerCny") or 0.0)
-        key = (hname, new_p)
-        g = self._succ_groups.get(key)
-        if g is None:
-            g = {
-                "hashName": hname,
-                "nameCn": str(r.get("nameCn") or hname),
-                "count": 0,
-                "listedCount": 0,
-                "pendingCount": 0,
-                "_oldSum": 0.0,
-                "oldBuyerCny": 0.0,
-                "oldPriceMin": old_p,
-                "oldPriceMax": old_p,
-                "newBuyerCny": new_p,
-                "reasonTag": str(r.get("reasonTag") or ""),
-                "requiresConfirmation": False,
-            }
-            self._succ_groups[key] = g
-            self._succ_index[key] = len(self._snapshot["succeededItems"])
-            self._snapshot["succeededItems"].append({})
-        g["count"] += 1
-        if r.get("requiresConfirmation"):
-            g["pendingCount"] += 1
-        else:
-            g["listedCount"] += 1
-        g["_oldSum"] += old_p
-        g["oldBuyerCny"] = round(g["_oldSum"] / g["count"], 2)
-        g["oldPriceMin"] = round(min(g["oldPriceMin"], old_p), 2)
-        g["oldPriceMax"] = round(max(g["oldPriceMax"], old_p), 2)
-        g["requiresConfirmation"] = g["pendingCount"] > 0
-        self._succ_hashes.add(hname)
-        idx = self._succ_index[key]
-        self._snapshot["succeededItems"][idx] = {
-            k: v for k, v in g.items() if k != "_oldSum"
-        }
+        name = _merge_succeeded_row(
+            self._succ_groups, self._succ_index, self._snapshot["succeededItems"], r
+        )
+        if name is not None:
+            self._succ_hashes.add(name)

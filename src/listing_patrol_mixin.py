@@ -49,6 +49,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.models import (
+    supported_kwargs,
     CancelResult,
     extract_response_diagnostics,
     parse_json_no_duplicate_keys,
@@ -630,9 +631,16 @@ class ListingPatrolMixin:
         # Steam exposes a unix timestamp in some responses only.
         for key in ("listing_time", "time_created", "created"):
             raw = row.get(key)
-            if isinstance(raw, (int, float)) and raw > 0:
+            if isinstance(raw, str):
+                raw = raw.strip()
+                if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw):
+                    continue
+                raw = float(raw)
+                if raw <= 1_000_000_000:
+                    continue
+            if type(raw) in (int, float) and raw > 0:
                 try:
-                    return dt.datetime.utcfromtimestamp(float(raw))
+                    return dt.datetime.fromtimestamp(float(raw), dt.timezone.utc).replace(tzinfo=None)
                 except (OverflowError, OSError, ValueError):
                     return None
         return None
@@ -1020,6 +1028,7 @@ class ListingPatrolMixin:
                     "backoff_429_override": 6.0,
                 }
             )
+        kwargs = supported_kwargs(self.request_json, **kwargs)
         try:
             return self.request_json(url, **kwargs)  # type: ignore[attr-defined]
         except RuntimeError as exc:
@@ -1032,13 +1041,6 @@ class ListingPatrolMixin:
                 raise
             time.sleep(1.0)
             return self.request_json(url, **kwargs)  # type: ignore[attr-defined]
-        except TypeError:
-            # Test doubles / legacy transports that only accept extra_headers.
-            if fast_mode:
-                return self.request_json(  # type: ignore[attr-defined]
-                    url, extra_headers=extra_headers
-                )
-            raise
 
     def _can_use_ssr_listings_fallback(self) -> bool:
         if not callable(getattr(self, "request_text", None)):
@@ -1070,6 +1072,7 @@ class ListingPatrolMixin:
                     "backoff_429_override": 6.0,
                 }
             )
+        kwargs = supported_kwargs(self.request_text, **kwargs)
         try:
             return self.request_text(url, **kwargs)  # type: ignore[attr-defined]
         except RuntimeError as exc:
@@ -1082,12 +1085,6 @@ class ListingPatrolMixin:
                 raise
             time.sleep(1.0)
             return self.request_text(url, **kwargs)  # type: ignore[attr-defined]
-        except TypeError:
-            if fast_mode:
-                return self.request_text(  # type: ignore[attr-defined]
-                    url, extra_headers=extra_headers
-                )
-            raise
 
     def _market_ssr_queries(self, html_text: str, page: str, label: str) -> List[Any]:
         m = re.search(

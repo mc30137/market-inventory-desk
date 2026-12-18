@@ -1172,34 +1172,37 @@
       let vFee = Math.max(feeMin, Math.floor(base * steamRate));
       let gFee = Math.max(feeMin, Math.floor(base * pubRate));
       if (inc > 1) {
-        vFee = Math.max(feeMin, Math.round(vFee / inc) * inc);
-        gFee = Math.max(feeMin, Math.round(gFee / inc) * inc);
+        vFee = Math.max(feeMin, Math.floor(vFee / inc + 0.5) * inc);
+        gFee = Math.max(feeMin, Math.floor(gFee / inc + 0.5) * inc);
       }
       return base + vFee + gFee;
     }
 
     function buyerYuanToSeller(buyerYuan) {
-      const { feeMin } = getFeeParams();
+      const { feeMin, inc } = getFeeParams();
+      const step = Math.max(1, Math.floor(inc || 1));
+      const minSeller = step > 1 ? Math.ceil(feeMin / step) * step : feeMin;
       const targetCents = Math.max(1, Math.round(Number(buyerYuan || 0) * 100));
-      const minBuyer = sellerToBuyerCents(feeMin);
+      const minBuyer = sellerToBuyerCents(minSeller);
       if (targetCents <= minBuyer) {
         return {
-          sellerCents: feeMin,
-          sellerYuan: feeMin / 100.0,
+          sellerCents: minSeller,
+          sellerYuan: minSeller / 100.0,
           buyerYuan: minBuyer / 100.0
         };
       }
-      let lo = feeMin;
-      let hi = Math.max(feeMin, targetCents - 2 * feeMin);
-      let bestSeller = feeMin;
+      let lo = Math.floor(minSeller / step);
+      let hi = Math.floor(Math.max(minSeller, targetCents - 2 * feeMin) / step);
+      let bestSeller = minSeller;
       while (lo <= hi) {
-        const mid = Math.floor((lo + hi) / 2);
+        const midIdx = Math.floor((lo + hi) / 2);
+        const mid = midIdx * step;
         const b = sellerToBuyerCents(mid);
         if (b <= targetCents) {
           bestSeller = mid;
-          lo = mid + 1;
+          lo = midIdx + 1;
         } else {
-          hi = mid - 1;
+          hi = midIdx - 1;
         }
       }
       const bestBuyer = sellerToBuyerCents(bestSeller);
@@ -2447,6 +2450,8 @@
     let lastRelistJobIdHandled = 0;
     let relistStripDismissedJob = 0;
     let relistLastStatus = null;
+    let relistRenderedSig = "";
+    let relistLastSeq = -1;
     let relistPreviewSeq = 0;
     let relistPollSeq = 0;
     let relistStatusReqSeq = 0;
@@ -2477,6 +2482,7 @@
     }
 
     function syncTargetedCtxFromStatus(status) {
+      if (status && status.unchanged) return;
       if (status && status.mode === "targeted") {
         relistTargetedCtx = {
           hashName: String(status.targetHashName || ""),
@@ -2565,16 +2571,24 @@
     }
 
     function renderBatchRelistStatus(status) {
-      if (!status) return;
+      if (!status || status.unchanged) return;
       const incomingJob = Number(status.jobId || 0);
       if (relistActiveJobId > 0 && incomingJob > 0 && incomingJob < relistActiveJobId) {
         return;
       }
       if (incomingJob > relistActiveJobId) {
         relistActiveJobId = incomingJob;
+        relistRenderedSig = "";
       }
-      relistLastStatus = status;
+      const seqVal = Number(status.resultSeq !== undefined ? status.resultSeq : -1);
+      if (seqVal >= 0) relistLastSeq = seqVal;
       const s = status.summary || {};
+      const renderSig = `${incomingJob}:${seqVal}:${String(status.currentPhase || "")}:${Boolean(status.running)}:${Number(s.processed || 0)}:${String(status.message || "")}:${status.results?.length}:${status.succeededItems?.length}`;
+      if (renderSig === relistRenderedSig && relistLastStatus) {
+        return;
+      }
+      relistRenderedSig = renderSig;
+      relistLastStatus = status;
       const total = Number(s.total || 0);
       const processed = Number(s.processed || 0);
       const running = Boolean(status.running);
@@ -2607,20 +2621,29 @@
       relistById("relistKpiFailed").textContent = String(Number(s.failed || 0));
 
       const succeeded = Array.isArray(status.succeededItems) ? status.succeededItems : [];
-      const succCnt = succeeded.reduce((a, it) => a + Number(it.count || 0), 0);
+      const succTruncated = Boolean(status.succeededTruncated);
+      const totalSuccGroups = Number(status.totalSucceededGroupCount || succeeded.length);
+      const succCnt = succTruncated
+        ? Number(s.repriced || succeeded.reduce((a, it) => a + Number(it.count || 0), 0))
+        : succeeded.reduce((a, it) => a + Number(it.count || 0), 0);
       const distinctItemCount = Number(
         status.succeededItemCount || new Set(succeeded.map(x => String(x.hashName || ""))).size
       );
-      relistById("relistSucceededTitle").textContent = succeeded.length
+      relistById("relistSucceededTitle").textContent = (succeeded.length || distinctItemCount > 0)
         ? `✅ 已成功重挂饰品（共 ${distinctItemCount} 个饰品 · ${succCnt} 件）`
         : "✅ 已成功重挂饰品（暂无）";
-      relistById("relistSucceededList").innerHTML = succeeded.map(relistSucceededRowHtml).join("");
+      const succHeadNote = succTruncated
+        ? `<div class="text-[10px] text-[#86868B] pb-1">仅展示最近 ${succeeded.length} 个成功分组（共 ${totalSuccGroups} 组）</div>`
+        : "";
+      relistById("relistSucceededList").innerHTML = succHeadNote + succeeded.map(relistSucceededRowHtml).join("");
 
       const results = Array.isArray(status.results) ? status.results : [];
       const resBox = relistById("relistResultsList");
+      const totalResCount = Number(status.totalResultsCount || results.length);
+      const truncatedRes = Boolean(status.resultsTruncated) || results.length > 200 || totalResCount > results.length;
       const sliced = results.length > 200 ? results.slice(-200) : results;
-      const headNote = results.length > 200
-        ? `<div class="text-[10px] text-[#86868B] pb-1">仅展示最近 200 条逐笔记录（共 ${results.length} 笔）</div>`
+      const headNote = truncatedRes
+        ? `<div class="text-[10px] text-[#86868B] pb-1">仅展示最近 ${sliced.length} 条逐笔记录（共 ${totalResCount} 笔）</div>`
         : "";
       resBox.innerHTML = headNote + sliced.map(relistRowHtml).join("");
       resBox.scrollTop = resBox.scrollHeight;
@@ -2640,9 +2663,9 @@
         relistById("btnAbortRelistFromStrip").classList.toggle("hidden", !running);
         relistById("btnCloseRelistStrip").classList.toggle("hidden", running);
         const succBox = relistById("relistStripSucceeded");
-        if (succeeded.length) {
+        if (succeeded.length || succTruncated) {
           succBox.classList.remove("hidden");
-          succBox.innerHTML = `<div class="font-semibold">✅ 成功重挂饰品（${distinctItemCount} 个 · ${succCnt} 件）</div>` +
+          succBox.innerHTML = `<div class="font-semibold">✅ 成功重挂饰品（${distinctItemCount} 个 · ${succCnt} 件）</div>` + succHeadNote +
             succeeded.map(it => `<div>${escapeHtml(it.nameCn || it.hashName)} ×${Number(it.count || 0)} · ${escapeHtml(relistMoney(it.oldBuyerCny))} → ${escapeHtml(relistMoney(it.newBuyerCny))}${it.pendingCount > 0 ? " 📱待确认" : ""}</div>`).join("");
         } else {
           succBox.classList.add("hidden");
@@ -2664,26 +2687,30 @@
     function handleRelistFinished(status) {
       if (isStaleRelistJob(status)) return;
       const jobId = Number(status.jobId || 0);
+      if (status.unchanged && (!relistLastStatus || Number(relistLastStatus.jobId || 0) !== jobId)) return;
       if (jobId > relistActiveJobId) relistActiveJobId = jobId;
       relistStarting = false;
       setRelistActive(false);
       setRelistRetryVisible(false);
       stopRelistPoll();
       relistById("btnStartBatchRelist").disabled = false;
-      syncTargetedCtxFromStatus(status);
+      if (!status.unchanged) {
+        syncTargetedCtxFromStatus(status);
+      }
       setRelistModalView("done");
       renderBatchRelistStatus(status);
       if (jobId === lastRelistJobIdHandled) return;
       lastRelistJobIdHandled = jobId;
-      const s = status.summary || {};
+      const effectiveStatus = (status.unchanged && relistLastStatus) ? relistLastStatus : status;
+      const s = effectiveStatus.summary || {};
       if (relistTargetedCtx) {
         const hn = relistTargetedCtx.hashName;
         if (Number(s.repriced || 0) > 0 && relistTargetedCtx.action !== "cancel_only") {
-          const done = (status.results || []).filter(r => r.repriced && !r.needsReconciliation);
+          const done = (effectiveStatus.results || []).filter(r => r.repriced && !r.needsReconciliation);
           state.repriceNotice = {
             hashName: hn,
-            message: status.message || "",
-            requiresConfirmation: Boolean(status.requiresConfirmation || Number(s.pending || 0) > 0),
+            message: effectiveStatus.message || "",
+            requiresConfirmation: Boolean(effectiveStatus.requiresConfirmation || Number(s.pending || 0) > 0),
             pendingConfirmation: Number(s.pending || 0),
             repriced: Number(s.repriced || 0),
             newBuyerCny: done.length ? Number(done[done.length - 1].newBuyerCny || 0) : 0
@@ -2705,7 +2732,7 @@
         .catch(() => {
           showToast("⚠️ 重挂已完成，但自动刷新最新状态失败，请点击顶部「刷新」", 4500);
         });
-      showToast(status.message || "批量重挂完成", status.requiresConfirmation ? 6500 : 4000);
+      showToast(effectiveStatus.message || "批量重挂完成", effectiveStatus.requiresConfirmation ? 6500 : 4000);
     }
 
     function pollBatchRelistStatus() {
@@ -2714,7 +2741,8 @@
       const statusSeq = ++relistStatusReqSeq;
       relistPollAbortCtrl = typeof AbortController === "function" ? new AbortController() : null;
       const fetchOpts = relistPollAbortCtrl ? {signal: relistPollAbortCtrl.signal} : {};
-      fetch("/api/batch_relist/status", fetchOpts)
+      const statusUrl = relistLastSeq >= 0 ? `/api/batch_relist/status?sinceSeq=${relistLastSeq}` : "/api/batch_relist/status";
+      fetch(statusUrl, fetchOpts)
         .then(r => {
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           return r.json();
@@ -2723,7 +2751,9 @@
           if (seq !== relistPollSeq || statusSeq !== relistStatusReqSeq || isStaleRelistJob(status)) return;
           relistPollFailCount = 0;
           setRelistRetryVisible(false);
-          syncTargetedCtxFromStatus(status);
+          if (!status.unchanged) {
+            syncTargetedCtxFromStatus(status);
+          }
           renderBatchRelistStatus(status);
           if (status.running) {
             setRelistActive(true);
@@ -3267,6 +3297,10 @@
         const tierStaleCount = Number(t.staleCount || 0);
         const tierStaleIds = Array.isArray(t.staleListingIds) ? t.staleListingIds : [];
         const tierStalePrice = Number(t.staleSuggestedBuyerCny || 0);
+        const tierStaleMin = Number(t.staleSuggestedMinBuyerCny || 0);
+        const tierStaleMax = Number(t.staleSuggestedMaxBuyerCny || 0);
+        const tierStaleMixed = Boolean(t.staleMixedPrices) && tierStaleMin > 0 && tierStaleMax > tierStaleMin;
+        const tierStaleLabel = tierStaleMixed ? `¥${tierStaleMin.toFixed(2)}–¥${tierStaleMax.toFixed(2)}` : `¥${tierStalePrice.toFixed(2)}`;
         const tierStaleBlocked = Boolean(t.staleBlockedByFloor);
         if (status === "listed" && (tierStaleCount > 0 || tierStaleBlocked)) {
           const staleBox = addText(info, "div", "mt-1.5 p-2 rounded-lg bg-[#FFF9F0] border border-[#FF9500]/30 text-[11px] space-y-0.5", "");
@@ -3279,7 +3313,8 @@
             const discOld = Number(t.staleCurrentDiscount10 || 0);
             const discNew = Number(t.staleSuggestedDiscount10 || 0);
             const discText = (discOld > 0 && discNew > 0) ? ` · ${discOld.toFixed(2)}折 → ${discNew.toFixed(2)}折` : "";
-            addText(staleBox, "div", "font-semibold text-[#C93400]", `建议调降到 ¥${tierStalePrice.toFixed(2)}（税后净变化 ${deltaStr}${discText}）`);
+            const prefixTxt = tierStaleMixed ? `按各单挂龄建议调降至 ${tierStaleLabel}` : `建议调降到 ${tierStaleLabel}`;
+            addText(staleBox, "div", "font-semibold text-[#C93400]", `${prefixTxt}（税后净变化 ${deltaStr}${discText}）`);
           }
           if (t.staleReason) {
             addText(staleBox, "div", "text-[10px] text-[#6E6E73]", String(t.staleReason));
@@ -3295,7 +3330,7 @@
         }
         if (actionable && lids.length > 0) {
           if (tierStaleIds.length > 0 && tierStalePrice > 0 && !tierStaleBlocked) {
-            addAction("btn-tier-stale-reprice bg-[#FF9500] hover:bg-[#E08600] text-white", `⏳ 仅改超期单 (¥${tierStalePrice.toFixed(2)})`,
+            addAction("btn-tier-stale-reprice bg-[#FF9500] hover:bg-[#E08600] text-white", `⏳ 仅改超期单 (${tierStaleLabel})`,
               () => repriceMyListings(item.hashName, tierStaleIds, "reprice_stale", 0));
           }
           addAction("btn-tier-reprice bg-[#007AFF] hover:bg-[#0062CC] text-white", `⚡ 改挂卖一 (¥${ask1.toFixed(2)})`,

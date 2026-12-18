@@ -13,7 +13,9 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import json
+import logging
 import math
+from decimal import Decimal, InvalidOperation
 import os
 import shutil
 import sys
@@ -29,6 +31,7 @@ from src.models import (
     ItemValuation,
     PricePoint,
     history_to_cache_rows,
+    strict_supported_app_id,
 )
 
 _PATH_LOCKS_GUARD = threading.Lock()
@@ -94,12 +97,63 @@ class PersistenceManager:
         if os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                    # Preserve fractional digits until each setting's type is known.
+                    data = json.load(f, parse_float=str)
                     for k, v in data.items():
-                        if hasattr(cfg, k):
-                            setattr(cfg, k, v)
-            except Exception:
-                pass
+                        if k not in vars(cfg) or k == "config_file":
+                            continue
+                        default = getattr(cfg, k)
+                        if k == "app_id":
+                            v = strict_supported_app_id(v)
+                            if not v:
+                                continue
+                        elif k == "min_acceptable_price_cny" and v is None:
+                            pass
+                        elif isinstance(default, bool):
+                            if not isinstance(v, bool):
+                                token = str(v).strip().lower()
+                                if token not in ("true", "1", "yes", "false", "0", "no"):
+                                    continue
+                                v = token in ("true", "1", "yes")
+                        elif isinstance(default, int):
+                            if isinstance(v, bool):
+                                continue
+                            try:
+                                if isinstance(v, int):
+                                    iv = v
+                                else:
+                                    number = Decimal(str(v).strip())
+                                    if (not number.is_finite() or not math.isfinite(float(number))
+                                            or number != number.to_integral_value()):
+                                        continue
+                                    iv = int(number)
+                            except (InvalidOperation, TypeError, ValueError, OverflowError):
+                                continue
+                            min_int = 0 if k == "read_max_retries" else 1
+                            if iv < min_int:
+                                continue
+                            v = iv
+                        elif isinstance(default, float) or k == "min_acceptable_price_cny":
+                            if isinstance(v, bool):
+                                continue
+                            try:
+                                fv = float(v)
+                            except (TypeError, ValueError, OverflowError):
+                                continue
+                            strict_pos = k in (
+                                "deadline_urgent_hours", "stale_reprice_days",
+                                "price_cache_ttl_sec", "cooldown_price_cache_ttl_sec",
+                                "pricing_floor_ratio", "median_floor_ratio",
+                                "default_assumed_cash_ratio", "read_timeout_sec",
+                            )
+                            if not math.isfinite(fv) or fv < 0 or (strict_pos and fv == 0):
+                                continue
+                            v = fv
+                        setattr(cfg, k, v)
+            except (OSError, ValueError, AttributeError) as exc:
+                logging.getLogger(__name__).warning("配置读取失败 (%s)", type(exc).__name__)
+        if cfg.delay_max_sec < cfg.delay_min_sec:
+            cfg.delay_max_sec = cfg.delay_min_sec
         # "记住登录"关闭时，不把磁盘上的历史 Cookie 再恢复进内存。
         if not bool(getattr(cfg, "remember_login", True)):
             cfg.steam_login_secure = ""
@@ -116,11 +170,8 @@ class PersistenceManager:
         if isinstance(getattr(cfg, "enabled_app_ids", None), (list, tuple, set)):
             normalized_apps: List[int] = []
             for item in cfg.enabled_app_ids:
-                try:
-                    val = int(item)
-                except (TypeError, ValueError):
-                    continue
-                if val > 0 and val not in normalized_apps:
+                val = strict_supported_app_id(item)
+                if val and val not in normalized_apps:
                     normalized_apps.append(val)
             cfg.enabled_app_ids = normalized_apps or [730, 570]
         else:
@@ -158,6 +209,7 @@ class PersistenceManager:
             "deadline_urgent_hours": getattr(cfg, "deadline_urgent_hours", 36.0),
             "stale_reprice_days": float(getattr(cfg, "stale_reprice_days", 3.0) or 3.0),
             "max_listings_per_item": cfg.max_listings_per_item,
+            "price_cache_ttl_sec": cfg.price_cache_ttl_sec,
             "enable_pyramid": cfg.enable_pyramid,
             "patrol_enabled": bool(getattr(cfg, "patrol_enabled", False)),
             "pyramid_min_qty": cfg.pyramid_min_qty,
@@ -555,6 +607,7 @@ class InventorySnapshotCache:
         self.stale_fallback_assets: Dict[str, List[str]] = {}
         self.active_listings: List[Dict[str, Any]] = []
         self.active_listings_updated_at: float = 0.0
+        self.last_save_warning = ""
         self.load()
 
     # -- persistence ---------------------------------------------------
@@ -633,8 +686,11 @@ class InventorySnapshotCache:
                 _atomic_write_json(
                     self.path, payload, indent=None, separators=(",", ":")
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                self.last_save_warning = "库存快照写入失败 (%s)" % type(exc).__name__
+                logging.getLogger(__name__).warning(self.last_save_warning)
+            else:
+                self.last_save_warning = ""
 
     def has_snapshot(self) -> bool:
         with self._lock:
@@ -865,11 +921,12 @@ class InventorySnapshotCache:
             data = self.valuations.get(hash_name) or {}
             try:
                 return float(data.get("history_fetched_at") or 0.0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return 0.0
 
     def history_is_fresh(
-        self, hash_name: str, ttl_sec: float, stale_tail_sec: float = 86400.0
+        self, hash_name: str, ttl_sec: float, stale_tail_sec: float = 86400.0,
+        sparse_stale_tail_sec: float = 604800.0,
     ) -> bool:
         """v2.6: freshness of the CURVE, not of the valuation.
 
@@ -882,27 +939,25 @@ class InventorySnapshotCache:
             if not data:
                 return False
             fetched_at = self.history_fetched_at(hash_name)
-            if fetched_at <= 0:
+            if not math.isfinite(fetched_at) or fetched_at <= 0:
                 # Legacy cache without the field, or a fetch that never succeeded.
                 return False
             if (time.time() - fetched_at) > float(ttl_sec):
                 return False
-            # Scheme B fallback: a curve whose newest print lags > 24h is stale
-            # even inside the TTL.  Only applied when the curve has enough points
-            # to be trustworthy, so genuinely illiquid items don't punch through
-            # the reuse window on every single refresh.
-            history = ((data.get("metrics") or {}).get("history")) or []
-            if len(history) >= 24:
-                try:
-                    last_ts = dt.datetime.strptime(
-                        str(history[-1].get("ts")), "%Y-%m-%d %H:%M:%S"
-                    )
-                except (TypeError, ValueError, AttributeError):
-                    return True
-                lag = (dt.datetime.utcnow() - last_ts).total_seconds()
-                if lag > float(stale_tail_sec):
-                    return False
-            return True
+            metrics = data.get("metrics") or {}
+            if not isinstance(metrics, dict):
+                return False
+            history = metrics.get("history") or []
+            if not history:
+                return True
+            if not isinstance(history, list):
+                return False
+            try:
+                last_ts = dt.datetime.strptime(history[-1].get("ts"), "%Y-%m-%d %H:%M:%S")
+            except (TypeError, ValueError, AttributeError):
+                return False
+            lag = (dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - last_ts).total_seconds()
+            return lag <= float(stale_tail_sec if len(history) >= 24 else sparse_stale_tail_sec)
 
     def record_history(self, hash_name: str, history: List[PricePoint]) -> bool:
         """v2.6: persist ONLY this item's freshly fetched curve + fetch time.
@@ -1276,8 +1331,16 @@ class ListedAssetLedger:
             old_listing_id = str(old.get("listing_id") or "")
             new_listing_id = str(listing_id or "")
             prev_status = str(old.get("status") or "")
-            if status in self.BLOCKED_STATUSES and prev_status in (
-                "", self.STATUS_CANCELLED, self.STATUS_FAILED, self.STATUS_SOLD
+            id_replaced = bool(
+                status in self.BLOCKED_STATUSES
+                and old_listing_id and new_listing_id and old_listing_id != new_listing_id
+            )
+            new_lifecycle = (status in self.BLOCKED_STATUSES and prev_status in (
+                self.STATUS_CANCELLED, self.STATUS_FAILED, self.STATUS_SOLD
+            )) or id_replaced
+            if status in self.BLOCKED_STATUSES and (
+                prev_status in ("", self.STATUS_CANCELLED, self.STATUS_FAILED, self.STATUS_SOLD)
+                or id_replaced
             ):
                 listed_at_val = now
             else:
@@ -1287,9 +1350,6 @@ class ListedAssetLedger:
                 if steam_id is not None
                 else str(self.active_steam_id or old.get("steam_id") or "")
             )
-            new_lifecycle = (status in self.BLOCKED_STATUSES and prev_status in (
-                self.STATUS_CANCELLED, self.STATUS_FAILED, self.STATUS_SOLD
-            ))
             verified = float(last_verified_at or 0.0)
             if not new_lifecycle and last_verified_at is None:
                 verified = float(old.get("last_verified_at") or old.get("verified_at") or 0.0)
