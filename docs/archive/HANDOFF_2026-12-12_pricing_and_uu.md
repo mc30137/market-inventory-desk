@@ -6,10 +6,10 @@ Codex → 后续维护者。分支 `main`，基线 `a172410`（v2.8）。在已�
 
 ## 2. 最小读取清单
 
-先读[接续状态](../NOW.md)、[规则](../AGENTS.md)和[索引](../PROJECT_INDEX.md)。按问题选择下列一条路径，先搜符号，再取所需片段。每条初查约 5–10k tokens。跳过旧 Tk 界面、归档和无关模块。
+先读[接续状态](../../NOW.md)、[规则](../../AGENTS.md)和[索引](../../PROJECT_INDEX.md)。按问题选择下列一条路径，先搜符号，再取所需片段。每条初查约 5–10k tokens。跳过旧 Tk 界面、归档和无关模块。
 
-- 网络与挂单　[库存契约第 10 条](contracts/inventory.md)、[交易契约第 8 条](contracts/trading.md)，`src/steam_client.py` L139–286、`src/listing_patrol_mixin.py` L665–934、`src/apple_server.py` L1857–2225。配置显示见界面 L850–862 和 L3524–3550。
-- 定价　[交易契约第 7 条](contracts/trading.md)，`src/pricing.py` L218–277、L417–454、L505–677，`src/models.py` L445–525、L669–759、L935 起。
+- 网络与挂单　[库存契约第 10 条](../contracts/inventory.md)、[交易契约第 8 条](../contracts/trading.md)，`src/steam_client.py` L139–286、`src/listing_patrol_mixin.py` L665–934、`src/apple_server.py` L1857–2225。配置显示见界面 L850–862 和 L3524–3550。
+- 定价　[交易契约第 7 条](../contracts/trading.md)，`src/pricing.py` L218–277、L417–454、L505–677，`src/models.py` L445–525、L669–759、L935 起。
 
 ## 3. 证据与结论
 
@@ -31,11 +31,11 @@ Codex → 后续维护者。分支 `main`，基线 `a172410`（v2.8）。在已�
 | `src/pricing.py`、`src/models.py` | 修复卖一 10→50 元漏熔断、20 天前成交误计近 3 小时、乱序历史、阴跌时 10 元被抬到 10.50 元、库存 12→1 件缓存误挂最高档 |
 | `src/batch_sell_flow.py`、`src/apple_server.py` | 截止日 9 元目标低于 9.50 元底价时停止自动执行，巡检重挂同步保护。合并重复刷新，展示网络错误和缓存状态 |
 | `src/steam_client.py`、`src/listing_patrol_mixin.py`、`src/storage.py`、`ui/apple_stocks_ui.html` | 增加 UU 优先、仅直连、跟随系统与指定代理的选择和持久化，区分连接异常与真实限流 |
-| `tests/` | v11 隔离本地台账，v20 覆盖重挂底价，v25 覆盖网络线路、重试和并发，v26 与 v29 使用固定回放时钟。三份未跟踪测试见[索引](../PROJECT_INDEX.md) |
+| `tests/` | v11 隔离本地台账，v20 覆盖重挂底价，v25 覆盖网络线路、重试和并发，v26 与 v29 使用固定回放时钟。三份未跟踪测试见[索引](../../PROJECT_INDEX.md) |
 
 ## 5. 功能验收
 
-按[规则第 5 节](../AGENTS.md)使用 Python 3.8，先后运行全量单测、`--headless-self-test`、`build_exe.py`。最终 25 个测试文件共 227 项通过，0 失败、0 错误、0 跳过。源码与 EXE 自检退出码均为 0，界面与注入脚本通过 Node 语法检查。已更新并启动本机程序，现场结果见第 3 节。
+按[规则第 5 节](../../AGENTS.md)使用 Python 3.8，先后运行全量单测、`--headless-self-test`、`build_exe.py`。最终 25 个测试文件共 227 项通过，0 失败、0 错误、0 跳过。源码与 EXE 自检退出码均为 0，界面与注入脚本通过 Node 语法检查。已更新并启动本机程序，现场结果见第 3 节。
 
 ## 6. 后续与回滚
 

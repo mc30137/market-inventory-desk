@@ -6,7 +6,7 @@
 
 `tests/test_module_architecture.py`
 
-- `steam_autolister_gui.py` 行数必须严格 **< 400 行**（当前 353 行），业务逻辑一律放 `src/*.py`。
+- `steam_autolister_gui.py` 行数必须严格 **< 400 行**，业务逻辑一律放 `src/*.py`。
 - 必须保持 10 个核心符号的恒等 re-export：`AppConfig`, `SteamFeeCalculator`, `SmartPricingEngine`, `PersistenceManager`, `ListedAssetLedger`, `SteamClient`, `BuffOrderSyncClient`, `ListingPatrolMixin`, `AppleDesktopBackend`, `SteamAutoListerApp`。
 - `AGENTS.md`、`README.md`、`.gitignore`、`docs/CURRENT_STATUS.md` 四个根目录/文档文件必须存在。
 

@@ -12,43 +12,43 @@
 | 2. 库存同步与缓存 | `steam_client.py`、`inventory_sync_flow.py`、`storage.py`、后端 B8 | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
 | 3. 挂单巡检与对账 | `listing_patrol_mixin.py`、`storage.py`、后端 B4 | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
 | 4. 批量上架 | `batch_sell_flow.py`、`storage.py`、后端 B3 和 B10 的批量路由 | `pricing.py`, `buff_sync.py` |
-| 5. Apple 前端与图表 | 界面 U1–U6、U8 按需选段，后端 B1、B5 | `pricing.py`, `steam_client.py`, `buff_sync.py` |
+| 5. Apple 前端与图表 | 界面 U1–U6、U8–U9 按需选段，后端 B1、B5 | `pricing.py`, `steam_client.py`, `buff_sync.py` |
 | 6. Steam 登录 | `cdp_auto_auth.py`、后端 B6 的配置与登录、B9 | `ui/*`, `pricing.py` |
 | 7. BUFF 买单 | `buff_sync.py`、`storage.py`、后端 B6 的成本与买单 | `ui/*`, `pricing.py` |
 | 8. 启动、端口与打包 | 根目录 `steam_autolister_gui.py`、`build_exe.py`、`steam_autolister.spec`、后端 B2 端口与 B10 | `pricing.py` |
 | 9. 全局审计 | [进度](NOW.md)、[发布记录](docs/CURRENT_STATUS.md) 与指定脱敏日志，按问题回查对应契约 | `docs/archive/*` |
 | 10. 开始屏幕 | `start_menu.py`、后端 B7、B10 固定路由、界面 U7 | `pricing.py`, `steam_client.py`, `buff_sync.py`, `cdp_auto_auth.py` |
+| 11. 批量重挂与中断恢复 | `batch_relist_flow.py` 的 `BatchRelistCoordinator`、`_run_plan`，后端 B3、B10，界面 U9，台账见 `storage.py` | `pricing.py`, `buff_sync.py` |
 
-当前工作树还有三份未跟踪测试。定价加跑 `test_v29_pricing_calibration.py`，库存加跑 `test_v29_incremental_price_refresh_and_429_guard.py`，库存与巡检均加跑 `test_v29_listing_schema_and_ctx16_fix.py`。合入后移至对应回归集。
-
-跨域定位时先搜索符号。定价缓存恢复见 `models.py` 的 `ItemValuation.from_cache_dict` 与 `build_pyramid_batches`。UU 路由见 `steam_client.py` 的 `_UUFirstHandler`、`steam_route_label`、`_build_opener`。挂单错误分类见 `listing_patrol_mixin.py` 的 `_listing_http_status` 与后端 B4 的 `_sync_listings_once`。配置入口见 B1、B6，界面搜 `setSteamProxyForm` 和 `steamRoute`。
+定价后续工作见[开发计划](docs/PRICING_ROADMAP.md)。截止日搜 `SmartPricingEngine.compute_deadline_plan`，可执行批次搜 `ItemValuation.get_active_batches`，缓存恢复搜 `from_cache_dict`、`build_pyramid_batches`。UU 路由搜 `_UUFirstHandler`、`steam_route_label`、`_build_opener`，挂单错误搜 `_listing_http_status`、`_sync_listings_once`，线路表单搜 `setSteamProxyForm`、`steamRoute`。
 
 ## 2. 后端 `src/apple_server.py`
 
-行号取自 2026-12-12 工作树。切换提交后先搜索符号，按命中位置上下约 50 行取片段，证据足够即停止。
+下表及界面表列出 `c2a2e8b` 的定位锚点。先搜索符号，按需读取命中点附近约 50 行，证据足够即停止。
 
-| 编号 | 范围 | 入口与职责 |
-|---|---|---|
-| B1 | 1–529 | 桌面桥接 `DESKTOP_BRIDGE_JS`、`DEFAULT_APPLE_PORT` |
-| B2 | 530–801 | `resolve_resource_path`、`ReusableThreadingHTTPServer`、初始化与快照恢复 |
-| B3 | 802–957 | 数量拆分 `_item_quantities`、`start_batch_sell` |
-| B4 | 958–2364 | 巡检 958、`reconcile_listed_assets` 1157、汇总 1315、后台同步 1662、补价 1742、`sync_my_active_listings` 1857、改挂或撤单 2226 |
-| B5 | 2365–2930 | `search_market_catalog`、`inspect_market_item`、`get_state_payload` 2587 |
-| B6 | 2931–3363 | `update_item_cost`、`save_config_dict` 3017、`save_login_session` 3148、`sync_buff_orders` 3200、连通测试 3258 |
-| B7 | 3364–3408 | `get_start_pin_status`、`pin_to_start_screen`、`unpin_from_start_screen` |
-| B8 | 3409–4080 | `start_inventory_sync`、`_resolve_history` 3452、`_build_ui_daily_history` 3496、`fetch_real_inventory` 3571 |
-| B9 | 4081–4327 | `try_sync_cookies_from_cdp`、启动同步 4155、自动登录 4202 |
-| B10 | 4328 起 | `create_apple_http_server`，开始屏幕路由 4472、4660 附近，`wait_for_window_lifecycle` 4701 |
+| 编号 | 入口与职责（行号） |
+|---|---|
+| B1 | 桌面桥接 `DESKTOP_BRIDGE_JS` 80、`DEFAULT_APPLE_PORT` |
+| B2 | `resolve_resource_path` 700、`ReusableThreadingHTTPServer` 715、`AppleDesktopBackend` 810 |
+| B3 | `_item_quantities` 1101、`_preflight_batch_relist_entry` 1365、`preview_batch_relist` 1480、`start_batch_relist` 1491、`start_batch_sell` 1541 |
+| B4 | `_run_patrol` 1586、`reconcile_listed_assets` 1957、`_build_my_listing_summary` 2166、`sync_my_active_listings` 3227、`_sync_listings_once` 3253 |
+| B5 | `search_market_catalog` 4082、`inspect_market_item` 4133、`get_state_payload` 4310 |
+| B6 | `update_item_cost` 4757、`_clear_account_runtime_state` 4869、`save_config_dict` 4928、`save_login_session` 5057、`sync_buff_orders` 5118 |
+| B7 | `get_start_pin_status` 5303、`pin_to_start_screen`、`unpin_from_start_screen` |
+| B8 | `start_inventory_sync` 5348、`_resolve_history` 5394、`_build_ui_daily_history` 5438、`fetch_real_inventory` 5554 |
+| B9 | `try_sync_cookies_from_cdp` 6238、`start_startup_auto_pull_if_ready` 6336、`start_automated_account_login` 6383 |
+| B10 | `create_apple_http_server` 6549、`do_POST` 6746、`wait_for_window_lifecycle` 7041 |
 
 ## 3. 界面 `ui/apple_stocks_ui.html`
 
-| 编号 | 范围 | 入口与职责 |
-|---|---|---|
-| U1 | 1–143 | Tailwind、Lucide 与全局样式 |
-| U2 | 144–1000 | 静态 DOM、库存栏、详情与弹窗 |
-| U3 | 1001–1501 | 状态、API 与初始化 |
-| U4 | 1502–2178 | `renderAll`、`renderInventoryList` 1593、`renderMarketExplorerCatalog` 2035 |
-| U5 | 2179–2530 | `renderMyActiveListingsCard`、`renderDetailPanel` 2334 |
-| U6 | 2531 起 | `renderMarketOrderTiersAndLegend`、30 日图表与交互 |
-| U7 | 915–937、3344 附近 | `btnPinToStart`、`renderStartPinState`、`refreshStartPinStatus` 3373、`runStartPinAction` 3382 |
-| U8 | 3604 起 | `renderBatchStatus`、`openBatchModal` 3668 与轮询 |
+| 编号 | 入口与职责（行号） |
+|---|---|
+| U1 | Tailwind、Lucide 与全局样式 1–143 |
+| U2 | 静态 DOM、库存栏、详情与弹窗 144–1118 |
+| U3 | 状态、API 与初始化脚本 1119 起 |
+| U4 | `renderAll` 1702、`renderInventoryList` 1796、`renderMarketExplorerCatalog` 2260 |
+| U5 | `renderMyActiveListingsCard` 3093、`renderDetailPanel` 3358 |
+| U6 | `renderMarketOrderTiersAndLegend` 3567、30 日图表与交互 |
+| U7 | `btnPinToStart` 981、`renderStartPinState` 4429、`refreshStartPinStatus`、`runStartPinAction` |
+| U8 | `renderBatchStatus` 4712、`openBatchModal` 4799 |
+| U9 | `renderBatchRelistStatus` 2573、`pollBatchRelistStatus` 2738、`startTargetedRelist` 2906 |

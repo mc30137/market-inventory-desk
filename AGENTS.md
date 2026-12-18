@@ -8,16 +8,17 @@ Windows 单机，Python 3.8+，核心零外部 pip 依赖，Edge `--app` 与 PyI
 
 | 任务域 | 必读契约 | 最小回归集（文件名省略 `tests/test_` 和 `.py`） |
 |---|---|---|
-| 1. 定价与手续费 | [交易](docs/contracts/trading.md) | `gui_smoke`、`low_price_and_batch_sell`、`v20_deadline_and_ui_metrics`、`v26_audit_fixes` |
-| 2. 库存同步与缓存 | [库存](docs/contracts/inventory.md)、[交易](docs/contracts/trading.md) | `incremental_sync_and_self_use`、`inventory_loading_and_cooldown`、`v18_speed_optimizations`、`v19_trade_protected_inventory`、`v24_dota2_support`、`v25_startup_and_429_optimization`、`v26_history_cache_fix` |
-| 3. 挂单巡检与对账 | [交易](docs/contracts/trading.md)、[库存](docs/contracts/inventory.md) | `listing_patrol`、`v22_my_active_listings_and_cooldown_protection`、`v23_listings_and_session_refresh`、`v25_startup_and_429_optimization`、`v27_listing_state_safety` |
-| 4. 批量上架 | [交易](docs/contracts/trading.md) | `low_price_and_batch_sell`、`v26_audit_fixes`、`v27_listing_state_safety` |
-| 5. Apple 前端与图表 | [桌面](docs/contracts/desktop.md)、[交易](docs/contracts/trading.md)、[库存](docs/contracts/inventory.md) | `v21_market_explorer_and_chart`、`v26_history_cache_fix`、`v27_listing_state_safety` |
+| 1. 定价与手续费 | [交易](docs/contracts/trading.md) | `gui_smoke`、`low_price_and_batch_sell`、`v20_deadline_and_ui_metrics`、`v26_audit_fixes`、`v29_pricing_calibration`、`v30_wave3_pricing_and_runtime`、`v36_p2_wave3_polish` |
+| 2. 库存同步与缓存 | [库存](docs/contracts/inventory.md)、[交易](docs/contracts/trading.md) | `incremental_sync_and_self_use`、`inventory_loading_and_cooldown`、`v18_speed_optimizations`、`v19_trade_protected_inventory`、`v24_dota2_support`、`v25_startup_and_429_optimization`、`v26_history_cache_fix`、`v29_incremental_price_refresh_and_429_guard`、`v29_listing_schema_and_ctx16_fix`、`v29_seamless_refresh`、`v29_unverified_history_reconcile` |
+| 3. 挂单巡检与对账 | [交易](docs/contracts/trading.md)、[库存](docs/contracts/inventory.md) | `listing_patrol`、`v22_my_active_listings_and_cooldown_protection`、`v23_listings_and_session_refresh`、`v25_startup_and_429_optimization`、`v27_listing_state_safety`、`v29_listing_schema_and_ctx16_fix`、`v29_unverified_history_reconcile`、`v30_wave1_trading_safety`、`v31_listing_age_and_stale_reprice` |
+| 4. 批量上架 | [交易](docs/contracts/trading.md) | `low_price_and_batch_sell`、`v26_audit_fixes`、`v27_listing_state_safety`、`v30_codex_audit_fixes`、`v33_p0_safety_fixes` |
+| 5. Apple 前端与图表 | [桌面](docs/contracts/desktop.md)、[交易](docs/contracts/trading.md)、[库存](docs/contracts/inventory.md) | `v21_market_explorer_and_chart`、`v26_history_cache_fix`、`v27_listing_state_safety`、`v30_wave2_security_frontend`、`v36_p2_wave3_polish` |
 | 6. Steam 登录 | [会话](docs/contracts/sessions.md) | `cdp_auto_auth`、`v11_features`、`v23_listings_and_session_refresh`、`v26_audit_fixes` |
 | 7. BUFF 买单 | [会话](docs/contracts/sessions.md)、[交易](docs/contracts/trading.md) | `v11_features`、`v24_dota2_support`、`v26_audit_fixes` |
 | 8. 启动、端口与打包 | [桌面](docs/contracts/desktop.md) | `app_launch`、`port_isolation`、`module_architecture` |
 | 9. 全局审计 | [协作](docs/contracts/agent_routing.md) | 全量单测 |
 | 10. 开始屏幕 | [桌面](docs/contracts/desktop.md) | `v28_start_menu_pin`、`module_architecture` |
+| 11. 批量重挂与中断恢复 | [交易](docs/contracts/trading.md)、[库存](docs/contracts/inventory.md) | `v31_listing_age_and_stale_reprice`、`v32_batch_relist_progress`、`v33_p0_safety_fixes`、`v34_p1_wave2a_fixes`、`v35_p1_wave2b_recovery`、`v36_p2_wave3_polish` |
 
 跨域修改合并对应约束和测试。全局审计按实际涉及领域补读契约。最小回归可先跑，不能替代全量验证。
 

@@ -27,5 +27,5 @@
 
 `src/models.py`, `src/storage.py`, `src/apple_server.py`
 
- - `history_fetched_at` 与 `cached_at` 严格分离：仅 `fetch_history()` 真实返回 `len >= 2` 时更新；失败/空/单点/熔断**绝不续命**；`market_cache_ttl_sec=12h` + 末点滞后 `>24h` 兜底过期 + 手动全量刷新 `1h` 防连点。
+ - `history_fetched_at` 与 `cached_at` 严格分离：仅 `fetch_history()` 真实返回 `len >= 2` 时更新；失败/空/单点/熔断**绝不续命**；`market_cache_ttl_sec=12h` + 末点滞后超限则过期（默认按缓存点数区分，至少 24 点允许 24h，少于 24 点允许 168h） + 手动全量刷新 `1h` 防连点。
  - 内部时间统一 UTC naive；落盘经 `decimate_history_for_cache()` 分层抽稀（上限 400 点）；前端图表经 `_build_ui_daily_history()` 聚合为 30 天本地自然日日线（严禁切片 `m.history[-31:]`）。

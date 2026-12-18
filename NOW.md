@@ -1,13 +1,17 @@
 # Steam AutoFlip 当前开发状态与换窗交接
 
-## 最新已提交基线（2026-12-19，v3.1–v3.3 + Wave 3）
+## 2026-12-19 · main
 
-- 分支 `main`：`736d57e` 已完成 Wave 1–2（**9 个 P0 + 13 个 P1** + Codex 终审 9/9 PASS）；本次已收尾合入 **Wave 3（P2-01、P2-03～P2-08）** 及 Codex 首轮审计 **1 个 P1 + 4 个 P2** 闭环修复。
-- 最终全量验收：Python 3.8 全量 **454 项单测通过**（0 failures, 0 errors），源码 `--headless-self-test` 退出码 `0`，前端 JS `node --check`（及可执行 JS/Python 费率一致性）退出码 `0`，`dist/SteamAutoLister.exe`（9.44 MB）无头自检退出码 `0`，`steam_autolister_gui.py` 376 行（< 400 行守卫）。
-- 接续工作前先运行 `git status --short` 和 `git worktree list` 确认工作区干净。
+- 业务代码基线 `c2a2e8b`，v3.1–v3.3 Wave 3 已合入，未发布。版本验收见[近三版记录](docs/CURRENT_STATUS.md)。当前工作为项目记忆维护和开发计划，未改算法、未升级版本。
+- 接续先核对 `git status --short --branch`、`git worktree list` 和 `git log -1 --oneline`。本轮开始时仅主工作树且干净。未提交文档见 Git 差异及新增文件。
+- 最近离线审计通过 454 项单测及源码无头自检，出现过 `ResourceWarning`，来源待定位。未做真实交易或收益回测。
 
-## 关键能力与测试覆盖
+## 下一步
 
-- **Wave 1–2 + Wave 3 收尾**：前后端统一手续费步长；挂龄绑定当前挂单（直接换挂单 ID 自动重置挂龄，待确认补号保留创建时间）；混合挂单档优先推荐可执行降价单且过滤被底价拦截单；稀疏/密集历史尾点校验（168h/24h）；磁盘与接口全量配置严格数值/布尔校验；批量重挂增量轮询裁剪成功分组并保留未变化上下文；后台异常脱敏告警与签名适配调用。
-- **测试集**：`tests/test_v31` ~ `tests/test_v36`（含 `tests/test_v36_p2_wave3_polish.py` 25 项及 `test_v18` 相对 UTC 修复），全仓 454 项回归通过。
-- **用户偏好**：默认 UU 优先，保持当前游戏加速，不切换 UU 项目，不改全局代理；打包或测试时若检测到 `SteamAutoLister.exe` 正在运行，可直接关闭进程。
+1. 按[定价开发计划](docs/PRICING_ROADMAP.md)第一阶段，先将临期跳价和流动性缺失复现固化为测试，再调整算法。版本号均为建议，未排期。
+2. 以[任务路由](PROJECT_INDEX.md)第 1、4 域为主，涉及巡检、前端或重挂时合并对应契约和回归。回测与校准优先于全面拆分架构。
+3. 旧交接的 UU 线路与限流恢复后只读同步仍缺实机结论。有现场复核需求时再验证，保留游戏加速，不切换 UU 项目，不改全局代理。
+
+## 工作约束
+
+默认 UU 优先。验收和回滚见 [AGENTS.md 第 5 节](AGENTS.md)。测试或打包时可关闭运行中的 SteamAutoLister.exe。勿把测试文件名前缀当作已发布版本。
