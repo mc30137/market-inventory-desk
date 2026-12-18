@@ -711,6 +711,7 @@ class TestCodexV32AuditRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = _make_cfg(td)
             be = AppleDesktopBackend(cfg)
+            be.inventory_sync.start = MagicMock(return_value=None)
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             h = "AK-47 | Redline"
             g = InventoryGroup(h, "AK-47 | 红线", 730, 2, False, "步枪", ["a_inv_1"], unit_buy_cost_cny=50.0)
@@ -827,6 +828,7 @@ class TestCodexV32AuditRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = _make_cfg(td)
             be = AppleDesktopBackend(cfg)
+            be.client.fetch_wallet_fee_info = MagicMock(return_value=None)
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             h_same = "Shared Skin"
             # Listing is Dota 2 (570), valuation is CS2 (730) -> must NOT cross-price

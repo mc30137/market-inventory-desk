@@ -273,6 +273,8 @@ class TestV13LiveApiDiagnosticsAndInventorySwitch(unittest.TestCase):
             PricePoint(dt.datetime(2026, 12, 2, 20, 0), 7.05, 320),
         ]
 
+        backend.client.fetch_wallet_fee_info = mock.Mock(return_value=None)
+        backend._start_background_listing_sync = mock.Mock(return_value=None)
         with mock.patch.object(backend.client, "fetch_inventory_groups", return_value=[fake_group]), \
              mock.patch.object(backend.client, "fetch_orderbook", return_value=(fake_tiers, 6.50)), \
              mock.patch.object(backend.client, "fetch_history", return_value=fake_hist), \

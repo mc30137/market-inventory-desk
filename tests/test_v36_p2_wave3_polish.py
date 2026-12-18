@@ -451,6 +451,8 @@ class Wave3Tests(unittest.TestCase):
                 inventory_cache_file=os.path.join(tmp, "inventory_cache.json"),
             )
             be = AppleDesktopBackend(cfg)
+            be.client.fetch_wallet_fee_info = Mock(return_value=None)
+            be._start_background_listing_sync = Mock(return_value=None)
             grp = InventoryGroup(
                 market_hash_name="AK-47 | Redline (Field-Tested)",
                 market_name_cn="红线",

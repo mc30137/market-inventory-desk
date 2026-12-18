@@ -126,6 +126,8 @@ class TestHistoryReuse(_TempConfigMixin, unittest.TestCase):
         hash_name = "AK-47 | Redline (Field-Tested)"
         cfg = self.make_config()
         backend = gui_mod.AppleDesktopBackend(cfg)
+        backend.client.fetch_wallet_fee_info = mock.Mock(return_value=None)
+        backend._start_background_listing_sync = mock.Mock(return_value=None)
         # v2.6: curve freshness is tracked by `history_fetched_at`, NOT by
         # `cached_at` (which every evaluate_item() rewrites).
         fetched_at = time.time() - 3600.0
@@ -175,6 +177,7 @@ class TestHistoryReuse(_TempConfigMixin, unittest.TestCase):
     def test_self_use_items_skip_the_30_day_history_pull(self) -> None:
         cfg = self.make_config()
         backend = gui_mod.AppleDesktopBackend(cfg)
+        backend._start_background_listing_sync = mock.Mock(return_value=None)
         group = _group("★ Karambit | Fade (Factory New)", ["k1"], excluded=True)
         tiers = [OrderTier(9000.0, 2, 2)]
 

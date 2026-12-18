@@ -120,6 +120,7 @@ class TestDota2Support(unittest.TestCase):
 
     def test_fetch_real_inventory_prices_dota2_with_app_id_570_and_exposes_state(self) -> None:
         backend = AppleDesktopBackend(self.cfg)
+        backend._start_background_listing_sync = mock.Mock(return_value=None)
         dota_group = InventoryGroup(
             market_hash_name="Dark Maw Inhibitor",
             market_name_cn="邪喉之抑",
@@ -333,6 +334,7 @@ class TestDota2Support(unittest.TestCase):
         self.cfg.enabled_app_ids = [730]
 
         backend = AppleDesktopBackend(self.cfg)
+        backend._start_background_listing_sync = mock.Mock(return_value=None)
         cd_group = InventoryGroup(
             market_hash_name="AK-47 | Slate (Field-Tested)",
             market_name_cn="AK-47 | 墨岩 (久经沙场)",
@@ -395,6 +397,7 @@ class TestDota2Support(unittest.TestCase):
     def test_stale_currency_cache_self_heals_on_incremental_sync(self) -> None:
         self.cfg.enabled_app_ids = [570]
         backend = AppleDesktopBackend(self.cfg)
+        backend._start_background_listing_sync = mock.Mock(return_value=None)
         dota_group = InventoryGroup(
             market_hash_name="Dark Maw Inhibitor",
             market_name_cn="邪喉之抑",

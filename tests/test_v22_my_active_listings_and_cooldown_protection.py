@@ -110,6 +110,7 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
         with exact listed price tiers and overpricing diagnosis vs current ask1.
         """
         backend = AppleDesktopBackend(self.cfg)
+        backend.client.fetch_wallet_fee_info = mock.Mock(return_value=None)
         real_steam_payload = {
             "success": True,
             "assets": {
@@ -207,6 +208,7 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
         snapshot_cache must NOT be wiped out!
         """
         backend = AppleDesktopBackend(self.cfg)
+        backend.client.fetch_wallet_fee_info = mock.Mock(return_value=None)
         cd_group = InventoryGroup(
             market_hash_name="Anubis Collection Package",
             market_name_cn="阿努比斯收藏包",
@@ -257,7 +259,7 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
         ), mock.patch.object(
             backend.client, "fetch_history", return_value=[]
         ), mock.patch.object(
-            backend.client, "fetch_my_active_listings", return_value=[]
+            backend, "_start_background_listing_sync", return_value=None
         ):
             ok, _msg = backend.fetch_real_inventory(incremental=True)
 
@@ -293,6 +295,7 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
 
     def test_reprice_requires_confirmation_returns_mobile_confirm_prompt(self) -> None:
         backend = AppleDesktopBackend(self.cfg)
+        backend.client.fetch_wallet_fee_info = mock.Mock(return_value=None)
         backend.valuations = [
             backend.engine.evaluate_item(
                 InventoryGroup("Kilowatt Case", "千瓦武器箱", 730, 2, True, "普通级 武器箱", []),
@@ -346,6 +349,7 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
 
     def test_reprice_without_confirmation_sets_requires_confirmation_false(self) -> None:
         backend = AppleDesktopBackend(self.cfg)
+        backend.client.fetch_wallet_fee_info = mock.Mock(return_value=None)
         backend.valuations = [
             backend.engine.evaluate_item(
                 InventoryGroup("Kilowatt Case", "千瓦武器箱", 730, 2, True, "普通级 武器箱", []),

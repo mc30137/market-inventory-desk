@@ -110,6 +110,8 @@ class _TempConfigMixin:
         incremental: bool = True,
     ) -> Any:
         tiers = [OrderTier(9.0, 5, 5)]
+        backend.client.fetch_wallet_fee_info = mock.Mock(return_value=None)
+        backend._start_background_listing_sync = mock.Mock(return_value=None)
         with mock.patch.object(
             backend.client,
             "fetch_inventory_groups",

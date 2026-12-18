@@ -179,7 +179,10 @@ class TestIncrementalSync(_TempConfigMixin, unittest.TestCase):
         backend = gui_mod.AppleDesktopBackend(cfg)
         backend.snapshot_cache.sync_from_valuations(valuations)
         # Simulate a fresh process that mounts the snapshot at startup.
-        return cfg, gui_mod.AppleDesktopBackend(cfg)
+        backend = gui_mod.AppleDesktopBackend(cfg)
+        backend.client.fetch_wallet_fee_info = mock.Mock(return_value=None)
+        backend._start_background_listing_sync = mock.Mock(return_value=None)
+        return cfg, backend
 
     def test_startup_loads_inventory_snapshot_cache_instantly(self) -> None:
         group = _group("AK-47 | Redline (Field-Tested)", ["a1", "a2"])

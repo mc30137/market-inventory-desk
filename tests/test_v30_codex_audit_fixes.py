@@ -131,6 +131,7 @@ class TestCodexP0Findings(unittest.TestCase):
             with open(cfg.exclusion_file, "w", encoding="utf-8") as f:
                 f.write("{corrupted_json")
             backend = apple_server.AppleDesktopBackend(cfg)
+            backend._start_background_listing_sync = mock.Mock(return_value=None)
             grp = InventoryGroup(
                 market_hash_name="M4A4 | Asiimov",
                 market_name_cn="M4A4 | 二西莫夫",
@@ -341,6 +342,7 @@ class TestCodexP1AndP2Findings(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _make_cfg(tmp)
             backend = apple_server.AppleDesktopBackend(cfg)
+            backend.inventory_sync.start = mock.Mock(return_value=None)
             grp = InventoryGroup("Pump Case", "异动箱", 730, 2, True, "武器箱", ["a1", "a2"])
             val = backend.engine.evaluate_item(grp, [OrderTier(5.0, 5, 5)], 4.8, [], ext_cash=4.5)
             val.override_buyer_cny = 6.0
@@ -376,6 +378,7 @@ class TestCodexP1AndP2Findings(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _make_cfg(tmp)
             backend = apple_server.AppleDesktopBackend(cfg)
+            backend._start_background_listing_sync = mock.Mock(return_value=None)
             grp_stale = InventoryGroup("Dota Item", "刀塔饰品", 570, 2, True, "饰品", ["aid_dota_stale"])
             val_stale = backend.engine.evaluate_item(grp_stale, [OrderTier(10.0, 5, 5)], 9.0, [])
             backend.snapshot_cache.steam_id = cfg.steam_id

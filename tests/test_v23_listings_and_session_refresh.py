@@ -353,7 +353,7 @@ class TestV23ListingsAndSessionRefresh(unittest.TestCase):
         ), mock.patch.object(
             backend.client, "fetch_history", return_value=[]
         ), mock.patch.object(
-            backend.client, "fetch_my_active_listings", return_value=[]
+            backend, "_start_background_listing_sync", return_value=None
         ):
             ok, msg = backend.fetch_real_inventory(incremental=True)
 
