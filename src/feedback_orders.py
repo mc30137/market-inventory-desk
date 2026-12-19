@@ -13,6 +13,7 @@ EVIDENCE_COLUMNS = (
     "deadline INTEGER", "batch_key BLOB", "method TEXT", "execution_quote_at INTEGER",
     "submitted_seller INTEGER",
 )
+TIMING_COLUMNS = ("sold_seen", "live_day", "live_fortnight", "live_deadline")
 _FIELDS = ("owner", "app", "asset", "item", "lid", "opened", "first_seen", "observed",
            "state", "buyer", "quote_at") + tuple(column.split()[0] for column in EVIDENCE_COLUMNS)
 _INSERT = "INSERT INTO offers({}) VALUES({})".format(",".join(_FIELDS), ",".join("?" for _ in _FIELDS))
@@ -22,6 +23,7 @@ CREATE TABLE offers(
     owner BLOB, app INTEGER, asset BLOB, item BLOB, lid BLOB, opened REAL,
     first_seen INTEGER, observed INTEGER, state TEXT, buyer INTEGER, quote_at INTEGER, sold_at INTEGER, net INTEGER,
     """ + ", ".join(EVIDENCE_COLUMNS) + """,
+    """ + ", ".join(name + " INTEGER" for name in TIMING_COLUMNS) + """,
     PRIMARY KEY(owner,app,asset,opened), UNIQUE(owner,app,lid)
 );
 CREATE INDEX offer_age ON offers(owner, observed);
@@ -89,9 +91,15 @@ def observe(db, owner, entry, enabled_at, now, ttl):
                    "buyer=COALESCE(?,buyer) WHERE rowid=?",
                    (state, now, lid, buyer, current["rowid"]))
         if live_at is not None and current["initial_state"]:
+            start = current["first_live"] or now
+            deadline = current["deadline"]
             db.execute("UPDATE offers SET last_live=?, first_live=COALESCE(first_live,?), "
-                       "live_buyer=CASE WHEN first_live IS NULL THEN ? ELSE live_buyer END "
-                       "WHERE rowid=?", (now, now, live_buyer, current["rowid"]))
+                       "live_buyer=CASE WHEN first_live IS NULL THEN ? ELSE live_buyer END, "
+                       "live_day=COALESCE(live_day,?), live_fortnight=COALESCE(live_fortnight,?), "
+                       "live_deadline=COALESCE(live_deadline,?) WHERE rowid=?",
+                       (now, now, live_buyer, now if now >= start + DAY else None,
+                        now if now >= start + 14 * DAY else None,
+                        now if deadline and start < deadline <= now else None, current["rowid"]))
         return
     # Never import earlier sales or standalone removals from the pre-opt-in ledger.
     if state == "cancelled" or (state == "unknown" and opened < enabled_at):
@@ -190,7 +198,8 @@ def confirm(db, owner, response, now):
             continue
         lid, stamp, net, state = rows[0]
         db.execute("UPDATE offers SET state='sold',lid=COALESCE(lid,?),sold_at=?,"
-                   "net=COALESCE(net,?) WHERE rowid=?", (lid, stamp, net, rowid))
+                   "sold_seen=CASE WHEN state='sold' THEN sold_seen ELSE ? END,"
+                   "net=COALESCE(net,?) WHERE rowid=?", (lid, stamp, now, net, rowid))
         count += int(state != "sold")
     return count
 

@@ -84,8 +84,9 @@ def _attributed(row, horizon):
 
 
 class SampleQuality:
-    def __init__(self, now, horizon):
+    def __init__(self, now, horizon, cohorts=None):
         self.now, self.horizon = now, horizon
+        self.cohorts = cohorts
         self.rows = defaultdict(list)
         self.counts = Counter(dict.fromkeys((
             "mature", "immature", "coverage", "priced", "unknown", "cancelled", "usable",
@@ -105,6 +106,8 @@ class SampleQuality:
             c["immature"] += 1
             return
         c["mature"] += 1
+        if self.cohorts is not None:
+            self.cohorts.add((row,), end, (result,), _attributed(row, self.horizon))
         c["priced"] += int(_price_ok(row))
         if result not in ("sold", "unsold"):
             c["cancelled" if result == "cancelled" else "unknown"] += 1
@@ -144,9 +147,12 @@ class SampleQuality:
         if len(ends) != n or any(r["first_live"] >= end for r in rows):
             return
         results = [classify_window(dict(r, deadline=end), self.now, "DEADLINE") for r in rows]
+        attributed = all(_attributed(r, self.horizon) for r in rows)
+        if self.cohorts is not None:
+            self.cohorts.add(rows, end, results, attributed)
         if all(x in ("sold", "unsold") for x in results):
             c["batch_known"] += 1
-            if not all(_attributed(r, self.horizon) for r in rows):
+            if not attributed:
                 return
             c["batch_usable"] += 1
             c["all_sold" if all(x == "sold" for x in results) else "not_all_sold"] += 1

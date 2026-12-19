@@ -81,7 +81,7 @@ def classify_window(row, now, horizon):
     return "observing" if now < end else "unknown"
 
 
-def summarize_windows(db, owner, now, horizon, quality=None):
+def summarize_windows(db, owner, now, horizon, quality=None, span=None):
     """Expose counts only. Observed members do not establish a complete batch."""
     counts = Counter(dict.fromkeys(("legacy", "no_live", "no_window", "sold", "unsold",
                                     "cancelled", "unknown", "observing", "priced",
@@ -89,13 +89,17 @@ def summarize_windows(db, owner, now, horizon, quality=None):
     batches = set()
     total = 0
     if db is not None:
-        query = "SELECT * FROM offers WHERE owner=?"
+        query = "SELECT o.* FROM offers o WHERE o.owner=?"
         if quality is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 2:
             # Pruning can remove the input quote while the order remains active.
-            query = ("SELECT o.*, q.ts AS retained_quote FROM offers o LEFT JOIN quotes q "
+            query = ("SELECT o.*, q.ts AS retained_quote, q.payload AS frozen_quote FROM offers o LEFT JOIN quotes q "
                      "ON q.owner=o.owner AND q.app=o.app AND q.item=o.item AND q.ts=o.execution_quote_at "
                      "WHERE o.owner=?")
-        for row in db.execute(query, (owner,)):
+        params = (owner,)
+        if span:
+            query += " AND o.first_seen>=? AND o.first_seen<?"
+            params += tuple(span)
+        for row in db.execute(query, params):
             result = classify_window(row, now, horizon)
             counts[result] += 1
             if result == "legacy":

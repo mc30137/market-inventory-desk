@@ -9,6 +9,7 @@ import time
 from contextlib import closing, contextmanager
 
 from src import feedback_orders as orders
+from src.feedback_cohorts import Cohorts
 from src.feedback_evidence import summarize_windows
 from src.feedback_quality import PLAN_SCHEMA, SampleQuality, save_plan
 from src.pricing_replay import DAY, HORIZONS, compare_items, freeze_quote
@@ -25,7 +26,7 @@ CREATE TABLE points(owner BLOB,app INTEGER,item BLOB,ts INTEGER,seen INTEGER,cen
                     PRIMARY KEY(owner,app,item,ts));
 CREATE TABLE spans(owner BLOB,app INTEGER,item BLOB,ts INTEGER,start INTEGER,through INTEGER,
                    PRIMARY KEY(owner,app,item,ts));
-""" + orders.SCHEMA + PLAN_SCHEMA + "PRAGMA user_version=3;"
+""" + orders.SCHEMA + PLAN_SCHEMA + "PRAGMA user_version=4;"
 
 
 def _tables(db):
@@ -57,7 +58,7 @@ class PricingFeedback:
                 # A report may scan many items while a trade appends an observation.
                 db.execute("PRAGMA journal_mode=WAL")
                 db.executescript("BEGIN IMMEDIATE;" + _SCHEMA + "COMMIT;")
-            elif version not in (1, 2, 3):
+            elif version not in (1, 2, 3, 4):
                 raise ValueError("incompatible feedback schema")
             db.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
             secret = db.execute("SELECT salt FROM installation").fetchone()[0]
@@ -108,7 +109,12 @@ class PricingFeedback:
                         db.execute("ALTER TABLE offers ADD COLUMN " + column)
                 if version < 3:
                     db.execute(PLAN_SCHEMA)
-                    db.execute("PRAGMA user_version=3")
+                if version < 4:
+                    columns = {row[1] for row in db.execute("PRAGMA table_info(offers)")}
+                    for name in orders.TIMING_COLUMNS:
+                        if name not in columns:
+                            db.execute("ALTER TABLE offers ADD COLUMN " + name + " INTEGER")
+                    db.execute("PRAGMA user_version=4")
                 now = int(self.clock())
                 if now - account["pruned"] >= DAY:
                     self._purge(db, owner, now - RETENTION)
@@ -194,6 +200,33 @@ class PricingFeedback:
             spans = db.execute("SELECT start,through,ts FROM spans WHERE owner=? AND app=? AND item=?", key)
             yield (json.loads(row[0]) for row in rows), history, spans
 
+    def _audit(self, db, owner, now, horizon, failed, span=None):
+        cohorts = Cohorts(horizon)
+        quality = SampleQuality(now, horizon, cohorts)
+        evidence = summarize_windows(db, owner, now, horizon, quality, span)
+        plans = ()
+        if db is not None and "batch_plans" in _tables(db):
+            query = "SELECT * FROM batch_plans WHERE owner=?"
+            if span:
+                query += " AND ts>=? AND ts<?"
+            plans = db.execute(query, (owner,) + (span or ()))
+        return evidence, quality.finish(plans, failed), cohorts
+
+    def calibrate(self, sid, horizon, cuts):
+        """Explicit offline evaluation only. No UI poll or trade calls this method."""
+        from src.offline_calibration import CHECKS, evaluate, validate_cuts
+        if horizon not in HORIZONS:
+            raise ValueError("invalid horizon")
+        now = int(self.clock())
+        validate_cuts(cuts, now)
+        with self._session(sid, readonly=True) as (db, owner, _):
+            _, quality, cohorts = self._audit(db, owner, now, horizon, sid in self._failed_accounts,
+                                              (cuts[0], cuts[-1]))
+        return dict(horizon=horizon, cuts_utc=list(cuts), checks=CHECKS.copy(), quality=quality,
+                    diagnostics=cohorts.diagnostics(),
+                    evaluations={kind: evaluate(rows, cuts, kind, quality[kind + "_pass"])
+                                 for kind, rows in cohorts.samples.items()})
+
     def report(self, sid, horizon="T1"):
         if horizon not in HORIZONS:
             raise ValueError("invalid horizon")
@@ -201,15 +234,12 @@ class PricingFeedback:
         with self._session(sid, readonly=True) as (db, owner, account):
             enabled = bool(account and account["enabled"])
             actual = orders.summarize(db, owner, now)
-            quality = SampleQuality(now, horizon)
-            evidence = summarize_windows(db, owner, now, horizon, quality)
+            evidence, assessment, cohorts = self._audit(db, owner, now, horizon, sid in self._failed_accounts)
             tables = _tables(db) if db is not None else ()
-            plans = (db.execute("SELECT * FROM batch_plans WHERE owner=?", (owner,))
-                     if "batch_plans" in tables else ())
-            assessment = quality.finish(plans, sid in self._failed_accounts)
             comparison = compare_items(self._item_groups(db, owner), now, horizon)
             has_data = bool(account and any(db.execute(
                 "SELECT 1 FROM " + table + " WHERE owner=? LIMIT 1", (owner,)).fetchone()
                 for table in tables))
         return {"enabled": enabled, "has_data": has_data, "write_failed": sid in self._failed_accounts,
-                "actual": actual, "evidence": evidence, "quality": assessment, "comparison": comparison}
+                "actual": actual, "evidence": evidence, "quality": assessment,
+                "diagnostics": cohorts.diagnostics(), "comparison": comparison}

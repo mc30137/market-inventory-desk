@@ -729,6 +729,17 @@
         <p id="qualityUnitGate"></p>
         <p id="qualityBatchGate"></p>
         <p>初筛只用于判断数据是否足够继续评估，不预测成交概率，也不调整挂价。</p>
+        <details class="mt-3">
+          <summary class="cursor-pointer font-semibold">样本独立性与流动性偏差</summary>
+          <p id="cohortUnit"></p>
+          <p id="cohortBatch"></p>
+          <p>按 UTC 日统计首次在售时间。下表比较单件到期样本与去重后具备时间凭据的样本，差值按百分点计算。</p>
+          <table aria-label="单件样本按七日成交量分组的占比变化">
+            <thead><tr><th>七日量</th><th>到期</th><th>保留</th><th>占比变化</th></tr></thead>
+            <tbody id="cohortVolume"></tbody>
+          </table>
+          <p id="cohortStatus"></p>
+        </details>
       </section>
       <section>
         <div class="reviewRow">
@@ -1338,6 +1349,24 @@
         (q.batch_pass ? "通过" : "未通过，需满足 " + [q.unit_pass ? "" : "单件初筛通过", missing(q.batch_gaps)].filter(Boolean).join("、")));
     }
 
+    function renderCohorts(report, text, pct, body) {
+      const describe = (title, c) => {
+        if (!c.mature) return title + "暂无到期样本。";
+        const d = c.discarded, m = c.concentration;
+        return `${title}到期 ${c.mature}，条件不符 ${d.excluded}，同批去重 ${d.same_batch}，重复资产 ${d.repeated_asset}，同品窗口重叠 ${d.overlap}，缺时间凭据或结果 ${c.missing_time_or_label}。保留 ${c.timed}，覆盖 ${m.items} 个品种、${m.days} 天，单品最高占比 ${pct(m.top_item_pct)}，单日最高占比 ${pct(m.top_day_pct)}。`;
+      };
+      text("cohortUnit", describe("单件", report.unit));
+      text("cohortBatch", describe("整批", report.batch));
+      body.replaceChildren();
+      for (const group of report.unit.liquidity.volume) {
+        const row = body.insertRow();
+        const delta = group.delta_pp == null ? "—" : (group.delta_pp > 0 ? "+" : "") + group.delta_pp;
+        for (const value of [group.label === "unlabeled" ? "缺标签" : group.label, group.before, group.after, delta])
+          row.insertCell().textContent = String(value);
+      }
+      text("cohortStatus", report.unit.timed ? "去重仍不能保证样本相互独立。" : "暂无可比较的单件样本。");
+    }
+
     function initPricingReview() {
       const el = id => document.getElementById(id);
       const dialog = el("pricingReview");
@@ -1361,6 +1390,7 @@
           : "仅匹配到 Steam 成交历史后才计入已售。");
         text("reviewWindow", a.total ? formatOfferWindow(data.evidence, amount) : "");
         renderSampleQuality(data.quality, text, pct);
+        renderCohorts(data.diagnostics, text, pct, el("cohortVolume"));
         text("reviewCoverage", c.samples
           ? `${c.samples} 次估值中，${c.eligible} 次可比较排队情景（${c.eligible_units} 件），覆盖率 ${pct(c.coverage_pct)}。`
           : c.horizon === "DEADLINE" ? "暂时没有设定有效截止日的估值。" : "暂无样本，等待开启记录后的真实库存估值。");

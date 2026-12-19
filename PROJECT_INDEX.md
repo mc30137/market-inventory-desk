@@ -8,9 +8,9 @@
 
 | 任务 | 最小读取范围（Python 模块在 `src/`） | 额外禁读 |
 |---|---|---|
-| 1. 定价与手续费 | `pricing.py`、`models.py`，回放见 `pricing_replay.py`、`liquidity_review.py`，盘口与历史来源另走第 2 域 | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
+| 1. 定价与手续费 | `pricing.py`、`models.py`，回放见 `pricing_replay.py`、`liquidity_review.py`、`offline_calibration.py`，盘口与历史来源另走第 2 域 | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
 | 2. 库存同步与缓存 | `steam_client.py`、`inventory_sync_flow.py`、`storage.py`、后端 B8 | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
-| 3. 挂单巡检与对账 | `listing_patrol_mixin.py`、`storage.py`、后端 B4，复盘见 `feedback_orders.py`、`feedback_evidence.py`、`feedback_quality.py`、`pricing_feedback.py` | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
+| 3. 挂单巡检与对账 | `listing_patrol_mixin.py`、`storage.py`、后端 B4，复盘见 `feedback_orders.py`、`feedback_evidence.py`、`feedback_quality.py`、`feedback_cohorts.py`、`pricing_feedback.py` | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
 | 4. 批量上架 | `batch_sell_flow.py`、`storage.py`、后端 B3 和 B10 的批量路由 | `pricing.py`, `buff_sync.py` |
 | 5. Apple 前端与图表 | 界面 U1–U6、U8–U10 按需选段，后端 B1、B5，复盘见 B4 | `pricing.py`, `steam_client.py`, `buff_sync.py` |
 | 6. Steam 登录 | `cdp_auto_auth.py`、后端 B6 的配置与登录、B9 | `ui/*`, `pricing.py` |
@@ -54,4 +54,4 @@
 | U7 | `btnPinToStart` 1079、`renderStartPinState` 4665、`refreshStartPinStatus`、`runStartPinAction` |
 | U8 | `renderBatchStatus` 4948、`openBatchModal` 5035 |
 | U9 | `renderBatchRelistStatus` 2793、`pollBatchRelistStatus` 2958、`startTargetedRelist` 3126 |
-| U10 | 定价复盘 `pricingReview` 691、`initPricingReview` 1341、`renderSampleQuality` 1316、`formatOfferWindow` 1308、`renderLiquidityReview` 1268 |
+| U10 | 定价复盘 `pricingReview` 691、`initPricingReview` 1370、`renderCohorts` 1352、`renderSampleQuality` 1327、`formatOfferWindow` 1319、`renderLiquidityReview` 1279 |
