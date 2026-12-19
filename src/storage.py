@@ -1119,6 +1119,7 @@ class ListedAssetLedger:
         self._lock = threading.RLock()
         self.path = path
         self.active_steam_id: str = str(steam_id or "").strip()
+        self.on_feedback = None
         self._inflight_relists: Set[str] = set()
         self.relist_journal: Dict[str, Dict[str, Any]] = {}
         self.listed: Dict[str, Dict[str, Any]] = {}
@@ -1310,6 +1311,22 @@ class ListedAssetLedger:
             return [dict(row, asset_id=aid) for aid, row in self.relist_journal.items()
                     if aid not in self._inflight_relists and self._entry_matches_account(row, steam_id)]
 
+    def _notify_feedback(self, entry, *, missing=False):
+        """Best effort, only after ledger persistence. No callback may change trade results."""
+        if (self.on_feedback is None or not entry.get("steam_id")
+                or not self._entry_matches_account(entry)):
+            return
+        try:
+            event = {k: entry.get(k) for k in (
+                "steam_id", "app_id", "asset_id", "market_hash_name", "listing_id",
+                "listed_at", "status", "buyer_cny", "source",
+            )}
+            if missing:
+                event["status"] = self.STATUS_UNVERIFIED
+            self.on_feedback(event)
+        except Exception:
+            pass
+
     def _write(
         self,
         asset_id: str,
@@ -1373,6 +1390,8 @@ class ListedAssetLedger:
                 "message": message or "",
             }
             self.save()
+            if status in self.BLOCKED_STATUSES or status == self.STATUS_CANCELLED:
+                self._notify_feedback(self.listed[aid])
 
     def mark_pending(
         self,
@@ -1650,6 +1669,7 @@ class ListedAssetLedger:
         listings = {str(lid) for lid in sold_listing_ids if lid and str(lid) != "0"}
         inventory = {str(a) for a in (inventory_asset_ids or ())}
         checked = sold = returned = 0
+        returns = []
         with self._lock:
             now = self._now()
             for aid, entry in self.listed.items():
@@ -1699,11 +1719,15 @@ class ListedAssetLedger:
                             message="已退回背包，可重新上架",
                         )
                         returned += 1
+                        returns.append(entry)
                     else:
                         continue
                 entry.update(last_verified_at=now, verified_at=now, updated_at=now)
             if sold or returned:
                 self.save()
+                if inventory_synced_at is not None:
+                    for entry in returns:
+                        self._notify_feedback(entry)
         return {
             "checked": checked,
             "resolved_sold": sold,
@@ -1771,6 +1795,7 @@ class ListedAssetLedger:
             )
             now = self._now()
             changed = 0
+            transitions = []
 
             def _touch(
                 aid: str,
@@ -1778,6 +1803,7 @@ class ListedAssetLedger:
                 message: str,
                 listing_id: Optional[str] = None,
                 source: str = "steam_live",
+                missing: bool = False,
             ) -> None:
                 nonlocal changed
                 entry = self.listed.get(aid)
@@ -1800,6 +1826,8 @@ class ListedAssetLedger:
                 entry["updated_at"] = now
                 entry["message"] = message
                 changed += 1
+                if status in (self.STATUS_CANCELLED, self.STATUS_UNVERIFIED):
+                    transitions.append((entry, missing or inventory_synced_at is None))
 
             resolved = {}
             if complete:
@@ -1876,10 +1904,16 @@ class ListedAssetLedger:
                             aid,
                             self.STATUS_CANCELLED,
                             "完整查询无记录，远端已下架/撤单（或已售出）",
+                            missing=True,
                         )
                 elif status == self.STATUS_UNVERIFIED:
                     if in_fresh_inv:
                         _touch(aid, self.STATUS_CANCELLED, "已退回背包，可重新上架")
+                elif (status == self.STATUS_CANCELLED and in_fresh_inv
+                      and entry.get("source") == "steam_live" and inventory_synced_at is not None
+                      and float(inventory_synced_at) > float(entry.get("updated_at") or 0)):
+                    # A later inventory can resolve a previous disappearance for reporting.
+                    transitions.append((entry, False))
 
             for aid in active:
                 if aid not in self.listed:
@@ -1899,6 +1933,8 @@ class ListedAssetLedger:
                 except Exception:
                     self.relist_journal.update(resolved)
                     raise
+            for entry, missing in transitions:
+                self._notify_feedback(entry, missing=missing)
             return self.get_status_counts()
 
     def migrate_false_timeout_cancellations(self, inventory_asset_ids: set) -> int:

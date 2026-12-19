@@ -139,6 +139,36 @@
       background-color: #EEF5FF;
       box-shadow: inset 0 0 0 1.5px rgba(0, 122, 255, 0.28);
     }
+    #pricingReview {
+      margin: auto; width: min(680px, 94vw); max-height: 90vh; overflow: auto;
+      padding: 22px; border: 0; border-radius: 22px; background: white;
+      color: var(--apple-text); font-size: 13px; line-height: 1.5;
+      font-variant-numeric: tabular-nums; box-shadow: 0 20px 64px #0002;
+    }
+    #pricingReview::backdrop { background: #10182850; backdrop-filter: blur(5px); }
+    #pricingReview [hidden] { display: none; }
+    #pricingReview .reviewRow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    #pricingReview h2, #pricingReview h3 { margin: 0 auto 0 0; font-size: 15px; font-weight: 600; }
+    #pricingReview h2 { font-size: 19px; }
+    #pricingReview p { margin: 7px 0 0; font-size: 12px; color: #575760; }
+    #pricingReview section { border-top: 1px solid #e8e8ed; margin-top: 16px; padding-top: 14px; }
+    #pricingReview button, #pricingReview select {
+      font: inherit; font-weight: 500; padding: 6px 11px; cursor: pointer;
+      background: #f2f3f7; color: #244e92; border: 0; border-radius: 10px;
+    }
+    #pricingReview button:hover { filter: brightness(.96); }
+    #pricingReview :disabled { cursor: default; opacity: .5; }
+    #pricingReview #reviewToggle { color: white; background: #0069dc; }
+    #pricingReview #reviewClear { color: #bc312c; background: transparent; margin-left: auto; }
+    #pricingReview #reviewMessage { color: #905100; }
+    #pricingReview .reviewFigures { display: grid; grid-template-columns: repeat(auto-fit,minmax(120px,1fr)); gap: 8px; margin-top: 10px; }
+    #pricingReview .reviewFigures div { padding: 10px 12px; background: #f5f6f9; border-radius: 12px; color: #575760; }
+    #pricingReview strong { display: block; font-size: 18px; color: var(--apple-text); overflow-wrap: anywhere; }
+    #pricingReview table { width: 100%; text-align: right; font-size: 12px; border-collapse: collapse; margin-top: 10px; }
+    #pricingReview th, #pricingReview td { padding: 7px 4px; border-bottom: 1px solid #eeeef1; }
+    #pricingReview th:first-child { text-align: left; }
+    #pricingReview thead { color: #575760; }
+    #pricingReview #reviewFixed { color: #0051c2; background: #f3f8ff; }
   </style>
 </head>
 <body class="min-h-screen flex flex-col">
@@ -238,6 +268,9 @@
           <span id="pillConnExt" class="whitespace-nowrap px-2 py-0.5 rounded-md bg-black/5">⚪ 开放比价: 可选未配</span>
         </div>
       </div>
+      <button id="btnPricingReview" type="button" aria-haspopup="dialog" class="whitespace-nowrap flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#EEF5FF] hover:bg-[#DCEBFF] text-xs font-semibold text-[#0051D5]">
+        <i data-lucide="chart-no-axes-combined" class="w-3.5 h-3.5"></i>定价复盘
+      </button>
       <div class="relative flex items-center flex-shrink-0" id="unifiedRefreshControl">
         <div class="inline-flex items-center rounded-full bg-[#34C759] text-white shadow-sm overflow-hidden">
           <button id="btnPullRealInventory" type="button" class="whitespace-nowrap flex items-center gap-1.5 pl-3.5 pr-2.5 py-1.5 hover:bg-[#2DB84E] text-xs font-semibold transition" title="一键智能同步：自动核对库存变化、在售挂单与过期行情">
@@ -654,6 +687,60 @@
       </div>
     </section>
   </main>
+
+  <dialog id="pricingReview" aria-labelledby="reviewTitle">
+    <div class="reviewRow">
+      <h2 id="reviewTitle">定价复盘</h2>
+      <span id="reviewStatus"></span>
+      <button type="button" id="reviewClose" aria-label="关闭定价复盘">关闭</button>
+    </div>
+    <p id="reviewMessage" role="status"></p>
+    <div id="reviewContent" hidden>
+      <section>
+        <div class="reviewRow">
+          <h3>实际挂单与成交</h3>
+          <button type="button" id="reviewVerify" title="只读查询 Steam 最近最多 5 页成交历史">核对 Steam 成交历史</button>
+        </div>
+        <div class="reviewFigures">
+          <div>挂单记录<strong id="reviewTotal"></strong></div>
+          <div>确认成交<strong id="reviewSold"></strong></div>
+          <div>已核实实收<strong id="reviewNet"></strong></div>
+          <div>结果未知占比<strong id="reviewUnknown"></strong></div>
+        </div>
+        <p id="reviewOutcomes"></p>
+        <p id="reviewEvidence"></p>
+      </section>
+      <section>
+        <div class="reviewRow">
+          <h3>同批库存的报价对照</h3>
+          <select id="reviewHorizon" aria-label="复盘观察窗口">
+            <option value="T1">T+1 · 24 小时</option>
+            <option value="T14">T+14 · 14 天</option>
+            <option value="DEADLINE">至设定截止日</option>
+          </select>
+        </div>
+        <p id="reviewCoverage"></p>
+        <table aria-label="各策略报价与排队情景">
+          <thead><tr><th>策略</th><th>平均买家价</th><th>预估单件实收</th><th>排队情景区间</th></tr></thead>
+          <tbody>
+            <tr id="reviewLegacy"><th scope="row">原版</th><td></td><td></td><td></td></tr>
+            <tr id="reviewFixed"><th scope="row">v3.4</th><td></td><td></td><td></td></tr>
+            <tr id="reviewAsk"><th scope="row">贴卖一</th><td></td><td></td><td></td></tr>
+          </tbody>
+        </table>
+        <p id="reviewGaps"></p>
+        <p>每次估值按单档基准价比较。区间按聚合行情估算可覆盖件数占比，分别假设同价排在队尾或队首。触价不保证成交，报价差额不能计为收益。</p>
+      </section>
+      <section>
+        <div class="reviewRow">
+          <button type="button" id="reviewToggle">开启本地记录</button>
+          <button type="button" id="reviewReload">刷新报告</button>
+          <button type="button" id="reviewClear">清除本账号记录</button>
+        </div>
+        <p>默认关闭。开启后按账号在本机记录匿名报价、行情和挂单结果，记录期间定期清理 90 天前的样本。暂停后保留已有记录。查看报告不联网，不会自动改价。</p>
+      </section>
+    </div>
+  </dialog>
 
   <!-- Modal 1: BUFF Auto-Login & Purchase Price Sync Modal -->
   <div id="modalBuffSync" class="fixed inset-0 z-50 hidden bg-black/25 backdrop-blur-sm flex items-center justify-center p-4">
@@ -1149,6 +1236,84 @@
           throw err;
         }
         return data;
+      });
+    }
+
+    function initPricingReview() {
+      const el = id => document.getElementById(id);
+      const dialog = el("pricingReview");
+      const amount = cents => Number.isFinite(cents) ? "¥" + (cents / 100).toFixed(2) : "—";
+      const pct = n => Number.isFinite(n) ? n + "%" : "—";
+      const text = (id, value) => { el(id).textContent = value; };
+      let request = 0, last = null;
+      function render(data) {
+        const a = data.actual, c = data.comparison;
+        text("reviewStatus", data.enabled ? "正在记录" : data.has_data ? "已暂停" : "未开启");
+        text("reviewTotal", a.total);
+        text("reviewSold", a.sold);
+        text("reviewNet", a.net_known ? amount(a.net_cents) : "—");
+        text("reviewUnknown", pct(a.unknown_pct));
+        text("reviewOutcomes", a.total
+          ? `待确认 ${a.pending} · 暂挂 ${a.hold} · 观察中 ${a.observing} · 满 24 小时仍在售 ${a.unsold_24h} · 撤单 ${a.cancelled} · 未知 ${a.unknown}`
+          : "还没有挂单记录。开启后会随正常上架和挂单同步积累样本。");
+        text("reviewEvidence", a.total
+          ? `实际挂价均值 ${amount(a.mean_buyer)}（${a.priced} 件），${a.linked} 件有关联报价。成交中 ${a.net_known} 件有人民币实收凭据，远端消失不算成交。`
+          : "仅匹配到 Steam 成交历史后才计入已售。");
+        text("reviewCoverage", c.samples
+          ? `${c.samples} 次估值中，${c.eligible} 次可比较排队情景（${c.eligible_units} 件），覆盖率 ${pct(c.coverage_pct)}。`
+          : c.horizon === "DEADLINE" ? "暂时没有设定有效截止日的估值。" : "暂无样本，等待开启记录后的真实库存估值。");
+        for (const [id, key] of [["reviewLegacy", "legacy"], ["reviewFixed", "fixed"], ["reviewAsk", "ask"]]) {
+          const row = el(id), p = c.policies[key];
+          row.title = "策略版本 " + c.versions[key];
+          row.cells[1].textContent = amount(p.mean_quote);
+          row.cells[2].textContent = amount(p.mean_net);
+          row.cells[3].textContent = p.low_pct == null ? "—" : pct(p.low_pct) + " – " + pct(p.high_pct);
+        }
+        text("reviewGaps", c.samples
+          ? `触发保护 ${c.protected} · 盘口不足 ${c.quote_only} · 观察未结束 ${c.observing} · 后续行情不足 ${c.unknown}`
+          : "");
+        text("reviewToggle", data.enabled ? "暂停记录" : "开启本地记录");
+        el("reviewClear").hidden = !data.has_data;
+        el("reviewVerify").hidden = !data.enabled || a.total === a.net_known + a.cancelled;
+        text("reviewMessage", data.write_failed ? "部分本地记录写入失败，请检查磁盘空间和权限。" : data.message || "");
+        el("reviewContent").hidden = false;
+      }
+      async function load(action) {
+        const current = ++request;
+        const controls = dialog.querySelectorAll("section button, select");
+        controls.forEach(node => { node.disabled = true; });
+        text("reviewMessage", action === "verify" ? "正在只读核对 Steam 成交历史…" : "正在读取本地报告…");
+        try {
+          const data = await postJson("/api/pricing_feedback", {
+            action, horizon: el("reviewHorizon").value, generation: last?.generation
+          });
+          if (current !== request || !dialog.open) return;
+          last = data;
+          render(data);
+        } catch (error) {
+          if (current !== request) return;
+          last = null;
+          el("reviewContent").hidden = true;
+          text("reviewStatus", "");
+          text("reviewMessage", error.message || "暂时无法加载定价复盘，请稍后重新打开。");
+        } finally {
+          if (current === request) controls.forEach(node => { node.disabled = false; });
+        }
+      }
+      el("btnPricingReview").addEventListener("click", () => {
+        el("reviewContent").hidden = true;
+        text("reviewStatus", "");
+        dialog.showModal();
+        load("report");
+      });
+      dialog.addEventListener("close", () => { request++; last = null; });
+      el("reviewClose").addEventListener("click", () => dialog.close());
+      el("reviewHorizon").addEventListener("change", () => load("report"));
+      el("reviewReload").addEventListener("click", () => load("report"));
+      el("reviewVerify").addEventListener("click", () => load("verify"));
+      el("reviewToggle").addEventListener("click", () => load(last?.enabled ? "pause" : "enable"));
+      el("reviewClear").addEventListener("click", () => {
+        if (window.confirm("清除当前账号的全部本地复盘记录并停用记录？此操作无法撤销，交易台账会保留。")) load("clear");
       });
     }
 
@@ -4430,6 +4595,8 @@
             showToast(`⚠️ 保存成本失败（已回滚）：${(err && err.message) || err}`);
           });
       });
+
+      initPricingReview();
 
       // Settings Modal & 3-Step Foolproof Guided Wizard
       const modalSettings = document.getElementById("modalSettings");

@@ -1,0 +1,191 @@
+"""Optional local-only feedback. No Steam calls and no dependency on account credentials."""
+import calendar
+import datetime as dt
+import json
+import math
+from pathlib import Path
+import sqlite3
+import time
+from contextlib import closing, contextmanager
+
+from src import feedback_orders as orders
+from src.pricing_replay import DAY, HORIZONS, compare_items, freeze_quote
+from src.pricing import PricingBaselineV34
+
+RETENTION = 90 * DAY
+_SCHEMA = """
+CREATE TABLE installation(salt BLOB NOT NULL);
+INSERT INTO installation VALUES(randomblob(32));
+CREATE TABLE accounts(owner BLOB PRIMARY KEY, enabled INTEGER, since INTEGER, pruned INTEGER);
+CREATE TABLE quotes(owner BLOB,app INTEGER,item BLOB,ts INTEGER,payload TEXT,
+                    PRIMARY KEY(owner,app,item,ts));
+CREATE TABLE points(owner BLOB,app INTEGER,item BLOB,ts INTEGER,seen INTEGER,cents INTEGER,volume INTEGER,
+                    PRIMARY KEY(owner,app,item,ts));
+CREATE TABLE spans(owner BLOB,app INTEGER,item BLOB,ts INTEGER,start INTEGER,through INTEGER,
+                   PRIMARY KEY(owner,app,item,ts));
+""" + orders.SCHEMA + "PRAGMA user_version=1;"
+
+
+class PricingFeedback:
+    """Open short-lived transactions. An absent file stays absent until explicit opt-in."""
+
+    def __init__(self, ledger_path, clock=time.time):
+        self.path = Path(ledger_path).absolute().with_name("pricing_feedback.sqlite3")
+        self.clock = clock
+        self._failed_accounts = set()
+
+    @contextmanager
+    def _session(self, sid, *, create=False, readonly=False):
+        if not sid or str(sid).strip() in ("", "0"):
+            raise ValueError("missing account")
+        if not create and not self.path.is_file():
+            yield None, None, None
+            return
+        mode = "ro" if readonly else "rwc" if create else "rw"
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=" + mode,
+                                     uri=True, timeout=0.08)) as db, db:
+            db.row_factory = sqlite3.Row
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0 and create:
+                # A report may scan many items while a trade appends an observation.
+                db.execute("PRAGMA journal_mode=WAL")
+                db.executescript("BEGIN IMMEDIATE;" + _SCHEMA + "COMMIT;")
+            elif version != 1:
+                raise ValueError("incompatible feedback schema")
+            db.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
+            secret = db.execute("SELECT salt FROM installation").fetchone()[0]
+            owner = orders.token(secret, "account", str(sid).strip())
+            account = db.execute("SELECT * FROM accounts WHERE owner=?", (owner,)).fetchone()
+            yield db, owner, account
+
+    @staticmethod
+    def _purge(db, owner, before=None):
+        for table in ("offers", "quotes", "points", "spans"):
+            column = "observed" if table == "offers" else "ts"
+            if before is None:
+                db.execute("DELETE FROM " + table + " WHERE owner=?", (owner,))
+            else:
+                db.execute("DELETE FROM " + table + " WHERE owner=? AND " + column + "<?",
+                           (owner, before))
+
+    def configure(self, sid, action):
+        if action not in ("enable", "pause", "clear"):
+            raise ValueError("invalid action")
+        with self._session(sid, create=action == "enable") as (db, owner, account):
+            if db is None:
+                return
+            if action == "clear":
+                db.execute("PRAGMA secure_delete=ON")
+                self._purge(db, owner)
+                db.execute("DELETE FROM accounts WHERE owner=?", (owner,))
+            elif action == "pause":
+                db.execute("UPDATE accounts SET enabled=0 WHERE owner=?", (owner,))
+            elif not account or not account["enabled"]:
+                now = int(self.clock())
+                self._purge(db, owner, now - RETENTION)
+                db.execute("INSERT OR REPLACE INTO accounts VALUES(?,1,?,?)", (owner, now, now))
+        self._failed_accounts.discard(sid)
+
+    def _write(self, sid, operation):
+        # A feedback failure must never change the success or retry semantics of a trade.
+        try:
+            if not sid or not self.path.is_file():
+                return 0
+            with self._session(sid) as (db, owner, account):
+                if not account or not account["enabled"]:
+                    return 0
+                now = int(self.clock())
+                if now - account["pruned"] >= DAY:
+                    self._purge(db, owner, now - RETENTION)
+                    db.execute("UPDATE accounts SET pruned=? WHERE owner=?", (now, owner))
+                return operation(db, owner, account, now)
+        except Exception:
+            self._failed_accounts.add(sid)
+            return 0
+
+    def observe_listing(self, entry, ttl=1800):
+        def record(db, owner, account, now):
+            orders.observe(db, owner, entry, account["since"], now, ttl)
+        self._write(entry.get("steam_id"), record)
+
+    def observe_sales(self, sid, history):
+        return self._write(sid, lambda db, owner, account, now: orders.confirm(db, owner, history, now))
+
+    def observe_quote(self, sid, val, strategy, floor_cny=0):
+        def record(db, owner, account, now):
+            at = int(val.cached_at)
+            if not account["since"] <= at <= now or not val.group.market_hash_name:
+                return
+            end = PricingBaselineV34.parse_deadline_datetime(val.deadline_date)
+            frame = freeze_quote(val, at, int(end.timestamp()) if end else 0, strategy, floor_cny)
+            if frame:
+                item = orders.token(owner, "item", val.group.market_hash_name, frame["app"])
+                db.execute("INSERT OR IGNORE INTO quotes VALUES(?,?,?,?,?)",
+                           (owner, frame["app"], item, at, json.dumps(frame, separators=(",", ":"))))
+        self._write(sid, record)
+
+    def observe_history(self, sid, app, name, history):
+        """Called only for real successful fetches. Require overlap, never extend to fetch time."""
+        def record(db, owner, account, now):
+            if (app not in (730, 570) or not name or not history or len(history) < 2
+                    or getattr(history, "status", "") in ("sparse", "unavailable", "no_trades")):
+                return
+            item = orders.token(owner, "item", name, app)
+            key = (owner, app, item)
+            first = db.execute("SELECT MIN(ts) FROM quotes WHERE owner=? AND app=? AND item=?",
+                               key).fetchone()[0]
+            if first is None or first >= now:
+                return
+            buckets = {}
+            for point in history:
+                ts = point.timestamp
+                if ts.tzinfo is not None:
+                    ts = ts.astimezone(dt.timezone.utc)
+                stamp = calendar.timegm(ts.timetuple())
+                if (stamp <= 0 or stamp > now or type(point.volume) is not int or point.volume < 0
+                        or not math.isfinite(point.price_cny) or point.price_cny <= 0):
+                    continue
+                cents = round(100 * point.price_cny)
+                if cents <= 0:
+                    continue
+                buckets[stamp] = (cents, point.volume)
+            if len(buckets) < 2 or max(buckets) <= first:
+                return
+            db.executemany("INSERT OR REPLACE INTO points VALUES(?,?,?,?,?,?,?)",
+                           ((*key, stamp, now, cents, volume)
+                            for stamp, (cents, volume) in buckets.items() if stamp > first))
+            db.execute("INSERT OR REPLACE INTO spans VALUES(?,?,?,?,?,?)",
+                       (*key, now, min(buckets), max(buckets)))
+        self._write(sid, record)
+
+    def oldest_open(self, sid):
+        with self._session(sid, readonly=True) as (db, owner, account):
+            if not account or not account["enabled"]:
+                return None
+            return db.execute("SELECT MIN(first_seen) FROM offers WHERE owner=? AND state!='cancelled' "
+                              "AND (state!='sold' OR net IS NULL)", (owner,)).fetchone()[0]
+
+    @staticmethod
+    def _item_groups(db, owner):
+        if db is None:
+            return
+        for app, item in db.execute("SELECT DISTINCT app,item FROM quotes WHERE owner=?", (owner,)):
+            key = (owner, app, item)
+            rows = db.execute("SELECT payload FROM quotes WHERE owner=? AND app=? AND item=? ORDER BY ts", key)
+            history = db.execute("SELECT ts,seen,cents,volume FROM points WHERE owner=? AND app=? AND item=?", key)
+            spans = db.execute("SELECT start,through,ts FROM spans WHERE owner=? AND app=? AND item=?", key)
+            yield (json.loads(row[0]) for row in rows), history, spans
+
+    def report(self, sid, horizon="T1"):
+        if horizon not in HORIZONS:
+            raise ValueError("invalid horizon")
+        now = int(self.clock())
+        with self._session(sid, readonly=True) as (db, owner, account):
+            enabled = bool(account and account["enabled"])
+            actual = orders.summarize(db, owner, now)
+            comparison = compare_items(self._item_groups(db, owner), now, horizon)
+            has_data = bool(account and any(db.execute(
+                "SELECT 1 FROM " + table + " WHERE owner=? LIMIT 1", (owner,)).fetchone()
+                for table in ("quotes", "offers", "points", "spans")))
+        return {"enabled": enabled, "has_data": has_data, "write_failed": sid in self._failed_accounts,
+                "actual": actual, "comparison": comparison}

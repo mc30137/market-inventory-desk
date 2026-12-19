@@ -63,6 +63,8 @@ from src import start_menu as start_menu_helper
 from src.models import ledger_listing_timestamp, supported_kwargs
 from src.models import AppConfig, InventoryGroup, ItemValuation, MarketMetrics, OrderTier, PriceHistory, PricePoint, SellResult, SteamFeeCalculator
 from src.pricing import SmartPricingEngine
+from src.pricing_feedback import PricingFeedback
+from src.pricing_replay import HORIZONS
 from src.steam_client import HOT_MARKET_CATALOG, SteamClient
 from src.storage import (
     InventorySnapshotCache,
@@ -824,6 +826,8 @@ class AppleDesktopBackend:
         self.listed_ledger = ListedAssetLedger(
             config.listed_assets_file, steam_id=str(config.steam_id or "")
         )
+        self.pricing_feedback = PricingFeedback(config.listed_assets_file)
+        self.listed_ledger.on_feedback = self._observe_listing_feedback
         self._trade_queue_lock = threading.RLock()
         self._patrol_active = False
         self.batch_coordinator = BatchSellCoordinator(
@@ -885,6 +889,7 @@ class AppleDesktopBackend:
         self._listing_request_lock = threading.Lock()
         self._history_verify_lock = threading.Lock()
         self._last_auto_history_verify_at: float = 0.0
+        self._last_feedback_verify_at: float = 0.0
         self._listing_sync_thread: Optional[threading.Thread] = None
         self.listing_sync_state: Dict[str, Any] = {
             "state": "idle",  # idle | fetching | ready | rate_limited | error
@@ -2787,6 +2792,16 @@ class AppleDesktopBackend:
                 _BACKGROUND_WORKERS.append(self._listing_sync_thread)
             self._listing_sync_thread.start()
 
+    def _observe_listing_feedback(self, entry: dict) -> None:
+        # Called under the ledger lock. Do not take the valuations or trade queue lock here.
+        if self.config.currency == 23 and entry["steam_id"] == self.config.steam_id:
+            self.pricing_feedback.observe_listing(entry, self.config.price_cache_ttl_sec)
+
+    def _observe_price_feedback(self, val: ItemValuation) -> None:
+        if self.config.currency == 23:
+            self.pricing_feedback.observe_quote(
+                self.config.steam_id, val, self.config.strategy, self.config.reservation_floor())
+
     def _apply_current_settings_to_valuation(self, v: ItemValuation) -> None:
         """Recompute deadline and reservation floor guard for `v` against current config."""
         self.engine.recompute_deadline_for_valuation(v)
@@ -2978,6 +2993,7 @@ class AppleDesktopBackend:
                     self._merge_user_overrides_locked(new_val, live_cur)
                     self._apply_current_settings_to_valuation(new_val)
                     self.valuations[cur_idx] = new_val
+                    self._observe_price_feedback(new_val)
                     try:
                         self.snapshot_cache.steam_id = self.config.steam_id
                         self.snapshot_cache.upsert_valuation(new_val)
@@ -3208,6 +3224,7 @@ class AppleDesktopBackend:
                 self._apply_current_settings_to_valuation(new_val)
                 if cur_idx is not None:
                     self.valuations[cur_idx] = new_val
+                    self._observe_price_feedback(new_val)
                 else:
                     self.my_listing_valuations[h] = new_val
                 try:
@@ -3688,6 +3705,74 @@ class AppleDesktopBackend:
             "message": msg,
         }
 
+    def pricing_feedback_action(self, body: dict) -> dict:
+        """Only aggregate data leaves this endpoint. Read reports have no Steam side effects."""
+        action, horizon = body.get("action", "report"), body.get("horizon", "T1")
+        account = self._current_account_guard()
+        generation, sid = account
+        changed = {"ok": False, "message": "账号已切换，请重新打开定价复盘"}
+        if not sid or self.config.currency != 23:
+            return {"ok": False, "message": "请先连接人民币 Steam 账号"}
+        if horizon not in HORIZONS or action not in ("enable", "pause", "clear", "report", "verify"):
+            return {"ok": False, "message": "复盘参数无效"}
+        if action != "report" and (type(body.get("generation")) is not int
+                                   or body["generation"] != generation):
+            return changed
+        message = ""
+        try:
+            if action == "verify":
+                message = self._verify_feedback_sales(account)
+            elif action != "report":
+                with self._valuations_lock:
+                    if self._current_account_guard() != account:
+                        return changed
+                    self.pricing_feedback.configure(sid, action)
+            report = self.pricing_feedback.report(sid, horizon)
+        except Exception:
+            return {"ok": False, "message": "无法访问本地复盘记录，请检查文件权限或稍后重试"}
+        if self._current_account_guard() != account:
+            return changed
+        return dict(report, ok=True, generation=generation, message=message)
+
+    def _feedback_session_matches(self, sid: str) -> bool:
+        cookie = urllib.parse.unquote(self.config.steam_login_secure or "")
+        return bool(sid and self.config.session_id and cookie.startswith(sid + "||"))
+
+    def _verify_feedback_sales(self, account) -> str:
+        """Explicit read-only action for feedback, including vanished non-pending listings."""
+        sid = account[1]
+        first = self.pricing_feedback.oldest_open(sid)
+        if first is None:
+            return "当前没有需要核对的复盘记录"
+        if not self._feedback_session_matches(sid):
+            return "请先确认当前 Steam 登录账号"
+        if not self._history_verify_lock.acquire(blocking=False):
+            return "成交历史正在核对，请稍后再试"
+        try:
+            last_check = max(self._last_feedback_verify_at, self._last_auto_history_verify_at)
+            if (time.time() - last_check < self.AUTO_HISTORY_VERIFY_COOLDOWN_SEC
+                    or self.client.is_market_rate_limited()):
+                return "成交历史查询正在冷却，请稍后再试"
+            if self._current_account_guard() != account:
+                return "账号已切换"
+            self._last_feedback_verify_at = time.time()
+            try:
+                history = self.client.fetch_market_sale_history(
+                    max_pages=5, min_event_ts=max(0, first - 86400), fast_mode=True)
+            except Exception:
+                return "读取 Steam 成交历史失败，保留原记录"
+            if history.get("ok") is not True or history.get("rate_limited") or history.get("rateLimited"):
+                return "成交历史不可用或已限流，保留原记录"
+            with self._valuations_lock:
+                if self._current_account_guard() != account or not self._feedback_session_matches(sid):
+                    return "账号已切换"
+                count = self.pricing_feedback.observe_sales(sid, history)
+            suffix = ("，仅核对已返回的部分历史" if history.get("partial_rate_limited")
+                      or history.get("complete") is False else "")
+            return f"本次新增确认成交 {count} 件{suffix}"
+        finally:
+            self._history_verify_lock.release()
+
     def verify_unverified_listings(
         self, max_pages: int = 5, *, _from_auto_sync: bool = False
     ) -> Dict[str, Any]:
@@ -3729,7 +3814,7 @@ class AppleDesktopBackend:
         def redact_error(err_txt):
             return re.sub(r"https?://[^\s)]+", "[Steam]", str(err_txt))
 
-        account = self.config.steam_id
+        account = self._current_account_guard()
         min_event_ts = max(0.0, min(timestamps) - 86400)
         for attempt in range(2):
             try:
@@ -3748,10 +3833,11 @@ class AppleDesktopBackend:
         if not history.get("ok") or rate_limited:
             return dict(rep, rateLimited=rate_limited,
                         message=redact_error(history.get("error") or "读取 Steam 成交历史失败，未核销"))
-        if account != self.config.steam_id:
-            return dict(rep, message="查询期间 Steam 账号已切换，未核销")
-
         with self._valuations_lock:
+            if account != self._current_account_guard():
+                return dict(rep, message="查询期间 Steam 账号已切换，未核销")
+            if self.config.currency == 23 and self._feedback_session_matches(account[1]):
+                self.pricing_feedback.observe_sales(account[1], history)
             stats = ledger.reconcile_unverified_with_sold_events(
                 history["sold_asset_ids"], history["sold_listing_ids"],
                 sold_meta_by_aid=history.get("meta_by_aid"),
@@ -4278,6 +4364,7 @@ class AppleDesktopBackend:
                 updated.reservation_floor_cny = existing.reservation_floor_cny
                 self._apply_current_settings_to_valuation(updated)
                 self.valuations[idx] = updated
+                self._observe_price_feedback(updated)
                 break
 
         watch_group = InventoryGroup(
@@ -5428,6 +5515,7 @@ class AppleDesktopBackend:
             return cached, prev_fetched, False
         if skip_history:
             return cached, prev_fetched, False
+        account = self._current_account_guard()
         try:
             hist = self.client.fetch_history(
                 hash_name, fast_mode=True, **self._app_id_kwargs(app_id)
@@ -5435,6 +5523,8 @@ class AppleDesktopBackend:
         except Exception:
             hist = []
         if hist and len(hist) >= 2:
+            if self.config.currency == 23 and account == self._current_account_guard():
+                self.pricing_feedback.observe_history(account[1], app_id, hash_name, hist)
             return list(hist), time.time(), True
         # Failure: keep the previous curve AND its previous fetch time, so the
         # next sync still sees it as stale and retries (never "renewed").
@@ -5892,6 +5982,8 @@ class AppleDesktopBackend:
                         published_val, live_cur, initial_costs=saved_costs
                     )
                     self._apply_current_settings_to_valuation(published_val)
+                    if published_val.quote_source and not published_val.restored_from_cache:
+                        self._observe_price_feedback(published_val)
                     if live_cur is None or live_cur.cost_source != "手动设置成本":
                         self._apply_manual_cost(published_val, manual)
                     if not had_existing_valuations:
@@ -6798,6 +6890,8 @@ def create_apple_http_server(
             elif self.path == "/api/window_closed":
                 backend.mark_window_closed()
                 self._send_json({"ok": True})
+            elif self.path == "/api/pricing_feedback":
+                self._send_json(backend.pricing_feedback_action(body))
             elif self.path == "/api/toggle_self_use":
                 ok = backend.toggle_self_use(
                     str(body.get("hashName", "")), bool(body.get("excluded", False))

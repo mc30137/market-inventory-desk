@@ -692,6 +692,8 @@ class ItemValuation:
     reservation_floor_cny: float = 0.0
     restored_from_cache: bool = False
     watch_is_display_only: bool = False
+    # In-memory comparison only. Never a source for batches, cache or trading.
+    unrestricted_t14_cny: float = 0.0
 
     def live_quote(self, ttl_sec: float) -> bool:
         """An unlabelled in-memory order book is allowed for direct engine valuations."""

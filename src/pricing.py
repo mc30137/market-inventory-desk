@@ -48,7 +48,8 @@ def _to_utc_naive(ts: dt.datetime) -> dt.datetime:
     return ts
 
 
-class SmartPricingEngine:
+class PricingBaselineV34:
+    """Shared v3.4 baseline. Keep replay on this version when live policies evolve."""
     def __init__(self, config: AppConfig):
         self.config = config
 
@@ -121,7 +122,7 @@ class SmartPricingEngine:
         if len(buckets) < 3:
             return 0.0, 0.0
         xs = sorted(buckets.keys())
-        ys = [SmartPricingEngine._vwap(buckets[x]) for x in xs]
+        ys = [PricingBaselineV34._vwap(buckets[x]) for x in xs]
         n = len(xs)
         mx = sum(xs) / n
         my = sum(ys) / n
@@ -164,7 +165,7 @@ class SmartPricingEngine:
                 vol = sum(max(0, int(pt.volume)) for pt in pts)
                 if min_bvol > 0 and vol < min_bvol:
                     continue
-                daily_prices.append(SmartPricingEngine._vwap(pts))
+                daily_prices.append(PricingBaselineV34._vwap(pts))
             if len(daily_prices) >= 2:
                 run_peak = dd14 = trough_after_peak = 0.0
                 for price in daily_prices:
@@ -486,6 +487,7 @@ class SmartPricingEngine:
             effective_history_floor = min(effective_history_floor, t1_cap)
         t1_b = max(_min_buyer_cny, effective_history_floor, t1_b)
         t14_b = max(t1_b, t14_b)
+        unrestricted_t14 = t14_b
         if metrics.limit_upside:
             t14_b = t1_b
             t14_r = metrics.upside_limit_reason
@@ -518,6 +520,7 @@ class SmartPricingEngine:
             t14_buyer_cny=t14_b_act,
             t14_seller_cny=t14_s,
             t14_reason=t14_r,
+            unrestricted_t14_cny=unrestricted_t14,
             halted_by_circuit_breaker=is_pump,
             halt_reason=f"防卖飞自动锁仓：{metrics.pump_reason}" if is_pump else "",
             effective_cost_cny=effective_cost,
@@ -772,6 +775,10 @@ class SmartPricingEngine:
             group, base_buyer, metrics, horizon,
             self.config.max_listings_per_item, self.config.pyramid_min_qty,
         )
+
+
+class SmartPricingEngine(PricingBaselineV34):
+    """Production pricing entry point. v3.5 observes outcomes without changing quotes."""
 
 
 # ---------------------------------------------------------------------------
