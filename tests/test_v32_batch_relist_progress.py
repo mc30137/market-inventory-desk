@@ -314,6 +314,8 @@ class TestBatchRelistPreviewAndExecution(unittest.TestCase):
             plan_id = be.preview_batch_relist({"mode": "overpriced"})["planId"]
             res = be.start_batch_relist({"mode": "overpriced", "planId": plan_id, "async_mode": False})
             self.assertEqual(res["summary"]["cancelled"], 4)
+            self.assertIsNone(be.batch_relist_coordinator.bound_preview(
+                plan_id, be._current_account_guard(), "overpriced", ""))
             self.assertEqual(res["summary"]["repriced"], 2)
             evidence = be.pricing_feedback.report(cfg.steam_id)["evidence"]
             quality = be.pricing_feedback.report(cfg.steam_id)["quality"]

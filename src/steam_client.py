@@ -31,6 +31,7 @@ from src.listing_patrol_mixin import ListingPatrolMixin
 from src.models import (
     BUILTIN_ITEM_NAMEIDS,
     AppConfig,
+    valid_sell_inventory,
     InventoryGroup,
     OrderBookTiers,
     OrderTier,
@@ -1904,6 +1905,11 @@ class SteamClient(ListingPatrolMixin):
             result.message = currency_error
             return result
 
+        target_app = self.config.app_id if app_id is None else app_id
+        target_context = self.config.context_id if context_id is None else context_id
+        if not valid_sell_inventory(target_app, target_context):
+            result.message = "游戏或库存上下文不支持上架"
+            return result
         url = "https://steamcommunity.com/market/sellitem/"
         hdr = {
             "Origin": "https://steamcommunity.com",
@@ -1914,8 +1920,8 @@ class SteamClient(ListingPatrolMixin):
         }
         form = {
             "sessionid": self.config.session_id,
-            "appid": int(app_id or self.config.app_id),
-            "contextid": int(context_id or self.config.context_id),
+            "appid": int(target_app),
+            "contextid": int(target_context),
             "assetid": str(asset_id),
             "amount": 1,
             "price": int(seller_cents),

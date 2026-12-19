@@ -100,6 +100,68 @@ class TestMarketWriteConfirmation(unittest.TestCase):
                 self.assertIn("重新预览", result["message"])
                 self.client._post_form_with_status.assert_not_called()
 
+    def test_unsupported_game_or_protected_context_never_reaches_sell(self):
+        group = self.backend.valuations[0].group
+        for app, context in ((730, 16), (570, 16), (999, 2), (0, 2), (730, 0)):
+            with self.subTest(app=app, context=context):
+                group.app_id, group.context_id = app, context
+                self.assertFalse(self.backend.preview_batch_sell()["ok"])
+                self.assertEqual(self.backend.get_state_payload()["items"][0]["sellableQuantity"], 0)
+                result = self.client.sell_item_structured("asset_0", 100, app_id=app, context_id=context)
+                self.assertFalse(result.success)
+                self.client._post_form_with_status.assert_not_called()
+
+    def test_protection_wins_over_a_conflicting_sellable_asset(self):
+        val = self.backend.valuations[0]
+        batch = val.get_active_batches("T1", self.cfg.enable_pyramid)[0]
+        for locked in (val.group.cooldown_asset_ids, val.group.trade_protected_asset_ids):
+            locked.append("asset_0")
+            self.assertFalse(self.backend.preview_batch_sell()["ok"])
+            self.assertIn("交易保护", self.backend._preflight_batch_sell_item(val, batch, "asset_0", "T1"))
+            locked.clear()
+
+    def test_cache_reload_cannot_convert_a_protected_asset_or_unknown_context_to_sellable(self):
+        cache = self.backend.snapshot_cache
+        val = self.backend.valuations[0]
+        name = val.group.market_hash_name
+        for context, protected in ((2, ["asset_0"]), (0, []), (16, []), (2.5, [])):
+            with self.subTest(context=context):
+                cache.sync_from_valuations([val])
+                cache.valuations[730, name].update(context_id=context, trade_protected_assets=protected)
+                cache.save()
+                restarted = AppleDesktopBackend(self.cfg)
+                restarted.client.fetch_wallet_fee_info = Mock(return_value={"wallet_currency": 23})
+                self.assertEqual(restarted.valuations[0].group.quantity, 1)
+                if context == 16 or protected:
+                    self.assertEqual(restarted.valuations[0].group.trade_protected_asset_ids, ["asset_0"])
+                self.assertFalse(restarted.preview_batch_sell()["ok"])
+                self.assertEqual(restarted.get_state_payload()["items"][0]["sellableQuantity"], 0)
+
+    def test_startup_keeps_assets_but_cannot_sell_unverified_currency_snapshots(self):
+        cache = self.backend.snapshot_cache
+        val = self.backend.valuations[0]
+        name = val.group.market_hash_name
+        cache.sync_from_valuations([val])
+        entry = cache.get_valuation_copy(name, app_id=730)
+        for currency, verified, allowed in (
+            (None, None, False), (1, True, False), (23, 1, False), (23.0, True, False),
+            (23, False, False), ("23", True, True), (23, True, True),
+        ):
+            with self.subTest(currency=currency, verified=verified):
+                raw = dict(entry, currency=currency, currency_verified=verified)
+                if currency is None:
+                    del raw["currency"], raw["currency_verified"]
+                cache.valuations[730, name] = raw
+                cache.save()
+                restarted = AppleDesktopBackend(self.cfg)
+                restarted.client.fetch_wallet_fee_info = Mock(return_value={"wallet_currency": 23})
+                self.assertEqual(restarted.valuations[0].group.asset_ids, ["asset_0"])
+                self.assertEqual(restarted.preview_batch_sell()["ok"], allowed)
+                self.assertEqual(restarted.snapshot_cache.price_is_fresh(name, 1800, app_id=730), allowed)
+                if not allowed:
+                    self.assertEqual(restarted.valuations[0].metrics.ask1_cny, 0)
+                    self.assertFalse(restarted._stored_history(name, 730))
+
     def test_confirmation_cannot_follow_account_or_pass_expiry(self):
         with patch("src.trade_preview.time.monotonic", return_value=100):
             plan = self.backend.preview_batch_sell()

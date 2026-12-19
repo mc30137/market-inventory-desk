@@ -1246,6 +1246,8 @@ class AppleDesktopBackend:
                 return "饰品已切换为自用保留，发单前复核已跳过"
             if aid not in {str(a) for a in (live_val.group.asset_ids or [])}:
                 return "资产已不在可售背包中，发单前复核已跳过"
+            if aid in map(str, live_val.group.cooldown_asset_ids + live_val.group.trade_protected_asset_ids):
+                return "资产处于冷却或交易保护中，发单前复核已跳过"
             if aid in self._stale_fallback_asset_ids:
                 return "上轮库存拉取不完整（兜底保留资产），刷新前禁止上架"
             if not live_val.trade_quote_is_fresh(self.config.price_cache_ttl_sec):

@@ -29,6 +29,13 @@ def strict_supported_app_id(raw: Any) -> int:
     return raw if type(raw) is int and raw in SUPPORTED_APP_IDS else 0
 
 
+def valid_sell_inventory(app_id: Any, context_id: Any) -> bool:
+    """Only the normal inventory of a supported game can supply sell orders."""
+    return bool(strict_supported_app_id(app_id)) and (
+        (type(context_id) is int and context_id == 2) or context_id == "2"
+    )
+
+
 def supported_kwargs(func: Any, **options: Any) -> Dict[str, Any]:
     """Filter optional adapter keywords before invocation. Never retry a failed call."""
     try:
@@ -741,10 +748,12 @@ class ItemValuation:
     def _raw_active_batches(
         self, strategy: str, enable_pyramid: bool
     ) -> List[PyramidBatch]:
+        if not valid_sell_inventory(self.group.app_id, self.group.context_id):
+            return []
         cap = max(1, int(getattr(self, "max_listings_per_item", 25) or 25))
         # A valuation may outlive a cooldown or inventory transition.
-        locked = set(self.group.cooldown_asset_ids) | set(self.group.trade_protected_asset_ids)
-        assets = [a for a in self.group.asset_ids[:cap] if a not in locked]
+        locked = set(map(str, self.group.cooldown_asset_ids)) | set(map(str, self.group.trade_protected_asset_ids))
+        assets = [a for a in self.group.asset_ids[:cap] if a and str(a) not in locked]
         if not assets:
             return []
         if self.override_buyer_cny and self.override_buyer_cny > 0:

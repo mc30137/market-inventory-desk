@@ -67,6 +67,7 @@
 `src/storage.py`, `src/listing_patrol_mixin.py`, `src/apple_server.py`
 
 - 真实 `POST /market/sellitem/` 返回 `success=true` 后才写台账；`requires_confirmation=true` 写 `pending_confirmation`，绝不提前写 `listed`。
+- 上架仅允许普通库存 `730/2` 与 `570/2`，底层提交再次核对。批量重挂接受预览方案时，在队列锁内使该方案失效，重试须重新预览。回归见 `test_market_write_confirmation.py` 与 `test_v32_batch_relist_progress.py`。
 - `is_blocked()` / `get_blocked_asset_ids()` 必须为**纯读**，绝不再因 30 分钟超时自动取消 `pending_confirmation`；`listed` / `on_hold` / `pending_confirmation` / `unverified` 四态均永久阻塞重复上架。
 - `reconcile_active_listings()` 仅当 `complete=True`（`active` + `pendingconfirmation` + `onhold` 三分类全成功且 `bMore=False`）时才允许处理远端缺失；`complete=False` 或 429/空结果异常时**零删除**并保留上次快照。
 - 批量上架用 `POST /api/batch_sell/preview` 生成 5 分钟内的一次性方案，再用 `POST /api/batch_sell` 确认。方案绑定账号、游戏与 Context、资产 ID、件数、策略和每件买家/卖家整数分值。按下确认时以最新库存重算并逐项比较，变化时整批拒绝，发送各件前再次复核。进度用 `GET /api/batch_sell/status`，不模拟。旧 Tk 界面仅能查看库存与估价，上架走默认桌面。回归见 `test_market_write_confirmation.py`。

@@ -32,6 +32,7 @@ from src.models import (
     PricePoint,
     history_to_cache_rows,
     strict_supported_app_id,
+    valid_sell_inventory,
 )
 
 _PATH_LOCKS_GUARD = threading.Lock()
@@ -610,6 +611,50 @@ class InventorySnapshotCache:
         self.last_save_warning = ""
         self.load()
 
+    @staticmethod
+    def _verified_cny(entry: Dict[str, Any]) -> bool:
+        currency = entry.get("currency")
+        return entry.get("currency_verified") is True and (
+            (type(currency) is int and currency == 23) or currency == "23"
+        )
+
+    @classmethod
+    def _loaded_entry(cls, entry: Dict[str, Any]) -> Dict[str, Any]:
+        # A partial snapshot may list a protected ID only in the sellable
+        # array. Reconcile before building either the index or offline groups.
+        def ids(field: str) -> List[str]:
+            values = entry.get(field)
+            if not isinstance(values, list):
+                return []
+            return list(dict.fromkeys(str(a) for a in values if type(a) in (int, str) and a))
+
+        assets = ids("assets")
+        cooldown = ids("cooldown_assets")
+        protected = set(ids("trade_protected_assets"))
+        locked = set(cooldown) | protected
+        if not valid_sell_inventory(entry.get("app_id"), entry.get("context_id")):
+            locked.update(assets)
+            entry["context_id"] = 16 if entry.get("context_id") in (16, "16") else 0
+            if entry["context_id"] == 16:
+                protected.update(locked)
+        entry["assets"] = [aid for aid in assets if aid not in locked]
+        entry["cooldown_assets"] = list(dict.fromkeys(cooldown + [aid for aid in assets if aid in locked]))
+        entry["trade_protected_assets"] = [aid for aid in entry["cooldown_assets"] if aid in protected]
+        if cls._verified_cny(entry):
+            return entry
+        # Startup can precede the first inventory diff. Keep the assets and
+        # user preferences but never interpret an unknown currency as CNY.
+        metadata = (
+            "app_id", "context_id", "assets", "cooldown_assets", "trade_protected_assets",
+            "cn_name", "item_type", "is_commodity", "cooldown_until",
+            "cooldown_remaining_days", "cooldown_is_estimated", "unit_buy_cost_cny",
+            "reservation_floor_cny",
+        )
+        return dict(
+            {field: entry[field] for field in metadata if field in entry},
+            currency_verified=False, quote_is_placeholder=True, metrics={},
+        )
+
     # -- persistence ---------------------------------------------------
     def load(self) -> bool:
         with self._lock:
@@ -649,14 +694,14 @@ class InventorySnapshotCache:
                             continue
                         for name, entry in items.items():
                             if name and isinstance(entry, dict) and strict_supported_app_id(entry.get("app_id")) == app:
-                                self.valuations[app, name] = entry
+                                self.valuations[app, name] = self._loaded_entry(entry)
             elif data.get("schema_version") in (None, 1):
                 legacy = data.get("valuations_by_hash")
                 if isinstance(legacy, dict):
                     for name, entry in legacy.items():
                         app = strict_supported_app_id(entry.get("app_id")) if isinstance(entry, dict) else 0
                         if name and app:
-                            self.valuations[app, name] = entry
+                            self.valuations[app, name] = self._loaded_entry(entry)
             # Derive the index from the same (validated) entries used for offline
             # restore. Old name-only index rows cannot identify a game.
             self.asset_index = {}
@@ -760,7 +805,8 @@ class InventorySnapshotCache:
 
     def price_is_fresh(self, hash_name: str, ttl_sec: float, *, app_id: int) -> bool:
         with self._lock:
-            if ttl_sec <= 0 or (app_id, hash_name) not in self.valuations:
+            entry = self.valuations.get((app_id, hash_name))
+            if ttl_sec <= 0 or not entry or not self._verified_cny(entry) or entry.get("quote_is_placeholder"):
                 return False
             cached_at = self.price_cached_at(hash_name, app_id=app_id)
             return math.isfinite(cached_at) and cached_at > 0 and -300 <= time.time() - cached_at <= float(ttl_sec)
@@ -808,7 +854,7 @@ class InventorySnapshotCache:
                 entry = self.valuations.get(key)
                 if entry is None:
                     new_keys.add(key)
-                elif entry.get("currency_verified") is not True or entry.get("currency") not in (23, "23"):
+                elif not self._verified_cny(entry) or entry.get("quote_is_placeholder"):
                     stale_currency_keys.add(key)
                 elif price_ttl_sec is not None and not g.excluded_self_use:
                     if g.asset_ids:
@@ -876,7 +922,7 @@ class InventorySnapshotCache:
                         market_hash_name=hash_name,
                         market_name_cn=str(data.get("cn_name") or hash_name),
                         app_id=app,
-                        context_id=int(data.get("context_id") or 2),
+                        context_id=int(data.get("context_id") or 0),
                         is_commodity=bool(data.get("is_commodity")),
                         item_type=str(data.get("item_type") or ""),
                         asset_ids=assets,
@@ -937,9 +983,7 @@ class InventorySnapshotCache:
             if not isinstance(metrics, dict):
                 return False
             history = metrics.get("history") or []
-            if not history:
-                return True
-            if not isinstance(history, list):
+            if not isinstance(history, list) or len(history) < 2:
                 return False
             try:
                 last_ts = dt.datetime.strptime(history[-1].get("ts"), "%Y-%m-%d %H:%M:%S")
@@ -974,14 +1018,23 @@ class InventorySnapshotCache:
         g = val.group
         entry = val.to_cache_dict()
         previous = self.valuations.get(key) or {}
-        for field in ("cached_at", "history_fetched_at"):
-            # A repricing operation may not fetch the curve. Keep its own game's
-            # last actual fetch time, separate from the new quote timestamp.
-            if float(entry.get(field) or 0.0) <= 0 < float(previous.get(field) or 0.0):
-                entry[field] = previous[field]
+        if float(entry.get("cached_at") or 0) <= 0 < float(previous.get("cached_at") or 0):
+            entry["cached_at"] = previous["cached_at"]
+        # An in-flight quote can finish after a newer history fetch. Keep the
+        # curve and its timestamp together, independently of the quote.
+        old_time = self.history_fetched_at(key[1], app_id=key[0])
+        new_time = float(entry.get("history_fetched_at") or 0)
+        old_metrics = previous.get("metrics")
+        curve = old_metrics.get("history") if isinstance(old_metrics, dict) else None
+        if not math.isfinite(new_time) or new_time < 0 or len(entry["metrics"]["history"]) < 2:
+            new_time = entry["history_fetched_at"] = 0.0
+        if (math.isfinite(old_time) and old_time > new_time
+                and isinstance(curve, list) and len(curve) >= 2):
+            entry["history_fetched_at"] = old_time
+            entry["metrics"]["history"] = curve
         entry.update(
             app_id=key[0],
-            context_id=int(g.context_id),
+            context_id=g.context_id,
             currency=23,
             currency_verified=not bool(val.quote_is_placeholder),
             assets=[str(a) for a in g.asset_ids],

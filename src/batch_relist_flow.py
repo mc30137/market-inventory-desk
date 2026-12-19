@@ -828,6 +828,8 @@ class BatchRelistCoordinator:
                     reasons["priceDrifted"] = len(plan) - len(kept)
                     skipped += reasons["priceDrifted"]
                     plan = kept
+                if plan_id:
+                    self._previews.discard(plan_id)
                 self._job_id += 1
                 run_job_id = self._job_id
                 run_abort_event = threading.Event()

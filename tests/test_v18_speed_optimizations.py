@@ -199,6 +199,40 @@ class TestHistoryReuse(_TempConfigMixin, unittest.TestCase):
 
 
 class TestPerItemPersistence(_TempConfigMixin, unittest.TestCase):
+    def test_empty_or_single_point_cannot_renew_history(self):
+        cfg = self.make_config()
+        cache = InventorySnapshotCache(cfg.inventory_cache_file, cfg.steam_id)
+        group = _group("Incomplete", ["asset"])
+        for count in (0, 1):
+            with self.subTest(count=count):
+                quote = _valuation(group)
+                quote.metrics.history = quote.metrics.history[:count]
+                quote.history_fetched_at = time.time()
+                cache.sync_from_valuations([quote])
+                self.assertEqual(cache.history_fetched_at("Incomplete", app_id=730), 0)
+                cache.valuations[730, "Incomplete"]["history_fetched_at"] = time.time()
+                self.assertFalse(cache.history_is_fresh("Incomplete", 600, app_id=730))
+
+    def test_quote_refresh_cannot_replace_a_newer_history_with_missing_or_old_points(self):
+        cfg = self.make_config()
+        cache = InventorySnapshotCache(cfg.inventory_cache_file, cfg.steam_id)
+        group = _group("History", ["asset"])
+        seed = _valuation(group)
+        seed.history_fetched_at = 200
+        cache.sync_from_valuations([seed])
+        expected = cache.get_valuation_copy("History", app_id=730)["metrics"]["history"]
+        self.assertGreaterEqual(len(expected), 2)
+        quote = _valuation(group, ask1=12)
+        quote.metrics.history = []
+        cache.upsert_valuation(quote)
+        quote.history_fetched_at = 100
+        cache.sync_from_valuations([quote])
+        row = InventorySnapshotCache(cfg.inventory_cache_file, cfg.steam_id).get_valuation_copy(
+            "History", app_id=730)
+        self.assertEqual(row["history_fetched_at"], 200)
+        self.assertEqual(row["metrics"]["history"], expected)
+        self.assertEqual(row["metrics"]["ask1_cny"], 12)
+
     def test_same_name_in_two_games_keeps_quotes_assets_and_curves_after_restart(self):
         cfg = self.make_config()
         cache = InventorySnapshotCache(cfg.inventory_cache_file, cfg.steam_id)
