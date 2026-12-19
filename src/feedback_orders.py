@@ -4,12 +4,24 @@ import hmac
 import math
 from collections import Counter, defaultdict
 
+from src.feedback_evidence import Submission
+from src.pricing import PricingBaselineV34
 from src.pricing_replay import DAY
+
+EVIDENCE_COLUMNS = (
+    "initial_state TEXT", "first_live INTEGER", "last_live INTEGER", "live_buyer INTEGER",
+    "deadline INTEGER", "batch_key BLOB", "method TEXT", "execution_quote_at INTEGER",
+    "submitted_seller INTEGER",
+)
+_FIELDS = ("owner", "app", "asset", "item", "lid", "opened", "first_seen", "observed",
+           "state", "buyer", "quote_at") + tuple(column.split()[0] for column in EVIDENCE_COLUMNS)
+_INSERT = "INSERT INTO offers({}) VALUES({})".format(",".join(_FIELDS), ",".join("?" for _ in _FIELDS))
 
 SCHEMA = """
 CREATE TABLE offers(
     owner BLOB, app INTEGER, asset BLOB, item BLOB, lid BLOB, opened REAL,
     first_seen INTEGER, observed INTEGER, state TEXT, buyer INTEGER, quote_at INTEGER, sold_at INTEGER, net INTEGER,
+    """ + ", ".join(EVIDENCE_COLUMNS) + """,
     PRIMARY KEY(owner,app,asset,opened), UNIQUE(owner,app,lid)
 );
 CREATE INDEX offer_age ON offers(owner, observed);
@@ -23,6 +35,23 @@ def token(secret, kind, value, app=0):
         return None
     content = "{}:{}:{}".format(kind, app, value).encode("utf-8")
     return hmac.new(secret, content, hashlib.sha256).digest()[:16]
+
+
+def _execution(db, owner, app, item, context, enabled_at, opened):
+    if not isinstance(context, Submission):
+        return None, None, None, None
+    batch = token(owner, "batch", context.run + ":" + item.hex(), app) if context.run else None
+    end = PricingBaselineV34.parse_deadline_datetime(context.deadline)
+    try:
+        deadline = int(end.timestamp()) if end else None
+    except (OverflowError, OSError, ValueError):
+        deadline = None
+    stamp = context.quote_at
+    if not (stamp and enabled_at <= stamp <= opened and db.execute(
+            "SELECT 1 FROM quotes WHERE owner=? AND app=? AND item=? AND ts=?",
+            (owner, app, item, stamp)).fetchone()):
+        stamp = None
+    return deadline, batch, context.method, stamp
 
 
 def observe(db, owner, entry, enabled_at, now, ttl):
@@ -43,6 +72,10 @@ def observe(db, owner, entry, enabled_at, now, ttl):
     price = float(entry.get("buyer_cny") or 0)
     buyer = (round(price * 100) if math.isfinite(price) and price > 0
              and state in ("listed", "hold", "pending") else None)
+    # The ledger can retain an earlier price when a live response omits it.
+    raw = float(entry.get("observed_buyer_cny", price) or 0)
+    live_buyer = round(raw * 100) if state == "listed" and math.isfinite(raw) and raw >= 0.01 else None
+    live_at = now if state == "listed" else None
     if current:
         if (current["state"] in ("sold", "cancelled") or current["item"] != item
                 or (current["lid"] and lid and current["lid"] != lid)
@@ -51,6 +84,10 @@ def observe(db, owner, entry, enabled_at, now, ttl):
         db.execute("UPDATE offers SET state=?, observed=?, lid=COALESCE(lid,?), "
                    "buyer=COALESCE(?,buyer) WHERE rowid=?",
                    (state, now, lid, buyer, current["rowid"]))
+        if live_at is not None and current["initial_state"]:
+            db.execute("UPDATE offers SET last_live=?, first_live=COALESCE(first_live,?), "
+                       "live_buyer=CASE WHEN first_live IS NULL THEN ? ELSE live_buyer END "
+                       "WHERE rowid=?", (now, now, live_buyer, current["rowid"]))
         return
     # Never import earlier sales or standalone removals from the pre-opt-in ledger.
     if state == "cancelled" or (state == "unknown" and opened < enabled_at):
@@ -66,8 +103,14 @@ def observe(db, owner, entry, enabled_at, now, ttl):
         quote_at = db.execute("SELECT MAX(ts) FROM quotes WHERE owner=? AND app=? AND item=? "
                               "AND ts BETWEEN ? AND ?", (owner, app, item, opened - ttl, opened)
                               ).fetchone()[0]
-    db.execute("INSERT INTO offers(owner,app,asset,item,lid,opened,first_seen,observed,state,buyer,quote_at) "
-               "VALUES(?,?,?,?,?,?,?,?,?,?,?)", (*key, item, lid, opened, now, now, state, buyer, quote_at))
+    evidence = (None,) * len(EVIDENCE_COLUMNS)
+    if opened >= enabled_at:
+        context = entry.get("submission")
+        seller = _integer(entry.get("submitted_seller"))
+        evidence = (state, live_at, live_at, live_buyer,
+                    *_execution(db, owner, app, item, context, enabled_at, opened),
+                    seller if context and seller > 0 and state in ("pending", "listed") else None)
+    db.execute(_INSERT, (*key, item, lid, opened, now, now, state, buyer, quote_at, *evidence))
 
 
 def _integer(raw):

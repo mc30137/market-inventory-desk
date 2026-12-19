@@ -263,6 +263,7 @@ class TestBatchRelistPreviewAndExecution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = _make_cfg(td)
             be = AppleDesktopBackend(cfg)
+            be.pricing_feedback.configure(cfg.steam_id, "enable")
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             h_ok = "AK-47 | Redline"
             h_fail_sell = "M4A4 | Asiimov"
@@ -311,6 +312,9 @@ class TestBatchRelistPreviewAndExecution(unittest.TestCase):
             res = be.start_batch_relist({"mode": "overpriced", "planId": plan_id, "async_mode": False})
             self.assertEqual(res["summary"]["cancelled"], 4)
             self.assertEqual(res["summary"]["repriced"], 2)
+            evidence = be.pricing_feedback.report(cfg.steam_id)["evidence"]
+            self.assertEqual((evidence["members"], evidence["batches"]), (3, 2))
+            self.assertEqual((evidence["no_live"], evidence["priced"]), (2, 1))
             self.assertEqual(res["summary"]["failed"], 3)
             self.assertEqual(res["summary"]["unverified"], 1)
             self.assertEqual(len(res["succeededItems"]), 1)

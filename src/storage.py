@@ -1311,7 +1311,8 @@ class ListedAssetLedger:
             return [dict(row, asset_id=aid) for aid, row in self.relist_journal.items()
                     if aid not in self._inflight_relists and self._entry_matches_account(row, steam_id)]
 
-    def _notify_feedback(self, entry, *, missing=False):
+    def _notify_feedback(self, entry, *, missing=False, submission=None, observed_buyer_cny=None,
+                         submitted_seller=None):
         """Best effort, only after ledger persistence. No callback may change trade results."""
         if (self.on_feedback is None or not entry.get("steam_id")
                 or not self._entry_matches_account(entry)):
@@ -1323,6 +1324,9 @@ class ListedAssetLedger:
             )}
             if missing:
                 event["status"] = self.STATUS_UNVERIFIED
+            event["submission"] = submission
+            event["observed_buyer_cny"] = observed_buyer_cny
+            event["submitted_seller"] = submitted_seller
             self.on_feedback(event)
         except Exception:
             pass
@@ -1340,6 +1344,8 @@ class ListedAssetLedger:
         last_verified_at: Optional[float] = None,
         steam_id: Optional[str] = None,
         app_id: Optional[int] = None,
+        submission=None,
+        buyer_price_estimated=False,
     ) -> None:
         with self._lock:
             now = self._now()
@@ -1391,7 +1397,9 @@ class ListedAssetLedger:
             }
             self.save()
             if status in self.BLOCKED_STATUSES or status == self.STATUS_CANCELLED:
-                self._notify_feedback(self.listed[aid])
+                self._notify_feedback(self.listed[aid], submission=submission,
+                                      observed_buyer_cny=None if buyer_price_estimated else buyer_cny,
+                                      submitted_seller=seller_cents if submission else None)
 
     def mark_pending(
         self,
@@ -1405,6 +1413,7 @@ class ListedAssetLedger:
         last_verified_at: Optional[float] = None,
         steam_id: Optional[str] = None,
         app_id: Optional[int] = None,
+        submission=None,
     ) -> None:
         self._write(
             asset_id,
@@ -1418,6 +1427,7 @@ class ListedAssetLedger:
             last_verified_at=last_verified_at,
             steam_id=steam_id,
             app_id=app_id,
+            submission=submission,
         )
 
     def mark_listed(
@@ -1432,6 +1442,8 @@ class ListedAssetLedger:
         last_verified_at: Optional[float] = None,
         steam_id: Optional[str] = None,
         app_id: Optional[int] = None,
+        submission=None,
+        buyer_price_estimated=False,
     ) -> None:
         self._write(
             asset_id,
@@ -1445,6 +1457,8 @@ class ListedAssetLedger:
             last_verified_at=last_verified_at,
             steam_id=steam_id,
             app_id=app_id,
+            submission=submission,
+            buyer_price_estimated=buyer_price_estimated,
         )
 
     def mark_on_hold(
@@ -1486,6 +1500,7 @@ class ListedAssetLedger:
         last_verified_at: Optional[float] = None,
         steam_id: Optional[str] = None,
         app_id: Optional[int] = None,
+        submission=None,
     ) -> None:
         self._write(
             asset_id,
@@ -1499,6 +1514,7 @@ class ListedAssetLedger:
             last_verified_at=last_verified_at,
             steam_id=steam_id,
             app_id=app_id,
+            submission=submission,
         )
 
     def mark_sold(

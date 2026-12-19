@@ -691,6 +691,11 @@
   <dialog id="pricingReview" aria-labelledby="reviewTitle">
     <div class="reviewRow">
       <h2 id="reviewTitle">定价复盘</h2>
+      <select id="reviewHorizon" aria-label="复盘观察窗口">
+        <option value="T1">T+1 · 24 小时</option>
+        <option value="T14">T+14 · 14 天</option>
+        <option value="DEADLINE">至设定截止日</option>
+      </select>
       <span id="reviewStatus"></span>
       <button type="button" id="reviewClose" aria-label="关闭定价复盘">关闭</button>
     </div>
@@ -709,15 +714,11 @@
         </div>
         <p id="reviewOutcomes"></p>
         <p id="reviewEvidence"></p>
+        <p id="reviewWindow"></p>
       </section>
       <section>
         <div class="reviewRow">
           <h3>同批库存的报价对照</h3>
-          <select id="reviewHorizon" aria-label="复盘观察窗口">
-            <option value="T1">T+1 · 24 小时</option>
-            <option value="T14">T+14 · 14 天</option>
-            <option value="DEADLINE">至设定截止日</option>
-          </select>
         </div>
         <p id="reviewCoverage"></p>
         <table aria-label="各策略报价与排队情景">
@@ -1290,6 +1291,14 @@
       select.onchange();
     }
 
+    function formatOfferWindow(e, amount) {
+      if (!e) return "";
+      const label = {T1:"24 小时", T14:"14 天", DEADLINE:"截止日"}[e.horizon];
+      return `首次在售均价 ${amount(e.mean_buyer)}（${e.priced} 件），${e.batches} 个匿名批次共记录 ${e.members} 件。` +
+        `首次在售起算（${label}）：已售 ${e.sold} · 到期仍在售 ${e.unsold} · 观察中 ${e.observing} · 撤单 ${e.cancelled} · 未知 ${e.unknown}。` +
+        `未见在售 ${e.no_live} · 无有效窗口 ${e.no_window} · 旧记录 ${e.legacy}。证据不足以估计成交概率。`;
+    }
+
     function initPricingReview() {
       const el = id => document.getElementById(id);
       const dialog = el("pricingReview");
@@ -1309,8 +1318,9 @@
           ? `待确认 ${a.pending} · 暂挂 ${a.hold} · 观察中 ${a.observing} · 满 24 小时仍在售 ${a.unsold_24h} · 撤单 ${a.cancelled} · 未知 ${a.unknown}`
           : "还没有挂单记录。开启后会随正常上架和挂单同步积累样本。");
         text("reviewEvidence", a.total
-          ? `实际挂价均值 ${amount(a.mean_buyer)}（${a.priced} 件），${a.linked} 件有关联报价。成交中 ${a.net_known} 件有人民币实收凭据，远端消失不算成交。`
+          ? `台账挂价均值 ${amount(a.mean_buyer)}（${a.priced} 件），${a.linked} 件有近期报价。成交中 ${a.net_known} 件有人民币实收凭据，远端消失不算成交。`
           : "仅匹配到 Steam 成交历史后才计入已售。");
+        text("reviewWindow", a.total ? formatOfferWindow(data.evidence, amount) : "");
         text("reviewCoverage", c.samples
           ? `${c.samples} 次估值中，${c.eligible} 次可比较排队情景（${c.eligible_units} 件），覆盖率 ${pct(c.coverage_pct)}。`
           : c.horizon === "DEADLINE" ? "暂时没有设定有效截止日的估值。" : "暂无样本，等待开启记录后的真实库存估值。");

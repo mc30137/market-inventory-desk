@@ -16,6 +16,7 @@ import inspect
 import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+from src.feedback_evidence import new_run, submission
 from src.models import (
     AppConfig,
     ItemValuation,
@@ -353,6 +354,7 @@ class BatchSellCoordinator:
     ) -> None:
         if run_steam_id is None:
             run_steam_id = str(getattr(self.ledger, "active_steam_id", "") or "").strip()
+        run = new_run()
         for valuation, batch, asset_id in plan:
             if self._abort_event.is_set():
                 break
@@ -368,10 +370,11 @@ class BatchSellCoordinator:
                     self._snapshot["aborted"] = True
                     self._snapshot["message"] = "账号已切换或登出，已中止旧账号批量上架队列"
                 break
+            context = submission(run, strategy, valuation, getattr(self.config, "target_sell_by_date", ""))
             try:
                 result = self._sell_one(
                     valuation, batch, asset_id, strategy=strategy, start_acct=start_acct,
-                    run_steam_id=run_steam_id,
+                    run_steam_id=run_steam_id, context=context,
                 )
             except Exception as exc:
                 err_msg = f"上架异常（结果未知，已锁定待核对）: {exc}"
@@ -401,7 +404,7 @@ class BatchSellCoordinator:
                         batch.seller_receives_cents,
                         batch.buyer_pays_cny,
                         err_msg,
-                        source="batch_sell_exception",
+                        source="batch_sell_exception", submission=context,
                         steam_id=run_steam_id, app_id=valuation.group.app_id,
                     )
                 except Exception as save_exc:
@@ -474,6 +477,7 @@ class BatchSellCoordinator:
         strategy: str = "T1",
         start_acct: Optional[Tuple[int, str]] = None,
         run_steam_id: Optional[str] = None,
+        context=None,
     ) -> Dict[str, Any]:
         if run_steam_id is None:
             run_steam_id = str(getattr(self.ledger, "active_steam_id", "") or "").strip()
@@ -604,7 +608,7 @@ class BatchSellCoordinator:
                         result.seller_cents,
                         result.buyer_cny,
                         result.message,
-                        steam_id=run_steam_id, app_id=valuation.group.app_id,
+                        submission=context, steam_id=run_steam_id, app_id=valuation.group.app_id,
                     )
                 else:
                     status = ListedAssetLedger.STATUS_LISTED
@@ -614,7 +618,7 @@ class BatchSellCoordinator:
                         result.seller_cents,
                         result.buyer_cny,
                         result.message,
-                        steam_id=run_steam_id, app_id=valuation.group.app_id,
+                        submission=context, steam_id=run_steam_id, app_id=valuation.group.app_id,
                     )
             elif outcome_unknown:
                 status = ListedAssetLedger.STATUS_UNVERIFIED
@@ -625,7 +629,7 @@ class BatchSellCoordinator:
                     result.buyer_cny,
                     result.message or "发单结果未知，已锁定待核对",
                     source="sell_unknown",
-                    steam_id=run_steam_id, app_id=valuation.group.app_id,
+                    submission=context, steam_id=run_steam_id, app_id=valuation.group.app_id,
                 )
             else:
                 self.ledger.mark_failed(

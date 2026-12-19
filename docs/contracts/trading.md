@@ -49,6 +49,12 @@
 - `liquidity_review.py` 只供复盘使用。估值时冻结游戏、品类、近七个滚动日中的有效天数、成交量、相对价差和最近成交时距。仅保留分档及有变化的候选报价，不写入完整盘口或买单数量。旧记录单列，禁止用后续行情补标签。
 - 各候选独立以 v3.4 为基准，只收缩 T+14 超出 T+1 的溢价，截止日按原溢价比例调整。禁止降低短期报价、穿透心理底价或使用低置信度数据。候选不进入上架、缓存恢复或重挂。参数和分组结果见[复盘说明](../PRICING_REPLAY.md)，回归见 `test_v36_liquidity_review.py`。
 
+### v3.7 实际挂单证据
+
+- 仅已开启记录的账号可在采样写入事务中升级复盘库。格式 1 只读兼容，既有行保持无证据标记。提交上下文仅通过保存后的回调传递，不写交易台账，不触发网络请求或交易重试。
+- 任务随机值按本机、账号、游戏、饰品派生匿名批次键，不回传明细。执行策略来自发单路径，`execution_quote_at` 仅关联当前估值的同秒本地样本，禁止用最近报价推断。卖家提交价、首次在售买家价、实际成交实收分开记录。首次在售缺价或仅有手续费估算时留空。
+- `feedback_evidence.classify_window` 独立于原有 `classify_offer`。窗口及局限见[复盘说明](../PRICING_REPLAY.md#v37-首次在售与实际窗口)。回归见 `test_v37_execution_evidence.py`、`test_v32_batch_relist_progress.py` 和 `test_v29_listing_schema_and_ctx16_fix.py`。
+
 ## 第 8 条　四态台账、三集合对账与不完整零删除（v2.7 核心）
 
 `src/storage.py`, `src/listing_patrol_mixin.py`, `src/apple_server.py`

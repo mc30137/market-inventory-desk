@@ -115,6 +115,7 @@ class ActiveListing:
     is_commodity: bool = True
     market_low_cny: float = 0.0
     app_id: int = 730
+    buyer_price_estimated: bool = False
 
     @property
     def age_days(self) -> float:
@@ -816,6 +817,7 @@ class ListingPatrolMixin:
                     asset_id=aid,
                     market_hash_name=m_hash,
                     buyer_pays_cny=buyer_cny,
+                    buyer_price_estimated=not (is_cny and seller_cents > 0 and fee_cents > 0),
                     listed_at=self._parse_listing_at(listing),
                     market_name_cn=m_cn,
                     seller_receives_cny=seller_cny,
@@ -924,6 +926,7 @@ class ListingPatrolMixin:
             conv_fee = row.get("converted_fee")
             raw_price = row.get("price")
             raw_fee = row.get("fee")
+            price_estimated = False
             try:
                 if conv_price is not None and conv_fee is not None and int(conv_fee) > 0:
                     seller_cents = int(conv_price)
@@ -936,6 +939,7 @@ class ListingPatrolMixin:
                     price_cny = round(buyer_cents / 100.0, 2)
                     seller_cny = round(seller_cents / 100.0, 2)
                 else:
+                    price_estimated = True
                     p_cents = int(conv_price if conv_price is not None else (raw_price or 0))
                     price_cny = round(float(p_cents) / 100.0, 2)
                     seller_cny = float(row.get("_seller_cny") or 0.0)
@@ -977,6 +981,7 @@ class ListingPatrolMixin:
                     asset_id=aid,
                     market_hash_name=m_hash,
                     buyer_pays_cny=price_cny,
+                    buyer_price_estimated=price_estimated,
                     listed_at=self._parse_listing_at(row),
                     market_name_cn=m_cn,
                     seller_receives_cny=seller_cny,

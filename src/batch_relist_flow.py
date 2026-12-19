@@ -22,6 +22,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+from src.feedback_evidence import new_run, submission
 from src.listing_patrol_mixin import classify_cancel_failure, compute_stale_markdown_plan
 from src.models import SUPPORTED_APP_IDS, ledger_listing_timestamp, strict_supported_app_id
 from src.models import AppConfig, CancelResult, ItemValuation, SellResult, SteamFeeCalculator, write_rate_limit_message
@@ -972,6 +973,7 @@ class BatchRelistCoordinator:
                 return False, None, "priceDrifted：价格较预览下降超过 5%，已跳过"
             return True, entry, ""
 
+        run = new_run()
         inflight = contextlib.ExitStack()
 
         def journal(item: RelistPlanEntry, phase: str) -> None:
@@ -1202,6 +1204,9 @@ class BatchRelistCoordinator:
                 if not self._account_matches(start_acct):
                     clear(entry)
                     break
+                context = submission(run, "relist",
+                                     _resolve_valuation(val_by_hash, entry.app_id, entry.market_hash_name),
+                                     getattr(self.config, "target_sell_by_date", ""))
                 try:
                     sell_res = self.client.sell_item_structured(
                         asset_id=entry.asset_id,
@@ -1238,7 +1243,7 @@ class BatchRelistCoordinator:
                                 entry.new_seller_cents,
                                 entry.new_buyer_cny,
                                 msg,
-                                app_id=entry.app_id,
+                                app_id=entry.app_id, submission=context,
                             )
                             row["requiresConfirmation"] = True
                             row["status"] = "pending_confirmation"
@@ -1254,7 +1259,7 @@ class BatchRelistCoordinator:
                                 entry.new_seller_cents,
                                 entry.new_buyer_cny,
                                 msg,
-                                app_id=entry.app_id,
+                                app_id=entry.app_id, submission=context,
                             )
                             row["status"] = "listed"
                             row["message"] = f"已撤单并改挂 ¥{entry.new_buyer_cny:.2f}"
@@ -1269,7 +1274,7 @@ class BatchRelistCoordinator:
                             entry.new_seller_cents,
                             entry.new_buyer_cny,
                             msg,
-                            source="batch_relist_unknown", app_id=entry.app_id,
+                            source="batch_relist_unknown", app_id=entry.app_id, submission=context,
                         )
                         row["outcomeUnknown"] = True
                         row["status"] = "unverified"

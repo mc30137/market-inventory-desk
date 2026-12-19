@@ -63,6 +63,7 @@ from src import start_menu as start_menu_helper
 from src.models import ledger_listing_timestamp, supported_kwargs
 from src.models import AppConfig, InventoryGroup, ItemValuation, MarketMetrics, OrderTier, PriceHistory, PricePoint, SellResult, SteamFeeCalculator
 from src.pricing import SmartPricingEngine
+from src.feedback_evidence import new_run, submission
 from src.pricing_feedback import PricingFeedback
 from src.pricing_replay import HORIZONS
 from src.steam_client import HOT_MARKET_CATALOG, SteamClient
@@ -1663,6 +1664,7 @@ class AppleDesktopBackend:
         unknown_count = 0
         paused = False
 
+        feedback_run = new_run()
         for listing in active_listings:
             if str(getattr(listing, "status", "listed") or "listed") != "listed":
                 continue
@@ -1866,6 +1868,7 @@ class AppleDesktopBackend:
                     elif account != self._current_account_guard():
                         action_row["message"] = "账号已切换，已停止重挂"
                     else:
+                        context = submission(feedback_run, "patrol", deadline=raw_dl)
                         try:
                             sell_res = self.client.sell_item_structured(
                                 asset_id=listing.asset_id,
@@ -1903,7 +1906,7 @@ class AppleDesktopBackend:
                                     listing.market_hash_name,
                                     s_cents,
                                     b_yuan,
-                                    sell_res.message, steam_id=sid, app_id=item_app_id,
+                                    sell_res.message, submission=context, steam_id=sid, app_id=item_app_id,
                                 )
                             else:
                                 action_row["message"] = (
@@ -1914,7 +1917,7 @@ class AppleDesktopBackend:
                                     listing.market_hash_name,
                                     s_cents,
                                     b_yuan,
-                                    sell_res.message, steam_id=sid, app_id=item_app_id,
+                                    sell_res.message, submission=context, steam_id=sid, app_id=item_app_id,
                                 )
                         elif getattr(sell_res, "outcome_unknown", False):
                             # Patrol itself completed, but the replacement still needs reconciliation.
@@ -1926,7 +1929,7 @@ class AppleDesktopBackend:
                                 s_cents,
                                 b_yuan,
                                 sell_res.message,
-                                source="patrol_relist_unknown", steam_id=sid, app_id=item_app_id,
+                                source="patrol_relist_unknown", submission=context, steam_id=sid, app_id=item_app_id,
                             )
                         else:
                             action_row["message"] = f"已撤单，重挂失败: {sell_res.message}"
@@ -3539,6 +3542,7 @@ class AppleDesktopBackend:
                                     s_cents,
                                     item.buyer_pays_cny,
                                     f"Steam在售 (#{lid})" if lid else "Steam在售",
+                                    buyer_price_estimated=getattr(item, "buyer_price_estimated", False),
                                     listing_id=lid,
                                     source="steam_live",
                                     last_verified_at=verified_at, app_id=item.app_id, steam_id=my_sid,
@@ -4000,6 +4004,7 @@ class AppleDesktopBackend:
         effective_buyer = 0.0
         seen = set()
         wallet_checked = False
+        feedback_run = new_run()
         for act in candidates:
             lid = str(act.listing_id or "").strip()
             if lid in seen:
@@ -4058,6 +4063,8 @@ class AppleDesktopBackend:
                 item_app_id = entry.app_id
                 s_cents, b_yuan = entry.new_seller_cents, entry.new_buyer_cny
                 effective_buyer = b_yuan
+                context = submission(feedback_run, "targeted", vals.get((item_app_id, h)),
+                                     getattr(self.config, "target_sell_by_date", ""))
                 try:
                     sell_res = self.client.sell_item_structured(
                         asset_id=aid,
@@ -4083,17 +4090,17 @@ class AppleDesktopBackend:
                     if sell_res.requires_confirmation:
                         pending_confirmation_cnt += 1
                         self.listed_ledger.mark_pending(
-                            aid, h, s_cents, b_yuan, sell_res.message, steam_id=sid, app_id=item_app_id
+                            aid, h, s_cents, b_yuan, sell_res.message, submission=context, steam_id=sid, app_id=item_app_id
                         )
                     else:
                         self.listed_ledger.mark_listed(
-                            aid, h, s_cents, b_yuan, sell_res.message, steam_id=sid, app_id=item_app_id
+                            aid, h, s_cents, b_yuan, sell_res.message, submission=context, steam_id=sid, app_id=item_app_id
                         )
                 elif getattr(sell_res, "outcome_unknown", False):
                     unknown_count += 1
                     self.listed_ledger.mark_unverified(
                         aid, h, s_cents, b_yuan, sell_res.message, source="reprice_relist_unknown",
-                        steam_id=sid, app_id=item_app_id,
+                        submission=context, steam_id=sid, app_id=item_app_id,
                     )
                     relist_errors.append(str(sell_res.message or "重挂结果未知"))
                 else:

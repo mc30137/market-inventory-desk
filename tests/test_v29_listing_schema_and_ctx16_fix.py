@@ -87,6 +87,14 @@ def _rg_item(
 
 
 class TestQueryMyListingsSchemaAndPagination(unittest.TestCase):
+    def test_missing_fee_keeps_display_quote_out_of_execution_evidence(self):
+        rows = [_rg_item("L1", "A1", 730, "Test", 100, 0, 100),
+                _rg_item("L2", "A2", 730, "Test", 100, 15, 100)]
+        client = _FakeQueryClient([{"data": {"eResult": 1, "rgItems": rows, "cTotal": 2}}])
+        listings = client.fetch_my_active_listings(include_secondary_categories=False)
+        self.assertEqual([x.buyer_price_estimated for x in listings], [True, False])
+        self.assertGreater(listings[0].buyer_pays_cny, 0)
+
     def test_parses_rgitems_cs2_and_dota2_with_string_currency_2023(self) -> None:
         payload = {
             "data": {

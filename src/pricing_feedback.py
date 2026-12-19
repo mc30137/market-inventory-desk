@@ -9,6 +9,7 @@ import time
 from contextlib import closing, contextmanager
 
 from src import feedback_orders as orders
+from src.feedback_evidence import summarize_windows
 from src.pricing_replay import DAY, HORIZONS, compare_items, freeze_quote
 from src.pricing import PricingBaselineV34
 
@@ -23,7 +24,7 @@ CREATE TABLE points(owner BLOB,app INTEGER,item BLOB,ts INTEGER,seen INTEGER,cen
                     PRIMARY KEY(owner,app,item,ts));
 CREATE TABLE spans(owner BLOB,app INTEGER,item BLOB,ts INTEGER,start INTEGER,through INTEGER,
                    PRIMARY KEY(owner,app,item,ts));
-""" + orders.SCHEMA + "PRAGMA user_version=1;"
+""" + orders.SCHEMA + "PRAGMA user_version=2;"
 
 
 class PricingFeedback:
@@ -50,7 +51,7 @@ class PricingFeedback:
                 # A report may scan many items while a trade appends an observation.
                 db.execute("PRAGMA journal_mode=WAL")
                 db.executescript("BEGIN IMMEDIATE;" + _SCHEMA + "COMMIT;")
-            elif version != 1:
+            elif version not in (1, 2):
                 raise ValueError("incompatible feedback schema")
             db.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
             secret = db.execute("SELECT salt FROM installation").fetchone()[0]
@@ -94,6 +95,11 @@ class PricingFeedback:
             with self._session(sid) as (db, owner, account):
                 if not account or not account["enabled"]:
                     return 0
+                # Only an opted-in write can upgrade a v1 database. Existing rows stay NULL.
+                if db.execute("PRAGMA user_version").fetchone()[0] == 1:
+                    for column in orders.EVIDENCE_COLUMNS:
+                        db.execute("ALTER TABLE offers ADD COLUMN " + column)
+                    db.execute("PRAGMA user_version=2")
                 now = int(self.clock())
                 if now - account["pruned"] >= DAY:
                     self._purge(db, owner, now - RETENTION)
@@ -183,9 +189,10 @@ class PricingFeedback:
         with self._session(sid, readonly=True) as (db, owner, account):
             enabled = bool(account and account["enabled"])
             actual = orders.summarize(db, owner, now)
+            evidence = summarize_windows(db, owner, now, horizon)
             comparison = compare_items(self._item_groups(db, owner), now, horizon)
             has_data = bool(account and any(db.execute(
                 "SELECT 1 FROM " + table + " WHERE owner=? LIMIT 1", (owner,)).fetchone()
                 for table in ("quotes", "offers", "points", "spans")))
         return {"enabled": enabled, "has_data": has_data, "write_failed": sid in self._failed_accounts,
-                "actual": actual, "comparison": comparison}
+                "actual": actual, "evidence": evidence, "comparison": comparison}
