@@ -704,6 +704,7 @@
       <section>
         <div class="reviewRow">
           <h3>实际挂单与成交</h3>
+          <button type="button" id="reviewAuto">开启自动核对</button>
           <button type="button" id="reviewVerify" title="只读查询 Steam 最近最多 5 页成交历史">核对 Steam 成交历史</button>
         </div>
         <div class="reviewFigures">
@@ -715,6 +716,16 @@
         <p id="reviewOutcomes"></p>
         <p id="reviewEvidence"></p>
         <p id="reviewWindow"></p>
+        <p id="reviewAutoNote"></p>
+      </section>
+      <section>
+        <div class="reviewRow">
+          <h3>前瞻预测验证</h3>
+          <button type="button" id="reviewStopShadow">停止本窗口预测记录</button>
+        </div>
+        <p id="forwardStatus"></p>
+        <div id="forwardResults"></div>
+        <p>只在发单前记录模拟预测。按版本分开验证，到期后在同一批样本上比较误差。Brier 分数和校准误差 ECE 越低越好。</p>
       </section>
       <section aria-labelledby="reviewQualityTitle">
         <h3 id="reviewQualityTitle">校准样本质量</h3>
@@ -774,7 +785,7 @@
           <button type="button" id="reviewReload">刷新报告</button>
           <button type="button" id="reviewClear">清除本账号记录</button>
         </div>
-        <p>默认关闭。开启后按账号在本机记录匿名报价、行情和挂单结果，记录期间定期清理 90 天前的样本。暂停后保留已有记录。查看报告不联网，不会自动改价。</p>
+        <p>默认关闭。按账号在本机记录匿名报价、行情和挂单结果，定期清理 90 天前的样本。暂停保留已有记录，关闭自动核对并停用所有预测参数。查看报告不联网，不会自动改价。</p>
       </section>
     </div>
   </dialog>
@@ -1367,6 +1378,42 @@
       text("cohortStatus", report.unit.timed ? "去重仍不能保证样本相互独立。" : "暂无可比较的单件样本。");
     }
 
+    function renderForwardReview(data, el, text) {
+      const f = data.forward;
+      el("reviewAuto").hidden = !data.enabled;
+      text("reviewAuto", data.automatic ? "关闭自动核对" : "开启自动核对");
+      text("reviewAutoNote", data.automatic
+        ? "自动核对已开启。完整同步后如有失联记录，最多只读一页成交历史，间隔至少 5 分钟。"
+        : "自动核对已关闭。常规对账取得的成交凭据仍可用于已开启的复盘。");
+      el("reviewStopShadow").hidden = !f.active.length;
+      const kind = k => k === "batch" ? "整批" : "单件";
+      text("forwardStatus", f.active.length
+        ? "本窗口正在记录 " + f.active.map(kind).join("、") + " 预测，不参与定价。"
+        : "本窗口未启用预测。仅在离线评估通过并显式注册后开始记录。");
+      const box = el("forwardResults");
+      box.replaceChildren();
+      const reasons = {count:"样本量", classes:"正反样本", coverage:"结果覆盖率",
+        diversity:"品种或天数", concentration:"样本集中度", unknown:"未核实占比", write_failed:"写入异常"};
+      for (const r of f.reviews) {
+        const p = document.createElement("p");
+        const day = new Date(r.latest * 1000).toISOString().slice(0,10);
+        p.textContent = `${kind(r.kind)} · ${r.active ? "当前" : "历史"}版本（最近记录 ${day} UTC） · 共 ${r.issued}，未到期 ${r.waiting}，缺件或未在售 ${r.missing}，不匹配 ${r.mismatch}，去重排除 ${r.excluded}，未知 ${r.unknown}，可评分 ${r.stats.count}。`;
+        if (r.metrics) {
+          const scores = m => m.brier.toFixed(4) + " / " + m.ece.toFixed(4);
+          const m = r.metrics;
+          p.textContent += ` Brier / ECE：常数基线 ${scores(m.baseline)}，校准前 ${scores(m.raw)}，校准后 ${scores(m.calibrated)}。`;
+          p.textContent += ({lower:"两项误差均降低。", higher:"两项误差均升高。", mixed:"两项误差未同时降低。"})[r.verdict];
+          const percent = x => (100 * x).toFixed(1) + "%";
+          p.textContent += " 校准后分组（均值 / 实际成交率）：" + m.calibrated.bins.map(b =>
+            (20*b.bin) + "–" + (20*b.bin+20) + "% 档 " + b.count + " 条 " +
+            percent(b.predicted) + " / " + percent(b.observed)).join("，") + "。";
+        } else {
+          p.textContent += " 暂不评分，需检查 " + r.stats.gaps.map(k => reasons[k]).join("、") + "。";
+        }
+        box.appendChild(p);
+      }
+    }
+
     function initPricingReview() {
       const el = id => document.getElementById(id);
       const dialog = el("pricingReview");
@@ -1391,6 +1438,7 @@
         text("reviewWindow", a.total ? formatOfferWindow(data.evidence, amount) : "");
         renderSampleQuality(data.quality, text, pct);
         renderCohorts(data.diagnostics, text, pct, el("cohortVolume"));
+        renderForwardReview(data, el, text);
         text("reviewCoverage", c.samples
           ? `${c.samples} 次估值中，${c.eligible} 次可比较排队情景（${c.eligible_units} 件），覆盖率 ${pct(c.coverage_pct)}。`
           : c.horizon === "DEADLINE" ? "暂时没有设定有效截止日的估值。" : "暂无样本，等待开启记录后的真实库存估值。");
@@ -1443,6 +1491,11 @@
       el("reviewHorizon").addEventListener("change", () => load("report"));
       el("reviewReload").addEventListener("click", () => load("report"));
       el("reviewVerify").addEventListener("click", () => load("verify"));
+      el("reviewAuto").addEventListener("click", () => {
+        if (last?.automatic) load("auto_off");
+        else if (window.confirm("完整同步后如有失联记录，允许本账号自动只读查询一页 Steam 成交历史？每次至少间隔 5 分钟，不修改交易台账。")) load("auto_on");
+      });
+      el("reviewStopShadow").addEventListener("click", () => load("stop_shadow"));
       el("reviewToggle").addEventListener("click", () => load(last?.enabled ? "pause" : "enable"));
       el("reviewClear").addEventListener("click", () => {
         if (window.confirm("清除当前账号的全部本地复盘记录并停用记录？此操作无法撤销，交易台账会保留。")) load("clear");

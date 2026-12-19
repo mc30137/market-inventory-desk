@@ -27,7 +27,7 @@ def _signature(assets):
 
 def save_plan(db, owner, now, run, members):
     groups = defaultdict(list)
-    for app, name, aid in members:
+    for app, name, aid, *_ in members:
         if app not in (730, 570) or not name or not run:
             raise ValueError("invalid feedback plan")
         item = orders.token(owner, "item", name, app)

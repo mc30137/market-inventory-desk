@@ -9,6 +9,7 @@ import time
 from contextlib import closing, contextmanager
 
 from src import feedback_orders as orders
+from src import forward_review
 from src.feedback_cohorts import Cohorts
 from src.feedback_evidence import summarize_windows
 from src.feedback_quality import PLAN_SCHEMA, SampleQuality, save_plan
@@ -26,12 +27,17 @@ CREATE TABLE points(owner BLOB,app INTEGER,item BLOB,ts INTEGER,seen INTEGER,cen
                     PRIMARY KEY(owner,app,item,ts));
 CREATE TABLE spans(owner BLOB,app INTEGER,item BLOB,ts INTEGER,start INTEGER,through INTEGER,
                    PRIMARY KEY(owner,app,item,ts));
-""" + orders.SCHEMA + PLAN_SCHEMA + "PRAGMA user_version=4;"
+""" + orders.SCHEMA + PLAN_SCHEMA + ";".join(forward_review.TABLES) + ";PRAGMA user_version=5;"
 
 
 def _tables(db):
     base = ("offers", "quotes", "points", "spans")
-    return base + ("batch_plans",) if db.execute("PRAGMA user_version").fetchone()[0] >= 3 else base
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version >= 3:
+        base += ("batch_plans",)
+    if version >= 5:
+        base += ("shadow_models", "predictions")
+    return base
 
 
 class PricingFeedback:
@@ -58,7 +64,7 @@ class PricingFeedback:
                 # A report may scan many items while a trade appends an observation.
                 db.execute("PRAGMA journal_mode=WAL")
                 db.executescript("BEGIN IMMEDIATE;" + _SCHEMA + "COMMIT;")
-            elif version not in (1, 2, 3, 4):
+            elif version not in (1, 2, 3, 4, 5):
                 raise ValueError("incompatible feedback schema")
             db.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
             secret = db.execute("SELECT salt FROM installation").fetchone()[0]
@@ -76,12 +82,27 @@ class PricingFeedback:
                 db.execute("DELETE FROM " + table + " WHERE owner=? AND " + column + "<?",
                            (owner, before))
 
-    def configure(self, sid, action):
+    def configure(self, sid, action, horizon="T1"):
+        if action in ("auto_on", "auto_off", "stop_shadow"):
+            def change(db, owner, account, now):
+                if action == "stop_shadow":
+                    db.execute("DELETE FROM shadow_models WHERE owner=? AND horizon=?", (owner, horizon))
+                elif action == "auto_on":
+                    db.execute("INSERT OR IGNORE INTO automatic_checks VALUES(?)", (owner,))
+                else:
+                    db.execute("DELETE FROM automatic_checks WHERE owner=?", (owner,))
+                return True
+            if not self._write(sid, change):
+                raise ValueError("feedback not enabled")
+            return
         if action not in ("enable", "pause", "clear"):
             raise ValueError("invalid action")
         with self._session(sid, create=action == "enable") as (db, owner, account):
             if db is None:
                 return
+            if action in ("clear", "pause") and "predictions" in _tables(db):
+                db.execute("DELETE FROM automatic_checks WHERE owner=?", (owner,))
+                db.execute("DELETE FROM shadow_models WHERE owner=?", (owner,))
             if action == "clear":
                 db.execute("PRAGMA secure_delete=ON")
                 self._purge(db, owner)
@@ -114,7 +135,10 @@ class PricingFeedback:
                     for name in orders.TIMING_COLUMNS:
                         if name not in columns:
                             db.execute("ALTER TABLE offers ADD COLUMN " + name + " INTEGER")
-                    db.execute("PRAGMA user_version=4")
+                if version < 5:
+                    for statement in forward_review.TABLES:
+                        db.execute(statement)
+                    db.execute("PRAGMA user_version=5")
                 now = int(self.clock())
                 if now - account["pruned"] >= DAY:
                     self._purge(db, owner, now - RETENTION)
@@ -125,15 +149,30 @@ class PricingFeedback:
             return 0
 
     def observe_plan(self, sid, run, members):
-        self._write(sid, lambda db, owner, account, now: save_plan(db, owner, now, run, members))
+        def record(db, owner, account, now):
+            plan = list(members)
+            save_plan(db, owner, now, run, plan)
+            db.execute("SAVEPOINT predictions_only")
+            try:
+                forward_review.predict(db, owner, now, run, plan)
+            except Exception:
+                db.execute("ROLLBACK TO predictions_only")
+                self._failed_accounts.add(sid)
+            finally:
+                db.execute("RELEASE predictions_only")
+        self._write(sid, record)
 
     def observe_listing(self, entry, ttl=1800):
         def record(db, owner, account, now):
             orders.observe(db, owner, entry, account["since"], now, ttl)
         self._write(entry.get("steam_id"), record)
 
-    def observe_sales(self, sid, history):
-        return self._write(sid, lambda db, owner, account, now: orders.confirm(db, owner, history, now))
+    def observe_sales(self, sid, history, *, automatic=False):
+        def record(db, owner, account, now):
+            if automatic and not self._automatic(db, owner, account):
+                return 0
+            return orders.confirm(db, owner, history, now)
+        return self._write(sid, record)
 
     def observe_quote(self, sid, val, strategy, floor_cny=0):
         def record(db, owner, account, now):
@@ -182,10 +221,20 @@ class PricingFeedback:
                        (*key, now, min(buckets), max(buckets)))
         self._write(sid, record)
 
-    def oldest_open(self, sid):
+    @staticmethod
+    def _automatic(db, owner, account):
+        return bool(account and account["enabled"] and "predictions" in _tables(db)
+                    and db.execute("SELECT 1 FROM automatic_checks WHERE owner=?", (owner,)).fetchone())
+
+    def oldest_open(self, sid, *, automatic=False):
         with self._session(sid, readonly=True) as (db, owner, account):
             if not account or not account["enabled"]:
                 return None
+            if automatic:
+                if not self._automatic(db, owner, account):
+                    return None
+                return db.execute("SELECT MIN(first_seen) FROM offers WHERE owner=? AND state='unknown'",
+                                  (owner,)).fetchone()[0]
             return db.execute("SELECT MIN(first_seen) FROM offers WHERE owner=? AND state!='cancelled' "
                               "AND (state!='sold' OR net IS NULL)", (owner,)).fetchone()[0]
 
@@ -212,20 +261,32 @@ class PricingFeedback:
             plans = db.execute(query, (owner,) + (span or ()))
         return evidence, quality.finish(plans, failed), cohorts
 
-    def calibrate(self, sid, horizon, cuts):
+    def calibrate(self, sid, horizon, cuts, *, register=False):
         """Explicit offline evaluation only. No UI poll or trade calls this method."""
         from src.offline_calibration import CHECKS, evaluate, validate_cuts
         if horizon not in HORIZONS:
             raise ValueError("invalid horizon")
         now = int(self.clock())
         validate_cuts(cuts, now)
-        with self._session(sid, readonly=True) as (db, owner, _):
+        with self._session(sid, readonly=True) as (db, owner, account):
+            if register and not (account and account["enabled"]):
+                raise ValueError("enable feedback before registration")
             _, quality, cohorts = self._audit(db, owner, now, horizon, sid in self._failed_accounts,
                                               (cuts[0], cuts[-1]))
+        approved = {} if register else None
+        evaluations = {kind: evaluate(rows, cuts, kind, quality[kind + "_pass"], approved)
+                       for kind, rows in cohorts.samples.items()}
+        registered = []
+        if approved:
+            def save(db, active, current, stamp):
+                if active != owner or current["since"] != account["since"] or stamp < now:
+                    return None
+                return forward_review.register(db, active, stamp, horizon, cuts, approved)
+            registered = self._write(sid, save)
+            if not registered:
+                raise ValueError("registration failed")
         return dict(horizon=horizon, cuts_utc=list(cuts), checks=CHECKS.copy(), quality=quality,
-                    diagnostics=cohorts.diagnostics(),
-                    evaluations={kind: evaluate(rows, cuts, kind, quality[kind + "_pass"])
-                                 for kind, rows in cohorts.samples.items()})
+                    diagnostics=cohorts.diagnostics(), evaluations=evaluations, registered=registered)
 
     def report(self, sid, horizon="T1"):
         if horizon not in HORIZONS:
@@ -236,10 +297,14 @@ class PricingFeedback:
             actual = orders.summarize(db, owner, now)
             evidence, assessment, cohorts = self._audit(db, owner, now, horizon, sid in self._failed_accounts)
             tables = _tables(db) if db is not None else ()
+            automatic = self._automatic(db, owner, account)
+            forward = (forward_review.report(db, owner, horizon, now, sid in self._failed_accounts)
+                       if "predictions" in tables else dict(active=[], reviews=[]))
             comparison = compare_items(self._item_groups(db, owner), now, horizon)
             has_data = bool(account and any(db.execute(
                 "SELECT 1 FROM " + table + " WHERE owner=? LIMIT 1", (owner,)).fetchone()
                 for table in tables))
         return {"enabled": enabled, "has_data": has_data, "write_failed": sid in self._failed_accounts,
                 "actual": actual, "evidence": evidence, "quality": assessment,
-                "diagnostics": cohorts.diagnostics(), "comparison": comparison}
+                "diagnostics": cohorts.diagnostics(), "comparison": comparison,
+                "automatic": automatic, "forward": forward}

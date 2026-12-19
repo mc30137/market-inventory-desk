@@ -200,7 +200,7 @@ class StoreTests(unittest.TestCase):
         meta = dict(appid=730, listing_id="private-lid", time_event_sec=CUTS[0]+1)
         self.store.observe_sales(self.sid, dict(ok=True, meta_by_lid={"private-lid": meta}))
         with self.store._session(self.sid, readonly=True) as (db, _, _):
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
             self.assertIsNone(db.execute("SELECT sold_seen FROM offers").fetchone()[0])
 
     def test_cli_no_database_is_read_only(self):

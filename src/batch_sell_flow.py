@@ -356,7 +356,9 @@ class BatchSellCoordinator:
             run_steam_id = str(getattr(self.ledger, "active_steam_id", "") or "").strip()
         run = new_run()
         record_plan(self.ledger, run_steam_id, run,
-                    ((v.group.app_id, v.group.market_hash_name, aid) for v, _, aid in plan))
+                    ((v.group.app_id, v.group.market_hash_name, aid,
+                      submission(run, strategy, v, getattr(self.config, "target_sell_by_date", "")),
+                      batch.buyer_pays_cny) for v, batch, aid in plan))
         for valuation, batch, asset_id in plan:
             if self._abort_event.is_set():
                 break

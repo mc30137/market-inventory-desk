@@ -3290,16 +3290,28 @@ class AppleDesktopBackend:
             self._listing_request_lock.release()
 
     def _maybe_auto_verify_unverified_after_listing_sync(
-        self, *, live_fetched: bool, rate_limited: bool, live_error: str, unverified_total: int
+        self, *, live_fetched: bool, rate_limited: bool, live_error: str, unverified_total: int,
+        account=None,
     ) -> Dict[str, int]:
         empty = {"resolved_sold": 0, "returned_to_inventory": 0}
-        if (unverified_total <= 0 or not live_fetched or rate_limited or live_error
+        if (not live_fetched or rate_limited or live_error
                 or not self.config.steam_login_secure or not self.config.session_id):
+            return empty
+        if unverified_total <= 0:
+            # A vanished listing can be closed in the ledger but unknown in the review.
+            if account and account == self._current_account_guard() and self.config.currency == 23:
+                token = _auto_history_gets_left.set(1)
+                try:
+                    self._verify_feedback_sales(account, automatic=True)
+                except Exception:
+                    pass  # A feedback lookup cannot invalidate a successful listing sync.
+                finally:
+                    _auto_history_gets_left.reset(token)
             return empty
         if not self._history_verify_lock.acquire(blocking=False):
             return empty
         try:
-            if time.time() - self._last_auto_history_verify_at < self.AUTO_HISTORY_VERIFY_COOLDOWN_SEC:
+            if time.time() - max(self._last_auto_history_verify_at, self._last_feedback_verify_at) < self.AUTO_HISTORY_VERIFY_COOLDOWN_SEC:
                 return empty
             query_open = getattr(self.client, "_sale_history_channel_open", None)
             ssr_open = getattr(self.client, "_sale_history_ssr_channel_open", None)
@@ -3586,6 +3598,7 @@ class AppleDesktopBackend:
             live_fetched=live_fetched and fetch_complete and not had_listing_error,
             rate_limited=rate_limited or listing_hit_429, live_error=live_error,
             unverified_total=counts[ListedAssetLedger.STATUS_UNVERIFIED],
+            account=(my_acct_gen, my_sid) if live_fetched else None,
         )
         auto_sold = auto["resolved_sold"]
         auto_ret = auto["returned_to_inventory"]
@@ -3722,7 +3735,8 @@ class AppleDesktopBackend:
         changed = {"ok": False, "message": "账号已切换，请重新打开定价复盘"}
         if not sid or self.config.currency != 23:
             return {"ok": False, "message": "请先连接人民币 Steam 账号"}
-        if horizon not in HORIZONS or action not in ("enable", "pause", "clear", "report", "verify"):
+        if horizon not in HORIZONS or action not in (
+                "enable", "pause", "clear", "report", "verify", "auto_on", "auto_off", "stop_shadow"):
             return {"ok": False, "message": "复盘参数无效"}
         if action != "report" and (type(body.get("generation")) is not int
                                    or body["generation"] != generation):
@@ -3735,7 +3749,7 @@ class AppleDesktopBackend:
                 with self._valuations_lock:
                     if self._current_account_guard() != account:
                         return changed
-                    self.pricing_feedback.configure(sid, action)
+                    self.pricing_feedback.configure(sid, action, horizon)
             report = self.pricing_feedback.report(sid, horizon)
         except Exception:
             return {"ok": False, "message": "无法访问本地复盘记录，请检查文件权限或稍后重试"}
@@ -3747,10 +3761,10 @@ class AppleDesktopBackend:
         cookie = urllib.parse.unquote(self.config.steam_login_secure or "")
         return bool(sid and self.config.session_id and cookie.startswith(sid + "||"))
 
-    def _verify_feedback_sales(self, account) -> str:
+    def _verify_feedback_sales(self, account, *, automatic=False) -> str:
         """Explicit read-only action for feedback, including vanished non-pending listings."""
         sid = account[1]
-        first = self.pricing_feedback.oldest_open(sid)
+        first = self.pricing_feedback.oldest_open(sid, automatic=automatic)
         if first is None:
             return "当前没有需要核对的复盘记录"
         if not self._feedback_session_matches(sid):
@@ -3767,15 +3781,16 @@ class AppleDesktopBackend:
             self._last_feedback_verify_at = time.time()
             try:
                 history = self.client.fetch_market_sale_history(
-                    max_pages=5, min_event_ts=max(0, first - 86400), fast_mode=True)
+                    max_pages=1 if automatic else 5, min_event_ts=max(0, first - 86400), fast_mode=True)
             except Exception:
                 return "读取 Steam 成交历史失败，保留原记录"
             if history.get("ok") is not True or history.get("rate_limited") or history.get("rateLimited"):
                 return "成交历史不可用或已限流，保留原记录"
             with self._valuations_lock:
-                if self._current_account_guard() != account or not self._feedback_session_matches(sid):
+                if (self._current_account_guard() != account or not self._feedback_session_matches(sid)
+                        or self.config.currency != 23):
                     return "账号已切换"
-                count = self.pricing_feedback.observe_sales(sid, history)
+                count = self.pricing_feedback.observe_sales(sid, history, automatic=automatic)
             suffix = ("，仅核对已返回的部分历史" if history.get("partial_rate_limited")
                       or history.get("complete") is False else "")
             return f"本次新增确认成交 {count} 件{suffix}"

@@ -105,7 +105,7 @@ def _metrics(pairs):
                 ece=round(error / len(pairs), 6), bins=reliability)
 
 
-def evaluate(rows, cuts, kind, passed):
+def evaluate(rows, cuts, kind, passed, approved=None):
     in_scope = [r for r in rows if r.quote is None or cuts[0] <= r.quote < cuts[-1]]
     selected, removed = thin(in_scope)
     folds, raw, exclusions = _split(selected, cuts)
@@ -146,15 +146,19 @@ def evaluate(rows, cuts, kind, passed):
         calibrated.append((mapping[int(score * 5)], s.outcome))
     result["metrics"] = dict(constant=_metrics([(prior, s.outcome) for s in holdout]),
                              raw=_metrics(raw_pairs), calibrated=_metrics(calibrated))
+    if approved is not None:
+        approved[kind] = model
     return result
 
 
 def main():
     from src.pricing_feedback import PricingFeedback
-    parser = argparse.ArgumentParser(description="只读本地复盘，时间边界均为 UTC 日期，右端不含。")
+    parser = argparse.ArgumentParser(description="默认只读本地复盘，时间边界均为 UTC 日期，右端不含。")
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--horizon", choices=HORIZONS, required=True)
     parser.add_argument("--cuts", nargs=4, required=True, metavar="YYYY-MM-DD")
+    parser.add_argument("--register-shadow", action="store_true",
+                        help="仅在已开启复盘且通过校准门槛时，保存本账号后续模拟预测所用参数")
     args = parser.parse_args()
     try:
         cuts = tuple(int(dt.datetime.strptime(v, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc).timestamp())
@@ -164,7 +168,8 @@ def main():
         if not sid or sid == "0" or str(config.get("currency", 23)) != "23":
             raise ValueError("missing CNY account")
         ledger = args.config.parent / (config.get("listed_assets_file") or "listed_assets.json")
-        result = PricingFeedback(ledger).calibrate(sid, args.horizon, cuts)
+        result = PricingFeedback(ledger).calibrate(sid, args.horizon, cuts,
+                                                  register=args.register_shadow)
     except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError, sqlite3.Error):
         parser.error("请检查本地人民币账号配置、复盘库及四个已到达的递增日期。")
     json.dump(result, sys.stdout, ensure_ascii=True, indent=2, allow_nan=False)
