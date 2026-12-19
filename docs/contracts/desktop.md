@@ -18,6 +18,10 @@
 - `launch_apple_webview_window` 在 `proc.wait()` 后必须进入 `wait_for_window_lifecycle()` 看门狗循环，防止 `msedge.exe` 启动器秒退误杀本地 HTTP 服务。
 - 运行时严禁注入演示库存（`AppleDesktopBackend` 默认 `valuations=[]`, `data_source="empty"`）；`build_demo_valuations()` 仅用于 `--headless-self-test` 和单测。
 
+### 定价复盘
+
+「刷新」旁的 `btnPricingReview` 打开原生对话框。所有动作经 `postJson` 调用 `POST /api/pricing_feedback`，复用 Host 和 CSRF 校验，响应只含汇总与账号切换序号。开启、暂停、清除、核对历史均校验序号，清除须经界面二次确认。打开和刷新报告只读本地数据，严禁在状态轮询里采样。手动核对仅读取成交历史，遵守限流，不改交易台账。
+
 ## 第 12 条　开始屏幕固定零副作用
 
 `src/start_menu.py`
