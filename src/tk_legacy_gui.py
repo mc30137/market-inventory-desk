@@ -20,7 +20,7 @@ try:
 except Exception:
     TK_AVAILABLE = False
 
-from src.models import THEME, AppConfig, InventoryGroup, ItemValuation, OrderTier, PyramidBatch, SteamFeeCalculator
+from src.models import THEME, AppConfig, InventoryGroup, ItemValuation, OrderTier, SteamFeeCalculator
 from src.pricing import SmartPricingEngine
 from src.steam_client import SteamClient
 from src.storage import PersistenceManager
@@ -33,8 +33,6 @@ class SteamAutoListerApp:
         self.engine = SmartPricingEngine(config)
         self.valuations: List[ItemValuation] = []
         self.selected_idx: int = 0
-        self.is_selling: bool = False
-        self.stop_requested: bool = False
         self.ui_queue: queue.Queue = queue.Queue()
 
         self.root.title("Steam 倒余额智能定价与批量上架助手 v1.0")
@@ -379,15 +377,9 @@ class SteamAutoListerApp:
         )
         self.lbl_status.pack(side=tk.LEFT)
 
-        self.btn_stop = self._make_button(
-            bot_row, "⏹ 停止队列", self._request_stop_selling, THEME["red_bg"]
-        )
-        self.btn_stop.pack(side=tk.RIGHT, padx=(6, 0))
-        self.btn_stop.configure(state=tk.DISABLED)
-
         self.btn_execute = self._make_button(
             bot_row,
-            "🚀 按当前策略一键批量上架 (防429安全队列)",
+            "批量上架请使用默认桌面界面",
             self._start_batch_selling,
             THEME["green"],
             fg="#062E22",
@@ -976,8 +968,6 @@ class SteamAutoListerApp:
         if not self.config.steam_id and not self.config.steam_login_secure:
             self._open_settings_dialog()
             return
-        if self.is_selling:
-            return
 
         self.lbl_status.configure(text="正在后台拉取 Steam 库存并按品种合并查询 30 天量价走势...")
         self.progress_var.set(5.0)
@@ -1034,84 +1024,11 @@ class SteamAutoListerApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _start_batch_selling(self) -> None:
-        if self.is_selling:
-            return
-        strat = self.config.strategy
-        pyr = self.config.enable_pyramid
-
-        tasks: List[Tuple[InventoryGroup, PyramidBatch, str]] = []
-        total_expected_net = 0.0
-        for v in self.valuations:
-            if v.group.excluded_self_use or v.halted_by_circuit_breaker:
-                continue
-            for b in v.get_active_batches(strat, pyr):
-                for aid in b.asset_ids:
-                    tasks.append((v.group, b, aid))
-                    total_expected_net += b.seller_receives_cny
-
-        if not tasks:
-            messagebox.showinfo(
-                "无待上架饰品",
-                "当前没有勾选【参与出售】的饰品（或全部处于防卖飞锁仓状态）。",
-                parent=self.root,
-            )
-            return
-
-        if not self.config.session_id or not self.config.steam_login_secure:
-            messagebox.showwarning(
-                "当前未配置账号",
-                f"已为你生成 {len(tasks)} 件饰品的 {strat} 阶梯上架队列（预计税后到手净余额 ¥{total_expected_net:.2f}）。\n\n"
-                "若要真正向 Steam 发送上架请求，请先点击右上角【⚙ 账号与接口设置】填入浏览器 Cookie。",
-                parent=self.root,
-            )
-            return
-
-        confirm = messagebox.askyesno(
-            "确认批量上架",
-            f"即将按【{strat} 策略】推送上架 {len(tasks)} 件饰品（已自动跳过你标记为自用保留的饰品）：\n\n"
-            f"• 预计税后到手总净余额：¥{total_expected_net:,.2f}\n"
-            f"• 队列防 429 间隔：{self.config.delay_min_sec}~{self.config.delay_max_sec} 秒/件\n\n"
-            "是否立即开始推送？",
+        messagebox.showinfo(
+            "请使用默认桌面界面",
+            "旧版界面仅支持查看库存和估价。请用默认桌面界面预览并确认批量上架。",
             parent=self.root,
         )
-        if not confirm:
-            return
-
-        self.is_selling = True
-        self.stop_requested = False
-        self.btn_execute.configure(state=tk.DISABLED)
-        self.btn_stop.configure(state=tk.NORMAL)
-
-        def sell_worker() -> None:
-            ok_cnt = 0
-            fail_cnt = 0
-            tot = len(tasks)
-            for idx, (grp, batch, aid) in enumerate(tasks, start=1):
-                if self.stop_requested:
-                    self.ui_queue.put(("status", f"已手动中止队列（已完成 {ok_cnt}/{tot} 件）"))
-                    break
-                ok, msg = self.client.sell_item(aid, batch.seller_receives_cents)
-                if ok:
-                    ok_cnt += 1
-                else:
-                    fail_cnt += 1
-                pct = (idx / tot) * 100.0
-                self.ui_queue.put(
-                    (
-                        "progress",
-                        (
-                            pct,
-                            f"[{idx}/{tot}] {grp.market_name_cn} -> 买家价 ¥{batch.buyer_pays_cny:.2f} "
-                            f"(实收 ¥{batch.seller_receives_cny:.2f}) [{'成功' if ok else '失败'}: {msg}]",
-                        ),
-                    )
-                )
-            self.ui_queue.put(("sell_done", (ok_cnt, fail_cnt)))
-
-        threading.Thread(target=sell_worker, daemon=True).start()
-
-    def _request_stop_selling(self) -> None:
-        self.stop_requested = True
 
     def _poll_ui_queue(self) -> None:
         try:
@@ -1131,21 +1048,7 @@ class SteamAutoListerApp:
                     )
                     self._refresh_all_views()
                     self.lbl_status.configure(text="真实库存与 30 天量价数据加载完毕！")
-                elif kind == "sell_done":
-                    ok_cnt, fail_cnt = payload
-                    self.is_selling = False
-                    self.btn_execute.configure(state=tk.NORMAL)
-                    self.btn_stop.configure(state=tk.DISABLED)
-                    messagebox.showinfo(
-                        "批量上架推送完成",
-                        f"成功推送：{ok_cnt} 件 | 失败：{fail_cnt} 件\n\n"
-                        "👉 请打开手机【官方 Steam App -> 确认页】，勾选顶部全选框，点击【一键确认】完成最终上架！",
-                        parent=self.root,
-                    )
                 elif kind == "error":
-                    self.is_selling = False
-                    self.btn_execute.configure(state=tk.NORMAL)
-                    self.btn_stop.configure(state=tk.DISABLED)
                     messagebox.showerror("操作异常", str(payload), parent=self.root)
         except queue.Empty:
             pass

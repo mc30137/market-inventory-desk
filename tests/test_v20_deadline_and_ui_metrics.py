@@ -87,8 +87,8 @@ class TestV20DeadlineAndPatrol(unittest.TestCase):
     def test_run_deadline_and_pump_patrol_cancels_and_relists_at_lower_price(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = AppConfig(
-                steam_id="76561199001766871",
-                steam_login_secure="76561199001766871%7C%7Cabc",
+                steam_id="76561202255232512",
+                steam_login_secure="76561202255232512%7C%7Cabc",
                 session_id="a1b2c3d4e5f60718293a4b5c",
                 target_sell_by_date="2026-12-04",
                 config_file=os.path.join(tmp, "config.json"),
@@ -98,6 +98,7 @@ class TestV20DeadlineAndPatrol(unittest.TestCase):
                 inventory_cache_file=os.path.join(tmp, "inventory_cache.json"),
             )
             backend = AppleDesktopBackend(cfg)
+            backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
             g = InventoryGroup(
                 market_hash_name="Kilowatt Case",
                 market_name_cn="千瓦武器箱",

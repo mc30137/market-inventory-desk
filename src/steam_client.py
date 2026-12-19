@@ -200,6 +200,7 @@ class SteamClient(ListingPatrolMixin):
     def __init__(self, config: AppConfig):
         self.config = config
         self._system_read_until = 0.0
+        self._wallet_currency_proof = None
         self._last_req_ts: float = 0.0
         self._throttle_lock = threading.Lock()
         self._next_steam_slot: float = 0.0
@@ -1226,6 +1227,28 @@ class SteamClient(ListingPatrolMixin):
             return payload["data"]
         return payload if isinstance(payload, dict) else {}
 
+    def wallet_session_key(self) -> Tuple[str, str, str]:
+        return self.config.steam_id, self.config.steam_login_secure, self.config.session_id
+
+    def remember_wallet_currency(self, session_key: Tuple[str, str, str], raw: Any) -> None:
+        if session_key != self.wallet_session_key() or not all(session_key):
+            return
+        currency = int(raw) if (type(raw) is int or (
+            isinstance(raw, str) and raw.isascii() and raw.isdecimal() and len(raw) <= 3
+        )) else None
+        self._wallet_currency_proof = (session_key, currency)
+
+    def clear_wallet_currency(self) -> None:
+        self._wallet_currency_proof = None
+
+    def wallet_trade_error(self) -> Optional[str]:
+        proof = self._wallet_currency_proof
+        if proof is None or proof[0] != self.wallet_session_key() or proof[1] is None:
+            return "无法确认 Steam 钱包币种，已停用上架、改价和撤单；请检查连接后重试"
+        if proof[1] != 23:
+            return "本工具只支持人民币 Steam 钱包；请在 Steam 手动管理挂单"
+        return None
+
     def fetch_wallet_fee_info(self) -> Optional[Dict[str, Any]]:
         """Retrieve wallet info. The backend applies fees after checking account identity."""
         if not getattr(self.config, "steam_login_secure", ""):
@@ -1874,6 +1897,11 @@ class SteamClient(ListingPatrolMixin):
         if not ok:
             result.session_expired = True
             result.message = msg
+            return result
+
+        currency_error = self.wallet_trade_error()
+        if currency_error:
+            result.message = currency_error
             return result
 
         url = "https://steamcommunity.com/market/sellitem/"

@@ -94,6 +94,7 @@ class TestBatchRelistPreviewAndExecution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = _make_cfg(td, min_acceptable=95.0)
             be = AppleDesktopBackend(cfg)
+            be.client.wallet_trade_error = lambda: None  # synthetic CNY session
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
 
             # 1) Overpriced (not stale): listed 120, ask1=100, age=1 day
@@ -175,6 +176,7 @@ class TestBatchRelistPreviewAndExecution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = _make_cfg(td)
             be = AppleDesktopBackend(cfg)
+            be.client.wallet_trade_error = lambda: None  # synthetic CNY session
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             h1 = "AK-47 | Redline"
             h2 = "AWP | Asiimov"
@@ -263,6 +265,7 @@ class TestBatchRelistPreviewAndExecution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = _make_cfg(td)
             be = AppleDesktopBackend(cfg)
+            be.client.wallet_trade_error = lambda: None  # synthetic CNY session
             be.pricing_feedback.configure(cfg.steam_id, "enable")
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             h_ok = "AK-47 | Redline"
@@ -356,6 +359,7 @@ class TestBatchRelistSafetyAndHttp(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = _make_cfg(td, steam_id="76561198000000001")
             be = AppleDesktopBackend(cfg)
+            be.client.wallet_trade_error = lambda: None  # synthetic CNY session
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             h_dota = "Twilight Schism"
             be.active_market_listings = [
@@ -410,9 +414,13 @@ class TestBatchRelistSafetyAndHttp(unittest.TestCase):
             with be.batch_coordinator._lock:
                 be.batch_coordinator._snapshot["running"] = False
 
+            g = InventoryGroup(h_dota, "暮光裂隙", 570, 2, True, "饰品", ["fresh_dota"])
+            be.valuations = [be.engine.evaluate_item(g, [OrderTier(30, 5, 5)], 29, [])]
+            sell_preview = be.preview_batch_sell()
+            self.assertTrue(sell_preview["ok"])
             with be.batch_relist_coordinator._lock:
                 be.batch_relist_coordinator._snapshot["running"] = True
-            res_mutex2 = be.start_batch_sell({"async_mode": False})
+            res_mutex2 = be.start_batch_sell(sell_preview)
             self.assertFalse(res_mutex2["ok"])
             self.assertIn("批量重挂", res_mutex2["message"])
             with be.batch_relist_coordinator._lock:
@@ -422,6 +430,7 @@ class TestBatchRelistSafetyAndHttp(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = _make_cfg(td)
             be = AppleDesktopBackend(cfg)
+            be.client.wallet_trade_error = lambda: None  # synthetic CNY session
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             h = "AK-47 | Redline"
             be.active_market_listings = [
@@ -602,6 +611,7 @@ class TestCodexV32AuditRegressions(unittest.TestCase):
             cfg = _make_cfg(td, min_acceptable=95.0)
             cfg.price_cache_ttl_sec = 60
             be = AppleDesktopBackend(cfg)
+            be.client.wallet_trade_error = lambda: None  # synthetic CNY session
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             h1 = "AK-47 | StaleOK"
             h2 = "AK-47 | StaleFail"
@@ -659,6 +669,7 @@ class TestCodexV32AuditRegressions(unittest.TestCase):
             new_sid = "76561198000000002"
             cfg = _make_cfg(td, steam_id=old_sid)
             be = AppleDesktopBackend(cfg)
+            be.client.wallet_trade_error = lambda: None  # synthetic CNY session
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             h = "AK-47 | Redline"
             be.active_market_listings = [
@@ -718,6 +729,7 @@ class TestCodexV32AuditRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = _make_cfg(td)
             be = AppleDesktopBackend(cfg)
+            be.client.wallet_trade_error = lambda: None  # synthetic CNY session
             be.inventory_sync.start = MagicMock(return_value=None)
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             h = "AK-47 | Redline"
@@ -746,7 +758,7 @@ class TestCodexV32AuditRegressions(unittest.TestCase):
 
             def run_sell():
                 barrier.wait(timeout=3)
-                out["sell"] = be.start_batch_sell({"async_mode": True})
+                out["sell"] = be.start_batch_sell(dict(be.preview_batch_sell(), async_mode=True))
 
             def run_relist():
                 barrier.wait(timeout=3)
@@ -771,6 +783,7 @@ class TestCodexV32AuditRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = _make_cfg(td)
             be = AppleDesktopBackend(cfg)
+            be.client.wallet_trade_error = lambda: None  # synthetic CNY session
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             h = "AK-47 | Redline"
             be.active_market_listings = [
@@ -793,6 +806,7 @@ class TestCodexV32AuditRegressions(unittest.TestCase):
 
             # Unexpected worker exception still sets running=False, currentPhase="done"
             be2 = AppleDesktopBackend(_make_cfg(td))
+            be2.client.wallet_trade_error = lambda: None  # synthetic CNY session
             be2.active_market_listings = [
                 ActiveListing("6403", "a3", h, 130.0, listed_at=now_utc - timedelta(days=1), status="listed"),
             ]
@@ -808,6 +822,7 @@ class TestCodexV32AuditRegressions(unittest.TestCase):
 
             # Account guard raising inside finally stage must STILL publish running=False & done
             be3 = AppleDesktopBackend(_make_cfg(td))
+            be3.client.wallet_trade_error = lambda: None  # synthetic CNY session
             be3.active_market_listings = [
                 ActiveListing("6404", "a4", h, 130.0, listed_at=now_utc - timedelta(days=1), status="listed"),
             ]

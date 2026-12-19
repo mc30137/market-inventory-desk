@@ -44,9 +44,9 @@ from src.steam_client import SteamClient  # noqa: E402
 
 def _temp_config(tmp: str, **overrides) -> AppConfig:
     cfg = AppConfig(
-        steam_id="76561199001766871",
+        steam_id="76561202255232512",
         session_id="0123456789abcdef01234567",
-        steam_login_secure="76561199001766871||fake.jwt.sig",
+        steam_login_secure="76561202255232512||fake.jwt.sig",
         config_file=os.path.join(tmp, "config.json"),
         exclusion_file=os.path.join(tmp, "excluded_items.json"),
         cache_file=os.path.join(tmp, "item_nameid_cache.json"),
@@ -66,9 +66,9 @@ def _empty_diff(**overrides):
         "removedCount": 0,
         "reusedHashCount": 0,
         "totalHashCount": 0,
-        "newHashNames": [],
-        "staleCurrencyHashNames": [],
-        "stalePriceHashNames": [],
+        "newItemKeys": [],
+        "staleCurrencyItemKeys": [],
+        "stalePriceItemKeys": [],
         "unfrozenCount": 0,
     }
     diff.update(overrides)
@@ -468,7 +468,7 @@ class TestWave3MultiGameBreakerAndBuff(unittest.TestCase):
                 ), mock.patch.object(
                     backend.snapshot_cache,
                     "compute_diff",
-                    return_value=_empty_diff(addedCount=1, newHashNames=["CS2 Fresh"]),
+                    return_value=_empty_diff(addedCount=1, newItemKeys=[(730, "CS2 Fresh")]),
                 ), mock.patch.object(
                     backend.client, "fetch_history", return_value=hist
                 ), mock.patch.object(
@@ -711,7 +711,7 @@ class TestWave3MultiGameBreakerAndBuff(unittest.TestCase):
                 ), mock.patch.object(
                     backend.snapshot_cache,
                     "compute_diff",
-                    return_value=_empty_diff(addedCount=1, newHashNames=["Case H"]),
+                    return_value=_empty_diff(addedCount=1, newItemKeys=[(730, "Case H")]),
                 ), mock.patch.object(
                     backend.client, "fetch_history", return_value=[]
                 ), mock.patch.object(

@@ -146,7 +146,7 @@ class Wave2Safety(TradingFixture):
         preview["expectedPrices"]["123"] = 0  # caller cannot change the saved price
         self.assertFalse(self.be.start_batch_relist(dict(payload, planId="unknown"))["ok"])
         self.assertFalse(self.be.start_batch_relist(dict(mode="stale", planId=token))["ok"])
-        with patch("src.batch_relist_flow.time.time", return_value=time.time() + 301):
+        with patch("src.trade_preview.time.monotonic", return_value=time.monotonic() + 301):
             self.assertFalse(self.be.start_batch_relist(dict(payload, planId=token))["ok"])
         self.val.metrics.ask1_cny = 9
         result = self.be.start_batch_relist(dict(payload, planId=token))
@@ -207,13 +207,13 @@ class Wave2Safety(TradingFixture):
         self.assertFalse(coord.build_plan([val], "T1", True)[0])
         self.assertFalse(coord.build_plan([val], "T1", True, stale_fallback_ids={"a"})[0])
         self.assertIn("兜底", self.be._preflight_batch_sell_item(val, None, "a", "T1"))
-        self.assertEqual(self.be.start_batch_sell({})["summary"]["total"], 0)
+        self.assertFalse(self.be.preview_batch_sell()["ok"])
         self.client.sell_item_structured.assert_not_called()
 
     def test_snapshot_roundtrip_does_not_renew_unknown_cached_timestamp(self):
         cache = self.be.snapshot_cache
         cache.upsert_valuation(self.val)
-        cache.valuations[self.NAME]["cached_at"] = 0
+        cache.valuations[730, self.NAME]["cached_at"] = 0
         val = cache.snapshot_valuations()[0]
         self.assertTrue(val.restored_from_cache)
         cache.upsert_valuation(val)
@@ -233,8 +233,9 @@ class Wave2Safety(TradingFixture):
     def test_wallet_switch_or_cookie_rotation_does_not_apply_old_fees(self):
         def query(*args, **kwargs):
             self.switch_account()
-            return {"wallet_info": {"wallet_fee_minimum": 19}}
+            return {"wallet_info": {"wallet_fee_minimum": 19, "wallet_currency": 23}}
 
+        self.client.wallet_trade_error = type(self.client).wallet_trade_error.__get__(self.client)
         self.client._query_action = query
         AppleDesktopBackend._ensure_wallet_fee_synced(self.be)
         self.assertFalse(self.be._wallet_fee_synced)
@@ -242,13 +243,13 @@ class Wave2Safety(TradingFixture):
 
         def rotate(*args, **kwargs):
             self.cfg.steam_login_secure += "new"
-            return {"wallet_info": {"wallet_fee_minimum": 19}}
+            return {"wallet_info": {"wallet_fee_minimum": 19, "wallet_currency": 23}}
 
         self.client._query_action = rotate
         AppleDesktopBackend._ensure_wallet_fee_synced(self.be)
         self.assertFalse(self.be._wallet_fee_synced)
         self.assertEqual(SteamFeeCalculator.get_fee_config()["feeMinCents"], 7)
-        self.client._query_action = Mock(return_value={"wallet_info": {"wallet_fee_minimum": 19}})
+        self.client._query_action = Mock(return_value={"wallet_info": {"wallet_fee_minimum": 19, "wallet_currency": 23}})
         AppleDesktopBackend._ensure_wallet_fee_synced(self.be)
         self.assertEqual(SteamFeeCalculator.get_fee_config()["feeMinCents"], 19)
 

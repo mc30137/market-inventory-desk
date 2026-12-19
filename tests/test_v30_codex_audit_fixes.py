@@ -79,6 +79,7 @@ class TestCodexP0Findings(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _make_cfg(tmp, "76561198000000001")
             backend = apple_server.AppleDesktopBackend(cfg)
+            backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
             grp_a = InventoryGroup(
                 market_hash_name="AK-47 | Redline",
                 market_name_cn="AK-47 | 红线",
@@ -121,7 +122,7 @@ class TestCodexP0Findings(unittest.TestCase):
 
             with mock.patch.object(backend.client, "sell_item_structured", side_effect=fake_sell), \
                  mock.patch.object(backend.client, "validate_session_credentials", return_value=(True, "")):
-                res = backend.batch_coordinator.start([val], "T1", True, async_mode=False)
+                res = backend.start_batch_sell(backend.preview_batch_sell())
             self.assertEqual(sent_assets, ["aid_a1"])
             self.assertTrue(res["aborted"])
 
@@ -145,7 +146,9 @@ class TestCodexP0Findings(unittest.TestCase):
             val = SmartPricingEngine(cfg).evaluate_item(
                 grp, [OrderTier(price_cny=500.0, tier_volume=3, cumulative_volume=3)], 480.0, []
             )
-            res = backend.batch_coordinator.start([val], "T1", True, async_mode=False)
+            backend.valuations = [val]
+            backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
+            res = backend.start_batch_sell(backend.preview_batch_sell())
             self.assertFalse(res["ok"])
             self.assertIn("自用记忆文件已损坏", res["message"])
 
@@ -302,6 +305,7 @@ class TestCodexP1AndP2Findings(unittest.TestCase):
     def test_p1_04_2xx_missing_success_is_outcome_unknown(self) -> None:
         cfg = AppConfig(steam_id="76561198000000001", session_id="0123456789abcdef01234567", steam_login_secure="76561198000000001||tok")
         client = SteamClient(cfg)
+        client.wallet_trade_error = lambda: None  # synthetic CNY session
         for body in ("{}", '{"message": "ok"}', '{"success": null}'):
             with mock.patch.object(client, "_post_form_with_status", return_value=(200, body)):
                 res = client.sell_item_structured("aid_1", 100, "Case", 1.15)
@@ -342,6 +346,7 @@ class TestCodexP1AndP2Findings(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _make_cfg(tmp)
             backend = apple_server.AppleDesktopBackend(cfg)
+            backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
             backend.inventory_sync.start = mock.Mock(return_value=None)
             grp = InventoryGroup("Pump Case", "异动箱", 730, 2, True, "武器箱", ["a1", "a2"])
             val = backend.engine.evaluate_item(grp, [OrderTier(5.0, 5, 5)], 4.8, [], ext_cash=4.5)
@@ -369,7 +374,7 @@ class TestCodexP1AndP2Findings(unittest.TestCase):
 
             with mock.patch.object(backend.client, "sell_item_structured", side_effect=sell_then_toggle), \
                  mock.patch.object(backend.client, "validate_session_credentials", return_value=(True, "")):
-                res = backend.batch_coordinator.start([val], "T1", True, async_mode=False)
+                res = backend.start_batch_sell(backend.preview_batch_sell())
 
             self.assertEqual(sent, ["a1"])
             self.assertEqual(res["summary"]["skipped"], 1)
@@ -401,6 +406,7 @@ class TestCodexP1AndP2Findings(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _make_cfg(tmp)
             backend = apple_server.AppleDesktopBackend(cfg)
+            backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
             backend.listed_ledger.mark_listed("aid_1", "Kilowatt Case", 1000, 12.0, listing_id="555123")
             backend._rebuild_my_listing_valuations_from_sources(fetch_market_metrics=False)
             val = backend.my_listing_valuations["Kilowatt Case"]
@@ -429,6 +435,7 @@ class TestCodexP1AndP2Findings(unittest.TestCase):
             self.assertTrue(loaded.patrol_enabled)
 
             backend = apple_server.AppleDesktopBackend(cfg)
+            backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
             backend.buff_client.cookie_jar.set_cookie(
                 http.cookiejar.Cookie(
                     version=0, name="session", value="old_buff", port=None, port_specified=False,
@@ -459,8 +466,8 @@ class TestCodexP1AndP2Findings(unittest.TestCase):
         html = (PROJECT_ROOT / "ui" / "apple_stocks_ui.html").read_text(encoding="utf-8")
         self.assertIn("let latestMa7 = 0;", html)
         self.assertIn("let targetDate = state.targetSellByDate", html)
-        self.assertIn("confirmedBatchItems = activeItems.map", html)
-        self.assertIn("items: confirmedBatchItems,", html)
+        self.assertIn('safPostJson("/api/batch_sell/preview", {})', html)
+        self.assertIn("const planId = confirmedBatchPlan;", html)
 
 
 if __name__ == "__main__":

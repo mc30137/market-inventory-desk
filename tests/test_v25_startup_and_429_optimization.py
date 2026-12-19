@@ -191,6 +191,7 @@ class TestV25StartupAnd429Optimization(unittest.TestCase):
 
     def test_reprice_cancel_failure_surfaces_error_instead_of_green_zero(self):
         backend = AppleDesktopBackend(self.cfg)
+        backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
         backend.valuations = [
             backend.engine.evaluate_item(
                 InventoryGroup("2020 RMR Contenders", "2020 RMR", 730, 2, True, "胶囊", []),
@@ -426,7 +427,7 @@ class TestV25StartupAnd429Optimization(unittest.TestCase):
         # Only the immediately sellable item hit the network in the foreground.
         self.assertEqual(priced_in_foreground, ["Kilowatt Case"])
         # The 7-day-cooldown-only item was handed to the background worker.
-        bg_tier2.assert_called_once_with(["Revolution Case"])
+        bg_tier2.assert_called_once_with([(730, "Revolution Case")])
         self.assertEqual(len(backend.valuations), 2)
 
 

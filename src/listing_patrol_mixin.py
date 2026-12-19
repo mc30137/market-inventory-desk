@@ -1892,6 +1892,9 @@ class ListingPatrolMixin:
             return CancelResult(False, "缺少 sessionid，无法撤单")
         if not str(listing_id or "").strip():
             return CancelResult(False, "缺少挂单 ID")
+        currency_error = self.wallet_trade_error()
+        if currency_error:
+            return CancelResult(False, currency_error)
         from_mutation = False
         try:
             text = self.request_text(
@@ -1902,6 +1905,9 @@ class ListingPatrolMixin:
         except Exception as exc:
             if not hasattr(self, "_mutation_action") or self._listing_http_status(exc) not in (400, 404, 405):
                 raise
+            currency_error = self.wallet_trade_error()
+            if currency_error:
+                return CancelResult(False, currency_error)
             from_mutation = True
             parsed = self._mutation_action("/market/actions", "CancelSellListing", str(listing_id))
             if type(parsed) is int and parsed == 1:

@@ -126,7 +126,7 @@ class _TempConfigMixin:
                 "reusedHashCount": 0,
                 "totalHashCount": 1,
                 "firstRun": False,
-                "newHashNames": [hash_name],
+                "newItemKeys": [(730, hash_name)],
             },
         ), mock.patch.object(
             backend.client, "fetch_orderbook", return_value=(tiers, 8.5)
@@ -138,7 +138,7 @@ class _TempConfigMixin:
     def disk_entry(self, cfg: Any, hash_name: str) -> Dict[str, Any]:
         with open(cfg.inventory_cache_file, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        return (data.get("valuations_by_hash") or {}).get(hash_name) or {}
+        return data["valuations_by_app"]["730"].get(hash_name) or {}
 
 
 class TestSelfRenewingReuseWindow(_TempConfigMixin, unittest.TestCase):
@@ -151,10 +151,10 @@ class TestSelfRenewingReuseWindow(_TempConfigMixin, unittest.TestCase):
         self.seed_cache(backend, self.HASH, old)
         # evaluate_item() just rewrote cached_at to "now" — the old bug.
         self.assertGreater(
-            backend.snapshot_cache.valuations[self.HASH]["cached_at"], time.time() - 60
+            backend.snapshot_cache.valuations[730, self.HASH]["cached_at"], time.time() - 60
         )
         self.assertFalse(
-            backend.snapshot_cache.history_is_fresh(self.HASH, cfg.market_cache_ttl_sec)
+            backend.snapshot_cache.history_is_fresh(self.HASH, cfg.market_cache_ttl_sec, app_id=730)
         )
 
         fresh_curve = _hourly_history(720)
@@ -178,10 +178,10 @@ class TestSelfRenewingReuseWindow(_TempConfigMixin, unittest.TestCase):
         cfg = self.make_config()
         backend = gui_mod.AppleDesktopBackend(cfg)
         self.seed_cache(backend, self.HASH, time.time() - 60.0)
-        entry = backend.snapshot_cache.valuations[self.HASH]
+        entry = backend.snapshot_cache.valuations[730, self.HASH]
         entry.pop("history_fetched_at", None)
         self.assertFalse(
-            backend.snapshot_cache.history_is_fresh(self.HASH, cfg.market_cache_ttl_sec)
+            backend.snapshot_cache.history_is_fresh(self.HASH, cfg.market_cache_ttl_sec, app_id=730)
         )
 
         with mock.patch.object(
@@ -203,14 +203,14 @@ class TestSelfRenewingReuseWindow(_TempConfigMixin, unittest.TestCase):
         ]
         self.seed_cache(backend, self.HASH, time.time() - 60.0, history=old_curve)
         self.assertFalse(
-            backend.snapshot_cache.history_is_fresh(self.HASH, cfg.market_cache_ttl_sec)
+            backend.snapshot_cache.history_is_fresh(self.HASH, cfg.market_cache_ttl_sec, app_id=730)
         )
         # A sparse curve (< 24 points) must not punch through on every refresh.
         self.seed_cache(
             backend, self.HASH, time.time() - 60.0, history=old_curve[:3]
         )
         self.assertTrue(
-            backend.snapshot_cache.history_is_fresh(self.HASH, cfg.market_cache_ttl_sec)
+            backend.snapshot_cache.history_is_fresh(self.HASH, cfg.market_cache_ttl_sec, app_id=730)
         )
 
 

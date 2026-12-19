@@ -593,15 +593,15 @@ class InventorySnapshotCache:
       * only `market_hash_name`s missing from `valuations` are re-priced.
     """
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(self, path: str = "inventory_cache.json", steam_id: str = ""):
         self._lock = threading.RLock()
         self.path = path
         self.steam_id = str(steam_id or "")
         self.updated_at: float = 0.0
-        self.asset_index: Dict[str, Dict[str, Any]] = {}
-        self.valuations: Dict[str, Dict[str, Any]] = {}
+        self.asset_index: Dict[Tuple[int, str], Dict[str, Any]] = {}
+        self.valuations: Dict[Tuple[int, str], Dict[str, Any]] = {}
         # v2.5 (Scheme C): persisted active-market-listings snapshot so a
         # QueryMyListings 429 shows the last known listings instead of 0.
         self.stale_fallback_assets: Dict[str, List[str]] = {}
@@ -639,20 +639,29 @@ class InventorySnapshotCache:
                 str(app): [str(aid) for aid in ids if aid]
                 for app, ids in fallback.items() if isinstance(ids, list)
             } if isinstance(fallback, dict) else {}
-            raw_index = data.get("asset_index")
-            if isinstance(raw_index, dict):
-                self.asset_index = {
-                    str(k): {
-                        "hash_name": str((v or {}).get("hash_name") or ""),
-                        "marketable": int((v or {}).get("marketable") or 0),
-                    }
-                    for k, v in raw_index.items()
-                }
-            raw_vals = data.get("valuations_by_hash")
-            if isinstance(raw_vals, dict):
-                self.valuations = {
-                    str(k): v for k, v in raw_vals.items() if isinstance(v, dict)
-                }
+            self.valuations = {}
+            raw_by_app = data.get("valuations_by_app")
+            if data.get("schema_version") == self.SCHEMA_VERSION:
+                if isinstance(raw_by_app, dict):
+                    for raw_app, items in raw_by_app.items():
+                        app = strict_supported_app_id(raw_app)
+                        if not app or not isinstance(items, dict):
+                            continue
+                        for name, entry in items.items():
+                            if name and isinstance(entry, dict) and strict_supported_app_id(entry.get("app_id")) == app:
+                                self.valuations[app, name] = entry
+            elif data.get("schema_version") in (None, 1):
+                legacy = data.get("valuations_by_hash")
+                if isinstance(legacy, dict):
+                    for name, entry in legacy.items():
+                        app = strict_supported_app_id(entry.get("app_id")) if isinstance(entry, dict) else 0
+                        if name and app:
+                            self.valuations[app, name] = entry
+            # Derive the index from the same (validated) entries used for offline
+            # restore. Old name-only index rows cannot identify a game.
+            self.asset_index = {}
+            for key, entry in self.valuations.items():
+                self._index_assets(key, entry)
             try:
                 self.updated_at = float(data.get("updated_at") or 0.0)
             except (TypeError, ValueError):
@@ -672,13 +681,15 @@ class InventorySnapshotCache:
 
     def save(self) -> None:
         with self._lock:
+            by_app: Dict[str, Dict[str, Any]] = {}
+            for (app, name), entry in self.valuations.items():
+                by_app.setdefault(str(app), {})[name] = entry
             payload = {
                 "schema_version": self.SCHEMA_VERSION,
                 "steam_id": self.steam_id,
                 "updated_at": float(self.updated_at or time.time()),
                 "stale_fallback_assets": self.stale_fallback_assets,
-                "asset_index": self.asset_index,
-                "valuations_by_hash": self.valuations,
+                "valuations_by_app": by_app,
                 "active_listings_snapshot": self.active_listings,
                 "active_listings_updated_at": float(self.active_listings_updated_at or 0.0),
             }
@@ -733,38 +744,47 @@ class InventorySnapshotCache:
 
     def get_asset_ids_snapshot(self) -> Set[str]:
         with self._lock:
-            return {str(a) for a in self.asset_index.keys()}
+            return {asset for _, asset in self.asset_index}
 
-    def get_valuation_copy(self, hash_name: str) -> Optional[Dict[str, Any]]:
+    def get_valuation_copy(self, hash_name: str, *, app_id: int) -> Optional[Dict[str, Any]]:
         with self._lock:
-            entry = self.valuations.get(hash_name)
+            entry = self.valuations.get((app_id, hash_name))
             return dict(entry) if isinstance(entry, dict) else None
 
-    def price_cached_at(self, hash_name: str) -> float:
+    def price_cached_at(self, hash_name: str, *, app_id: int) -> float:
         with self._lock:
             try:
-                return float((self.valuations.get(hash_name) or {}).get("cached_at") or 0.0)
+                return float((self.valuations.get((app_id, hash_name)) or {}).get("cached_at") or 0.0)
             except (AttributeError, TypeError, ValueError, OverflowError):
                 return 0.0
 
-    def price_is_fresh(self, hash_name: str, ttl_sec: float) -> bool:
+    def price_is_fresh(self, hash_name: str, ttl_sec: float, *, app_id: int) -> bool:
         with self._lock:
-            if ttl_sec <= 0 or hash_name not in self.valuations:
+            if ttl_sec <= 0 or (app_id, hash_name) not in self.valuations:
                 return False
-            cached_at = self.price_cached_at(hash_name)
+            cached_at = self.price_cached_at(hash_name, app_id=app_id)
             return math.isfinite(cached_at) and cached_at > 0 and -300 <= time.time() - cached_at <= float(ttl_sec)
 
     # -- diff engine ---------------------------------------------------
     @staticmethod
-    def _current_asset_maps(groups: List[InventoryGroup]) -> Tuple[Dict[str, str], Dict[str, str]]:
-        marketable: Dict[str, str] = {}
-        cooldown: Dict[str, str] = {}
+    def _current_asset_maps(groups: List[InventoryGroup]):
+        rows = {}
         for g in groups:
-            for aid in g.asset_ids:
-                marketable[str(aid)] = g.market_hash_name
-            for aid in getattr(g, "cooldown_asset_ids", []) or []:
-                cooldown[str(aid)] = g.market_hash_name
-        return marketable, cooldown
+            name = g.market_hash_name
+            for marketable, assets in ((0, g.cooldown_asset_ids), (1, g.asset_ids)):
+                for asset in assets:
+                    rows[g.app_id, str(asset)] = {"hash_name": name, "marketable": marketable}
+        return rows
+
+    def _index_assets(self, key: Tuple[int, str], entry: Dict[str, Any]) -> None:
+        app, name = key
+        for marketable, field in ((0, "cooldown_assets"), (1, "assets")):
+            assets = entry.get(field)
+            if not isinstance(assets, list):
+                continue
+            for asset in assets:
+                if asset:
+                    self.asset_index[app, str(asset)] = {"hash_name": name, "marketable": marketable}
 
     def compute_diff(
         self,
@@ -773,79 +793,48 @@ class InventorySnapshotCache:
         cooldown_price_ttl_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         with self._lock:
-            prev_ids: Set[str] = set(self.asset_index)
-            curr_marketable, curr_cooldown = self._current_asset_maps(groups)
-            curr_ids = set(curr_marketable) | set(curr_cooldown)
-
-            added_ids = sorted(curr_ids - prev_ids)
-            removed_ids = sorted(prev_ids - curr_ids)
-            unfrozen_ids = sorted(
-                aid
-                for aid in curr_marketable
-                if self.asset_index.get(aid, {}).get("marketable") == 0
-            )
-            hash_by_id: Dict[str, str] = {}
-            hash_by_id.update(curr_cooldown)
-            hash_by_id.update(curr_marketable)
-
-            added_hashes = sorted({hash_by_id[a] for a in added_ids if hash_by_id.get(a)})
-            removed_hashes = sorted(
-                {
-                    self.asset_index[a].get("hash_name") or ""
-                    for a in removed_ids
-                }
-                - {""}
-            )
-            new_hash_names = sorted(
-                {g.market_hash_name for g in groups if g.market_hash_name not in self.valuations}
-            )
-            stale_currency_hash_names = sorted(
-                {
-                    g.market_hash_name
-                    for g in groups
-                    if g.market_hash_name in self.valuations
-                    and (
-                        self.valuations[g.market_hash_name].get("currency_verified") is not True
-                        or int(self.valuations[g.market_hash_name].get("currency") or 0) != 23
-                    )
-                }
-            )
-            stale_currency_set = set(stale_currency_hash_names)
-            stale_price_set: Set[str] = set()
-            if price_ttl_sec is not None:
-                for g in groups:
-                    h = g.market_hash_name
-                    if h not in self.valuations or h in stale_currency_set or g.excluded_self_use:
-                        continue
+            prev_ids = set(self.asset_index)
+            current = self._current_asset_maps(groups)
+            curr_ids = set(current)
+            added_ids = curr_ids - prev_ids
+            removed_ids = prev_ids - curr_ids
+            unfrozen_ids = {
+                key for key in curr_ids & prev_ids
+                if current[key]["marketable"] and not self.asset_index[key]["marketable"]
+            }
+            new_keys, stale_currency_keys, stale_price_keys = set(), set(), set()
+            for g in groups:
+                key = (g.app_id, g.market_hash_name)
+                entry = self.valuations.get(key)
+                if entry is None:
+                    new_keys.add(key)
+                elif entry.get("currency_verified") is not True or entry.get("currency") not in (23, "23"):
+                    stale_currency_keys.add(key)
+                elif price_ttl_sec is not None and not g.excluded_self_use:
                     if g.asset_ids:
                         ttl = price_ttl_sec
-                    elif g.cooldown_asset_ids and cooldown_price_ttl_sec is not None:
+                    elif g.cooldown_asset_ids:
                         ttl = cooldown_price_ttl_sec
                     else:
                         continue
-                    if not self.price_is_fresh(h, ttl):
-                        stale_price_set.add(h)
+                    if ttl is not None and not self.price_is_fresh(key[1], ttl, app_id=key[0]):
+                        stale_price_keys.add(key)
 
-            stale_hashes = stale_currency_set | stale_price_set
-            cached_hashes = sum(
-                1
-                for g in groups
-                if g.market_hash_name in self.valuations and g.market_hash_name not in stale_hashes
-            )
+            stale_or_missing = new_keys | stale_currency_keys | stale_price_keys
             return {
-                "addedAssetIds": added_ids,
-                "removedAssetIds": removed_ids,
-                "unfrozenAssetIds": unfrozen_ids,
-                "addedHashes": added_hashes,
-                "removedHashes": removed_hashes,
-                "newHashNames": new_hash_names,
-                "staleCurrencyHashNames": stale_currency_hash_names,
-                "stalePriceHashNames": sorted(stale_price_set),
-                "stalePriceCount": len(stale_price_set),
+                "addedAssetIds": sorted(asset for _, asset in added_ids),
+                "removedAssetIds": sorted(asset for _, asset in removed_ids),
+                "unfrozenAssetIds": sorted(asset for _, asset in unfrozen_ids),
+                "addedHashes": sorted({current[key]["hash_name"] for key in added_ids}),
+                "removedHashes": sorted({self.asset_index[key]["hash_name"] for key in removed_ids}),
+                "newItemKeys": sorted(new_keys),
+                "staleCurrencyItemKeys": sorted(stale_currency_keys),
+                "stalePriceItemKeys": sorted(stale_price_keys),
+                "stalePriceCount": len(stale_price_keys),
                 "addedCount": len(added_ids),
                 "removedCount": len(removed_ids),
                 "unfrozenCount": len(unfrozen_ids),
-                "reusedHashCount": cached_hashes,
+                "reusedHashCount": sum((g.app_id, g.market_hash_name) not in stale_or_missing for g in groups),
                 "totalHashCount": len(groups),
                 "firstRun": not prev_ids,
             }
@@ -860,7 +849,7 @@ class InventorySnapshotCache:
         with self._lock:
             out: List[ItemValuation] = []
             for g in groups:
-                data = self.valuations.get(g.market_hash_name)
+                data = self.valuations.get((g.app_id, g.market_hash_name))
                 if not data:
                     continue
                 if excluded_hashes is not None:
@@ -877,7 +866,7 @@ class InventorySnapshotCache:
         """Offline restore used at T+0.05s (before `/inventory` returns)."""
         with self._lock:
             groups: List[InventoryGroup] = []
-            for hash_name, data in self.valuations.items():
+            for (app, hash_name), data in self.valuations.items():
                 assets = [str(a) for a in (data.get("assets") or [])]
                 cooldown = [str(a) for a in (data.get("cooldown_assets") or [])]
                 if not assets and not cooldown:
@@ -886,7 +875,7 @@ class InventorySnapshotCache:
                     InventoryGroup(
                         market_hash_name=hash_name,
                         market_name_cn=str(data.get("cn_name") or hash_name),
-                        app_id=int(data.get("app_id") or 730),
+                        app_id=app,
                         context_id=int(data.get("context_id") or 2),
                         is_commodity=bool(data.get("is_commodity")),
                         item_type=str(data.get("item_type") or ""),
@@ -915,10 +904,10 @@ class InventorySnapshotCache:
                 reverse=True,
             )
 
-    def history_fetched_at(self, hash_name: str) -> float:
+    def history_fetched_at(self, hash_name: str, *, app_id: int) -> float:
         """v2.6: wall-clock of the last successful 30-day curve fetch."""
         with self._lock:
-            data = self.valuations.get(hash_name) or {}
+            data = self.valuations.get((app_id, hash_name)) or {}
             try:
                 return float(data.get("history_fetched_at") or 0.0)
             except (TypeError, ValueError, OverflowError):
@@ -926,7 +915,7 @@ class InventorySnapshotCache:
 
     def history_is_fresh(
         self, hash_name: str, ttl_sec: float, stale_tail_sec: float = 86400.0,
-        sparse_stale_tail_sec: float = 604800.0,
+        sparse_stale_tail_sec: float = 604800.0, *, app_id: int,
     ) -> bool:
         """v2.6: freshness of the CURVE, not of the valuation.
 
@@ -935,10 +924,10 @@ class InventorySnapshotCache:
         than the TTL froze the curve forever (the "stuck at 12-04" bug).
         """
         with self._lock:
-            data = self.valuations.get(hash_name)
+            data = self.valuations.get((app_id, hash_name))
             if not data:
                 return False
-            fetched_at = self.history_fetched_at(hash_name)
+            fetched_at = self.history_fetched_at(hash_name, app_id=app_id)
             if not math.isfinite(fetched_at) or fetched_at <= 0:
                 # Legacy cache without the field, or a fetch that never succeeded.
                 return False
@@ -959,7 +948,7 @@ class InventorySnapshotCache:
             lag = (dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - last_ts).total_seconds()
             return lag <= float(stale_tail_sec if len(history) >= 24 else sparse_stale_tail_sec)
 
-    def record_history(self, hash_name: str, history: List[PricePoint]) -> bool:
+    def record_history(self, hash_name: str, history: List[PricePoint], *, app_id: int) -> bool:
         """v2.6: persist ONLY this item's freshly fetched curve + fetch time.
 
         Used by the market explorer / active-listing paths so a real fetch is
@@ -968,7 +957,7 @@ class InventorySnapshotCache:
         if not history or len(history) < 2:
             return False
         with self._lock:
-            entry = self.valuations.get(hash_name)
+            entry = self.valuations.get((app_id, hash_name))
             if not isinstance(entry, dict):
                 return False
             metrics = entry.get("metrics")
@@ -981,102 +970,58 @@ class InventorySnapshotCache:
             self.save()
             return True
 
+    def _snapshot_entry(self, key: Tuple[int, str], val: ItemValuation) -> Dict[str, Any]:
+        g = val.group
+        entry = val.to_cache_dict()
+        previous = self.valuations.get(key) or {}
+        for field in ("cached_at", "history_fetched_at"):
+            # A repricing operation may not fetch the curve. Keep its own game's
+            # last actual fetch time, separate from the new quote timestamp.
+            if float(entry.get(field) or 0.0) <= 0 < float(previous.get(field) or 0.0):
+                entry[field] = previous[field]
+        entry.update(
+            app_id=key[0],
+            context_id=int(g.context_id),
+            currency=23,
+            currency_verified=not bool(val.quote_is_placeholder),
+            assets=[str(a) for a in g.asset_ids],
+            cooldown_assets=[str(a) for a in g.cooldown_asset_ids],
+            trade_protected_assets=[str(a) for a in g.trade_protected_asset_ids],
+        )
+        return entry
+
     def sync_from_valuations(self, valuations: List[ItemValuation]) -> None:
-        """Rebuild the snapshot from the current valuations and write it."""
+        """Replace the snapshot with fully scoped inventory and valuation data."""
         with self._lock:
-            valuations_by_hash: Dict[str, Dict[str, Any]] = {}
-            asset_index: Dict[str, Dict[str, Any]] = {}
-            for v in valuations:
-                g = v.group
-                entry = v.to_cache_dict()
-                prev_cached_at = float(
-                    getattr(v, "cached_at", 0.0)
-                    or (self.valuations.get(g.market_hash_name) or {}).get("cached_at")
-                    or 0.0
-                )
-                if prev_cached_at > 0:
-                    entry["cached_at"] = prev_cached_at
-                # v2.6: a re-valuation (Tier-2 pricing, cost/deadline edits)
-                # must not erase the real curve-fetch timestamp.
-                if float(entry.get("history_fetched_at") or 0.0) <= 0:
-                    prev_fetched = float(
-                        (self.valuations.get(g.market_hash_name) or {}).get(
-                            "history_fetched_at"
-                        )
-                        or 0.0
-                    )
-                    if prev_fetched > 0:
-                        entry["history_fetched_at"] = prev_fetched
-                entry.update(
-                    {
-                        "app_id": int(g.app_id),
-                        "context_id": int(g.context_id),
-                        "currency": 23,
-                        "currency_verified": not bool(getattr(v, "quote_is_placeholder", False)),
-                        "assets": [str(a) for a in g.asset_ids],
-                        "cooldown_assets": [str(a) for a in g.cooldown_asset_ids],
-                        "trade_protected_assets": [
-                            str(a) for a in g.trade_protected_asset_ids
-                        ],
-                    }
-                )
-                valuations_by_hash[g.market_hash_name] = entry
-                for aid in g.asset_ids:
-                    asset_index[str(aid)] = {
-                        "hash_name": g.market_hash_name,
-                        "marketable": 1,
-                    }
-                for aid in g.cooldown_asset_ids:
-                    asset_index[str(aid)] = {
-                        "hash_name": g.market_hash_name,
-                        "marketable": 0,
-                    }
-            self.valuations = valuations_by_hash
-            self.asset_index = asset_index
+            updated = {}
+            for val in valuations:
+                key = (val.group.app_id, val.group.market_hash_name)
+                if strict_supported_app_id(key[0]) and key[1]:
+                    updated[key] = self._snapshot_entry(key, val)
+            self.valuations = updated
+            self.asset_index = {}
+            for key, entry in updated.items():
+                self._index_assets(key, entry)
             self.updated_at = time.time()
             self.save()
 
     def upsert_valuation(self, valuation: ItemValuation) -> None:
-        """Persist ONE freshly priced item immediately (v1.8)."""
+        """Persist one freshly priced item without replacing another game's entry."""
         if valuation is None:
             return
         with self._lock:
-            g = valuation.group
-            hash_name = g.market_hash_name
-            entry = valuation.to_cache_dict()
-            # v2.6: keep the previous curve-fetch time when this valuation was
-            # built from a cached (not freshly fetched) history.
-            if float(entry.get("history_fetched_at") or 0.0) <= 0:
-                prev_fetched = float(
-                    (self.valuations.get(hash_name) or {}).get("history_fetched_at")
-                    or 0.0
-                )
-                if prev_fetched > 0:
-                    entry["history_fetched_at"] = prev_fetched
-            entry.update(
-                {
-                    "app_id": int(g.app_id),
-                    "context_id": int(g.context_id),
-                    "currency": 23,
-                    "currency_verified": not bool(getattr(valuation, "quote_is_placeholder", False)),
-                    "assets": [str(a) for a in g.asset_ids],
-                    "cooldown_assets": [str(a) for a in g.cooldown_asset_ids],
-                    "trade_protected_assets": [
-                        str(a) for a in g.trade_protected_asset_ids
-                    ],
-                }
-            )
-            self.valuations[hash_name] = entry
-            for aid in [
-                aid
-                for aid, meta in self.asset_index.items()
-                if (meta or {}).get("hash_name") == hash_name
+            key = (valuation.group.app_id, valuation.group.market_hash_name)
+            if not strict_supported_app_id(key[0]) or not key[1]:
+                return
+            entry = self._snapshot_entry(key, valuation)
+            self.valuations[key] = entry
+            app, name = key
+            for existing in [
+                existing for existing, meta in self.asset_index.items()
+                if existing[0] == app and meta["hash_name"] == name
             ]:
-                self.asset_index.pop(aid, None)
-            for aid in g.asset_ids:
-                self.asset_index[str(aid)] = {"hash_name": hash_name, "marketable": 1}
-            for aid in g.cooldown_asset_ids:
-                self.asset_index[str(aid)] = {"hash_name": hash_name, "marketable": 0}
+                self.asset_index.pop(existing)
+            self._index_assets(key, entry)
             self.updated_at = time.time()
             self.save()
 

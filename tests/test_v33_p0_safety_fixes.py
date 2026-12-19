@@ -43,6 +43,7 @@ class TradingFixture(unittest.TestCase):
         self.be._ensure_wallet_fee_synced = Mock()
         self.be.batch_coordinator.on_batch_complete = None
         self.client = self.be.client
+        self.client.wallet_trade_error = lambda: None  # synthetic CNY session
         self.client.validate_session_credentials = Mock(return_value=(True, ""))
         self.client.fetch_history = Mock(return_value=[])
         self.client.fetch_orderbook = Mock(return_value=([OrderTier(10, 1, 1)], 9))
@@ -324,7 +325,7 @@ class TradingSafety(TradingFixture):
                                   buyer_cny=price, requires_confirmation=status == "pending_confirmation")
 
             self.client.sell_item_structured.side_effect = sell
-            self.be.batch_coordinator.start([val], "T1", True, async_mode=False)
+            self.be.start_batch_sell(self.be.preview_batch_sell())
             entry = self.ledger.listed[status]
             self.assertEqual((entry["steam_id"], entry["status"]), (self.A, status))
 
@@ -339,7 +340,7 @@ class TradingSafety(TradingFixture):
 
         self.client.sell_item_structured.side_effect = sell
         with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(self.be.start_batch_sell, {})
+            future = pool.submit(self.be.start_batch_sell, self.be.preview_batch_sell())
             try:
                 self.assertTrue(entered.wait(5))
                 self.switch_account()
@@ -420,7 +421,7 @@ class TradingSafety(TradingFixture):
         for save in (lambda: cache.sync_from_valuations([self.val]),
                      lambda: cache.upsert_valuation(self.val)):
             save()
-            entry = cache.valuations[self.NAME]
+            entry = cache.valuations[730, self.NAME]
             self.assertFalse(entry["currency_verified"])
             restored = ItemValuation.from_cache_dict(entry, self.val.group)
             self.assertTrue(restored.quote_is_placeholder)
@@ -458,7 +459,7 @@ class TradingSafety(TradingFixture):
         self.assertIs(live.group, self.val.group)
         self.assertEqual(live.override_buyer_cny, 12)
         self.assertEqual(live.group.cooldown_asset_ids, ["locked"])
-        self.assertEqual(self.be.snapshot_cache.valuations[self.NAME]["assets"], ["changed"])
+        self.assertEqual(self.be.snapshot_cache.valuations[730, self.NAME]["assets"], ["changed"])
 
         def remove(*args, **kwargs):
             self.be.valuations.clear()

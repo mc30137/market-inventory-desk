@@ -322,7 +322,7 @@ class TestBackendBatchApi(TempLedgerMixin, unittest.TestCase):
         thread.start()
         try:
             req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/batch_sell",
+                f"http://127.0.0.1:{port}/api/batch_sell/preview",
                 data=json.dumps({"async_mode": False}).encode("utf-8"),
                 headers={"Content-Type": "application/json", "X-CSRF-Token": server.csrf_token},
                 method="POST",
@@ -330,7 +330,7 @@ class TestBackendBatchApi(TempLedgerMixin, unittest.TestCase):
             with urllib.request.urlopen(req, timeout=5) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
             self.assertFalse(payload["ok"])
-            self.assertIn("SteamID", payload["message"])
+            self.assertIn("钱包币种", payload["message"])
         finally:
             server.shutdown()
             server.server_close()

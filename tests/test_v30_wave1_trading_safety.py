@@ -207,6 +207,7 @@ class TestWave1TradingSafety(_Base):
     def test_p02_sell_unknown_outcome_locks_unverified_in_all_callers(self):
         for status, text in ((0, "timed out"), (502, "Bad Gateway"), (200, "not-json")):
             client = SteamClient(AppConfig())
+            client.wallet_trade_error = lambda: None  # synthetic CNY session
             with mock.patch.object(
                 client, "validate_session_credentials", return_value=(True, "")
             ), mock.patch.object(
@@ -229,6 +230,7 @@ class TestWave1TradingSafety(_Base):
         self.assertTrue(ledger.is_blocked("asset_0"))
 
         backend, _ = self._make_backend()
+        backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
         h = "Test Skin"
         backend.valuations = [_make_valuation(["patrol_a1"], ask1=5.0)]
         listing = ActiveListing(
@@ -251,6 +253,7 @@ class TestWave1TradingSafety(_Base):
         self.assertTrue(backend.listed_ledger.is_blocked("patrol_a1"))
 
         backend2, _ = self._make_backend()
+        backend2.client.wallet_trade_error = lambda: None  # synthetic CNY session
         backend2._ensure_wallet_fee_synced = mock.Mock()
         backend2.valuations = [_make_valuation([], ask1=5.0, hash_name=h)]
         backend2.active_market_listings = [
@@ -272,6 +275,7 @@ class TestWave1TradingSafety(_Base):
     def test_p03_write_requests_zero_replay_on_429_and_exact_cancel_status(self):
         cfg = AppConfig(max_retries=3, session_id="sid")
         client = SteamClient(cfg)
+        client.wallet_trade_error = lambda: None  # synthetic CNY session
         opener = mock.Mock()
         http_429 = urllib.error.HTTPError(
             "https://steamcommunity.com/market/sellitem/",
@@ -302,6 +306,7 @@ class TestWave1TradingSafety(_Base):
             sleep_mock.assert_not_called()
 
         cancel_client = SteamClient(AppConfig(session_id="sid"))
+        cancel_client.wallet_trade_error = lambda: None  # synthetic CNY session
         listing_id = "123404567890123456"
         cancel_client.request_text = mock.Mock(
             side_effect=RuntimeError(
@@ -450,6 +455,7 @@ class TestWave1TradingSafety(_Base):
     # -- P1-5 -----------------------------------------------------------
     def test_p15_rejects_synthetic_listing_ids_and_patrol_filters_non_listed(self):
         backend, _ = self._make_backend()
+        backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
         backend._ensure_wallet_fee_synced = mock.Mock()
         h = "Test Skin"
         backend.active_market_listings = [
@@ -466,6 +472,7 @@ class TestWave1TradingSafety(_Base):
         backend.client.sell_item_structured.assert_not_called()
 
         backend_b, _ = self._make_backend()
+        backend_b.client.wallet_trade_error = lambda: None  # synthetic CNY session
         backend_b._ensure_wallet_fee_synced = mock.Mock()
         backend_b.valuations = [_make_valuation([], ask1=5.0, hash_name=h)]
         backend_b.active_market_listings = [
@@ -495,6 +502,7 @@ class TestWave1TradingSafety(_Base):
         )
 
         backend_c, _ = self._make_backend()
+        backend_c.client.wallet_trade_error = lambda: None  # synthetic CNY session
         now = dt.datetime.utcnow()
         stale = now - dt.timedelta(days=30)
         items = [

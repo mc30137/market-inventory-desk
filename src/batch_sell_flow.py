@@ -14,6 +14,7 @@ import contextlib
 import copy
 import inspect
 import threading
+from collections import Counter
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from src.feedback_evidence import new_run, record_plan, submission
@@ -25,6 +26,18 @@ from src.models import (
     write_rate_limit_message,
 )
 from src.storage import ListedAssetLedger, PersistenceManager
+from src.trade_preview import PLAN_EXPIRED, TradePreviews
+
+SellPlan = List[Tuple[ItemValuation, PyramidBatch, str]]
+PlanKeys = Tuple[Tuple[int, int, str, str, int, int], ...]
+
+
+def _plan_keys(plan: SellPlan) -> PlanKeys:
+    return tuple(sorted(
+        (v.group.app_id, v.group.context_id, v.group.market_hash_name, aid,
+         b.seller_receives_cents, round(b.buyer_pays_cny * 100))
+        for v, b, aid in plan
+    ))
 
 
 def filter_batches_for_ledger(
@@ -76,6 +89,10 @@ class BatchSellCoordinator:
         self._thread: Optional[threading.Thread] = None
         self._job_id = 0
         self._snapshot: Dict[str, Any] = self._empty_snapshot()
+        self._previews: TradePreviews[Tuple[str, bool, PlanKeys]] = TradePreviews()
+        self.current_plan: Optional[
+            Callable[[], Tuple[str, bool, SellPlan, int]]
+        ] = None
         self.on_batch_complete: Optional[Callable[[Dict[str, Any]], None]] = None
         self.account_guard: Optional[Callable[[], Tuple[int, str]]] = None
         self._worker_active = False
@@ -118,6 +135,7 @@ class BatchSellCoordinator:
     def reset_for_account_change(self) -> None:
         with self._lock:
             self._abort_event.set()
+            self._previews.clear()
             self._job_id += 1
             self._snapshot = self._empty_snapshot()
             self._snapshot["jobId"] = self._job_id
@@ -195,6 +213,44 @@ class BatchSellCoordinator:
 
         return plan, skipped
 
+    def preview(self) -> Dict[str, Any]:
+        with self._lock:
+            if self.current_plan is None or self.account_guard is None:
+                return {"ok": False, "message": "当前无法预览批量上架"}
+            account = self.account_guard()
+            if not account[1]:
+                return {"ok": False, "message": "请先连接 Steam 账号"}
+            strategy, pyramid, plan, _ = self.current_plan()
+            if account != self.account_guard():
+                return {"ok": False, "message": PLAN_EXPIRED}
+            if not plan:
+                return {"ok": False, "message": "当前没有报价有效且可上架的饰品"}
+            keys = _plan_keys(plan)
+            counts = Counter((app, name, net, gross) for app, _, name, _, net, gross in keys)
+            quantities = Counter((app, name) for app, _, name, _, _, _ in keys)
+            review = {
+                (v.group.app_id, v.group.market_hash_name)
+                for v, _, _ in plan
+                if v.metrics.history_note or (
+                    strategy == "DEADLINE" and v.deadline_date
+                    and v.metrics.bid1_volume < quantities[(v.group.app_id, v.group.market_hash_name)]
+                )
+            }
+            return {
+                "ok": True,
+                "planId": self._previews.add(account, (strategy, pyramid, keys)),
+                "strategy": strategy,
+                "enablePyramid": pyramid,
+                "total": len(keys),
+                "reviewCount": len(review),
+                "sellerTotalCents": sum(key[-2] for key in keys),
+                "items": [
+                    {"appId": app, "hashName": name, "sellerCents": net,
+                     "buyerCents": gross, "count": count}
+                    for (app, name, net, gross), count in counts.items()
+                ],
+            }
+
     def start(
         self,
         valuations: Sequence[ItemValuation],
@@ -204,6 +260,8 @@ class BatchSellCoordinator:
         async_mode: bool = False,
         stale_fallback_ids: Optional[Set[str]] = None,
         price_ttl_sec: Optional[float] = None,
+        plan_id: str = "",
+        expected_account: Optional[Tuple[int, str]] = None,
     ) -> Dict[str, Any]:
         start_cm = (
             self.shared_start_lock
@@ -261,9 +319,23 @@ class BatchSellCoordinator:
                         self._snapshot["message"] = valid_msg
                         return copy.deepcopy(self._snapshot)
 
-                plan, skipped = self.build_plan(
-                    valuations, strategy, enable_pyramid, items, stale_fallback_ids, price_ttl_sec
-                )
+                start_acct = self.account_guard() if self.account_guard is not None else None
+                if self.current_plan is not None:
+                    if start_acct is None or start_acct != expected_account:
+                        return dict(self._empty_snapshot(), ok=False, message=PLAN_EXPIRED)
+                    preview = self._previews.get(plan_id, start_acct)
+                    if preview is None:
+                        return dict(self._empty_snapshot(), ok=False, message=PLAN_EXPIRED)
+                    strategy, enable_pyramid, plan, skipped = self.current_plan()
+                    self._previews.discard(plan_id)
+                    if (preview != (strategy, enable_pyramid, _plan_keys(plan))
+                            or start_acct != self.account_guard()):
+                        return dict(self._empty_snapshot(), ok=False,
+                                    message="库存、报价或策略已变化，请重新预览并确认")
+                else:
+                    plan, skipped = self.build_plan(
+                        valuations, strategy, enable_pyramid, items, stale_fallback_ids, price_ttl_sec
+                    )
                 self._job_id += 1
                 self._abort_event.clear()
                 self._snapshot = {
@@ -294,7 +366,6 @@ class BatchSellCoordinator:
                     return copy.deepcopy(self._snapshot)
 
                 run_steam_id = str(getattr(self.ledger, "active_steam_id", "") or "").strip()
-                start_acct = self.account_guard() if callable(self.account_guard) else None
 
                 self._worker_active = True
                 if async_mode:
@@ -550,6 +621,9 @@ class BatchSellCoordinator:
             )
             if preflight_err:
                 return _skip_result(ListedAssetLedger.STATUS_CANCELLED, preflight_err)
+        if start_acct is not None and self.account_guard is not None and self.account_guard() != start_acct:
+            self._abort_event.set()
+            return _skip_result(ListedAssetLedger.STATUS_CANCELLED, "账号已切换或登出，已中止发单")
         sell = getattr(self.client, "sell_item_structured", None)
         if callable(sell):
             extra_kwargs: Dict[str, Any] = {}

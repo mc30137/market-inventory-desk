@@ -264,6 +264,7 @@ class TestAppleDesktopBackendStaleReprice(unittest.TestCase):
     def test_reprice_stale_action_recomputes_server_price(self):
         with tempfile.TemporaryDirectory() as td:
             be = self._make_backend(td)
+            be.client.wallet_trade_error = lambda: None  # synthetic CNY session
             h = "AK-47 | Redline (Field-Tested)"
             lid = "4920010000000000003"
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -312,6 +313,7 @@ class TestAppleDesktopBackendStaleReprice(unittest.TestCase):
     def test_patrol_reprices_exact_overdue_and_skips_estimated_or_floor_blocked(self):
         with tempfile.TemporaryDirectory() as td:
             be = self._make_backend(td)
+            be.client.wallet_trade_error = lambda: None  # synthetic CNY session
             h = "M4A1-S | Printstream (Field-Tested)"
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             lid_exact = "4920010000000000010"
@@ -360,6 +362,7 @@ class TestAppleDesktopBackendStaleReprice(unittest.TestCase):
 
             # Now test floor-blocked overdue listing: must NOT be cancelled at all
             be_floor = self._make_backend(td, min_acceptable=102.0)
+            be_floor.client.wallet_trade_error = lambda: None  # synthetic CNY session
             be_floor._ensure_wallet_fee_synced = MagicMock()
             be_floor.valuations = [
                 self._make_valuation(h, ask1=100.0, bid1=90.0, t1_buyer=98.0, unit_cost=70.0)

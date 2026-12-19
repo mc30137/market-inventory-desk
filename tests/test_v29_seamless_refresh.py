@@ -146,7 +146,7 @@ class TestSeamlessRefresh(unittest.TestCase):
         updated = self.backend.my_listing_valuations[self.hash_listed]
         self.assertEqual(updated.metrics.ask1_cny, 5.25)
         with open(self.config.inventory_cache_file, encoding="utf-8") as handle:
-            disk = json.load(handle)["valuations_by_hash"][self.hash_listed]
+            disk = json.load(handle)["valuations_by_app"]["730"][self.hash_listed]
         self.assertEqual(disk["metrics"]["ask1_cny"], 5.25)
 
         # Fresh cache -> zero requests

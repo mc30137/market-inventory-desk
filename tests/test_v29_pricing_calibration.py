@@ -260,8 +260,8 @@ class TestV29DownsidePatrol(unittest.TestCase):
     def test_patrol_covers_my_listing_valuations_and_respects_floor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = AppConfig(
-                steam_id="76561199001766871",
-                steam_login_secure="76561199001766871%7C%7Cabc",
+                steam_id="76561202255232512",
+                steam_login_secure="76561202255232512%7C%7Cabc",
                 session_id="a1b2c3d4e5f60718293a4b5c",
                 strategy="T1",
                 min_price_cny=2.00,
@@ -272,6 +272,7 @@ class TestV29DownsidePatrol(unittest.TestCase):
                 inventory_cache_file=os.path.join(tmp, "inventory_cache.json"),
             )
             backend = AppleDesktopBackend(cfg)
+            backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
             now = dt.datetime(2026, 12, 10, 3, 0, 0)
 
             # Item 1: 0 in backpack, only in my_listing_valuations, crashing -> cancel & relist

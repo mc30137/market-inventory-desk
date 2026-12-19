@@ -151,7 +151,7 @@ class TestHistoryReuse(_TempConfigMixin, unittest.TestCase):
                 "reusedHashCount": 0,
                 "totalHashCount": 1,
                 "firstRun": False,
-                "newHashNames": [hash_name],
+                "newItemKeys": [(730, hash_name)],
             },
         ), mock.patch.object(
             backend.client, "fetch_orderbook", return_value=(tiers, 8.5)
@@ -171,7 +171,7 @@ class TestHistoryReuse(_TempConfigMixin, unittest.TestCase):
             backend.valuations[0].history_fetched_at, fetched_at, delta=2.0
         )
         self.assertAlmostEqual(
-            backend.snapshot_cache.history_fetched_at(hash_name), fetched_at, delta=2.0
+            backend.snapshot_cache.history_fetched_at(hash_name, app_id=730), fetched_at, delta=2.0
         )
 
     def test_self_use_items_skip_the_30_day_history_pull(self) -> None:
@@ -199,6 +199,56 @@ class TestHistoryReuse(_TempConfigMixin, unittest.TestCase):
 
 
 class TestPerItemPersistence(_TempConfigMixin, unittest.TestCase):
+    def test_same_name_in_two_games_keeps_quotes_assets_and_curves_after_restart(self):
+        cfg = self.make_config()
+        cache = InventorySnapshotCache(cfg.inventory_cache_file, cfg.steam_id)
+        c = _group("Same name", ["asset-in-both-games"])
+        d = _group("Same name", ["asset-in-both-games", "Dota extra"])
+        d.app_id = 570
+        first, second = _valuation(c), _valuation(d)
+        first.metrics.ask1_cny = 10
+        second.metrics.ask1_cny = 100
+        cache.sync_from_valuations([first, second])
+
+        # Updating the CS2 row must not drop the same asset ID or name in Dota.
+        c.asset_ids = ["new CS2 asset"]
+        cache.upsert_valuation(first)
+        reloaded = InventorySnapshotCache(cfg.inventory_cache_file, cfg.steam_id)
+        self.assertEqual({v.group.app_id: v.metrics.ask1_cny for v in reloaded.snapshot_valuations()},
+                         {730: 10, 570: 100})
+        self.assertEqual({k for k in reloaded.asset_index},
+                         {(730, "new CS2 asset"), (570, "asset-in-both-games"), (570, "Dota extra")})
+        self.assertEqual(reloaded.compute_diff([c, d])["addedCount"], 0)
+
+        now = dt.datetime.utcnow()
+        curve = [PricePoint(now - dt.timedelta(hours=1), 9, 10), PricePoint(now, 10, 10)]
+        self.assertTrue(reloaded.record_history("Same name", curve, app_id=730))
+        restart = InventorySnapshotCache(cfg.inventory_cache_file, cfg.steam_id)
+        self.assertEqual(restart.history_fetched_at("Same name", app_id=570), 0.0)
+        self.assertGreater(restart.history_fetched_at("Same name", app_id=730), 0.0)
+
+    def test_legacy_cache_only_restores_valid_explicit_game(self):
+        cfg = self.make_config()
+        cache = InventorySnapshotCache(cfg.inventory_cache_file, cfg.steam_id)
+        d = _group("Same name", ["dota"])
+        d.app_id = 570
+        cache.sync_from_valuations([_valuation(d)])
+        valid = cache.get_valuation_copy("Same name", app_id=570)
+        unknown = dict(valid)
+        unknown.pop("app_id")
+        invalid = dict(valid, app_id=True)
+        legacy = {"schema_version": 1, "steam_id": cfg.steam_id,
+                  "valuations_by_hash": {"Same name": valid, "missing app": unknown,
+                                         "invalid app": invalid}}
+        with open(cfg.inventory_cache_file, "w", encoding="utf-8") as handle:
+            json.dump(legacy, handle)
+        reloaded = InventorySnapshotCache(cfg.inventory_cache_file, cfg.steam_id)
+        c = _group("Same name", ["cs2"])
+        self.assertEqual([v.group.app_id for v in reloaded.restore_valuations([c, d])], [570])
+        self.assertEqual(reloaded.compute_diff([c, d])["newItemKeys"], [(730, "Same name")])
+        self.assertEqual(list(reloaded.valuations), [(570, "Same name")])
+        self.assertFalse(InventorySnapshotCache(cfg.inventory_cache_file, "other-fixture").has_snapshot())
+
     def test_upsert_valuation_keeps_previous_items_and_writes_immediately(self) -> None:
         cfg = self.make_config()
         cache = InventorySnapshotCache(cfg.inventory_cache_file, cfg.steam_id)
@@ -210,11 +260,11 @@ class TestPerItemPersistence(_TempConfigMixin, unittest.TestCase):
 
         reloaded = InventorySnapshotCache(cfg.inventory_cache_file, cfg.steam_id)
         self.assertEqual(
-            set(reloaded.valuations), {"Gallery Case", "Kilowatt Case"}
+            set(reloaded.valuations), {(730, "Gallery Case"), (730, "Kilowatt Case")}
         )
-        self.assertEqual(reloaded.asset_index["k2"]["hash_name"], "Kilowatt Case")
+        self.assertEqual(reloaded.asset_index[730, "k2"]["hash_name"], "Kilowatt Case")
         with open(cfg.inventory_cache_file, "r", encoding="utf-8") as f:
-            self.assertEqual(json.load(f)["schema_version"], 1)
+            self.assertEqual(json.load(f)["schema_version"], cache.SCHEMA_VERSION)
 
 
 class TestAdaptiveThrottle(unittest.TestCase):

@@ -105,7 +105,7 @@ class TestIncrementalPriceRefresh(unittest.TestCase):
 
     def _disk_entry(self):
         with open(self.config.inventory_cache_file, encoding="utf-8") as handle:
-            return json.load(handle)["valuations_by_hash"][self.hash_name]
+            return json.load(handle)["valuations_by_app"]["730"][self.hash_name]
 
     def _assert_no_market_requests(self) -> None:
         self.orderbook.assert_not_called()
@@ -116,6 +116,23 @@ class TestIncrementalPriceRefresh(unittest.TestCase):
         self.backend.active_market_listings = [
             ActiveListing("301", "201", self.hash_name, 99.0)
         ]
+
+    def test_same_name_refresh_only_prices_missing_game(self):
+        cs = self._seed_cache(price_age=5)
+        d = InventoryGroup(cs.group.market_hash_name, "Dota fixture", 570, 2, False,
+                           "wearable", ["201"])
+        self.config.enabled_app_ids = [730, 570]
+        self.inventory.return_value = [cs.group, d]
+
+        self._sync_inventory()
+
+        self.orderbook.assert_called_once_with(self.hash_name, fast_mode=True, app_id=570)
+        self.assertEqual({v.group.app_id: v.metrics.ask1_cny for v in self.backend.valuations},
+                         {730: self.old_ask, 570: self.new_ask})
+        with open(self.config.inventory_cache_file, encoding="utf-8") as handle:
+            by_app = json.load(handle)["valuations_by_app"]
+        self.assertEqual(by_app["730"][self.hash_name]["metrics"]["ask1_cny"], self.old_ask)
+        self.assertEqual(by_app["570"][self.hash_name]["metrics"]["ask1_cny"], self.new_ask)
 
     def test_stale_sellable_price_refreshes_with_cached_history(self) -> None:
         seed = self._seed_cache(price_age=3 * 86400)
@@ -169,7 +186,7 @@ class TestIncrementalPriceRefresh(unittest.TestCase):
         self._sync_inventory()
 
         self._assert_no_market_requests()
-        self.tier2.assert_called_once_with([self.hash_name])
+        self.tier2.assert_called_once_with([(730, self.hash_name)])
         self.assertEqual(self.backend.valuations[0].metrics.ask1_cny, self.old_ask)
         self.assertEqual(self._disk_entry()["metrics"]["ask1_cny"], self.old_ask)
         self.assertEqual(self._disk_entry()["cached_at"], seed.cached_at)
@@ -300,8 +317,8 @@ class TestMarketFallbackBreakers(unittest.TestCase):
             group, [OrderTier(1.5, 10, 10)], 1.2, [], None
         )
         backend.snapshot_cache.sync_from_valuations([seed])
-        backend.snapshot_cache.valuations["USD Case"]["currency"] = 1
-        backend.snapshot_cache.valuations["USD Case"]["currency_verified"] = False
+        backend.snapshot_cache.valuations[730, "USD Case"]["currency"] = 1
+        backend.snapshot_cache.valuations[730, "USD Case"]["currency_verified"] = False
 
         with mock.patch.object(
             backend.client, "fetch_inventory_groups", return_value=[group]

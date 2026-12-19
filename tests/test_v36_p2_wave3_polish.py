@@ -103,16 +103,16 @@ class Wave3Tests(unittest.TestCase):
         cache = InventorySnapshotCache.__new__(InventorySnapshotCache)
         cache._lock = threading.RLock()
         metrics = {}
-        cache.valuations = {"h": dict(metrics=metrics, history_fetched_at=time.time())}
+        cache.valuations = {(730, "h"): dict(metrics=metrics, history_fetched_at=time.time())}
         for count, hours, valid in [(23, 167, True), (1, 169, False), (24, 25, False), (30, 23, True)]:
             ts = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)
             metrics["history"] = [{"ts": ts.strftime("%Y-%m-%d %H:%M:%S")}] * count
-            self.assertEqual(cache.history_is_fresh("h", 600), valid)
-            self.assertFalse(cache.history_is_fresh("h", 600, 1, 1))
+            self.assertEqual(cache.history_is_fresh("h", 600, app_id=730), valid)
+            self.assertFalse(cache.history_is_fresh("h", 600, 1, 1, app_id=730))
         for count in (1, 30):
             for tail in (None, {}, {"ts": 1}, {"ts": "broken"}):
                 metrics["history"] = [tail] * count
-                self.assertFalse(cache.history_is_fresh("h", 600))
+                self.assertFalse(cache.history_is_fresh("h", 600, app_id=730))
 
     def test_strict_booleans(self):
         for key in ("steam_direct", "steam_proxy_fallback", "remember_login",

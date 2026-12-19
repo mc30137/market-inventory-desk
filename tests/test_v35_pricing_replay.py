@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from src.pricing import SmartPricingEngine
-from src.pricing_replay import DAY, Fees, replay
+from src.pricing_replay import DAY, Fees, category_of, replay
 
 
 class ReplayTests(unittest.TestCase):
@@ -38,6 +38,18 @@ class ReplayTests(unittest.TestCase):
 
     def report(self, horizon="DEADLINE"):
         return replay(self.data)["reports"][horizon]
+
+    def test_music_category_is_the_same_in_quotes_and_liquidity_groups(self):
+        categories = ("music", "case", "other")
+        self.data["decisions"] = [dict(self.row, item=label, category=label) for label in categories]
+        report = replay(self.data)
+        self.assertEqual([(q["category"], q["liquidity"]["labels"]["category"]) for q in report["quotes"]],
+                         [(label, label) for label in categories])
+        groups = report["reports"]["T1"]["liquidity"]["groups"]
+        self.assertEqual({g["labels"]["category"]: g["samples"] for g in groups},
+                         dict.fromkeys(categories, 1))
+        self.assertEqual(category_of("Music Kit"), "music")
+        self.assertEqual(category_of("音乐盒"), "music")
 
     def test_frozen_deadline_and_net_cents(self):
         prices = self.quotes()

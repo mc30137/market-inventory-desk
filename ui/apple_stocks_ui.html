@@ -5079,11 +5079,8 @@
       const modalBatch = document.getElementById("modalBatchSell");
       let batchPollTimer = null;
       let batchActive = false; window.__safBatchActive = false;
-      let confirmedBatchItems = [];
-
-      function batchQty(item) {
-        return Number(item.sellableQuantity !== undefined ? item.sellableQuantity : item.quantity) || 0;
-      }
+      let confirmedBatchPlan = "";
+      let batchPreviewGeneration = 0;
 
       function renderBatchStatus(status) {
         const s = status.summary || {};
@@ -5135,8 +5132,8 @@
       function _resetBatchButtons() {
         batchActive = false;
         window.__safBatchActive = false;
-        document.getElementById("btnStartQueuePush").disabled = false;
-        document.getElementById("btnStartQueuePush").classList.remove("opacity-50");
+        document.getElementById("btnStartQueuePush").disabled = !confirmedBatchPlan;
+        document.getElementById("btnStartQueuePush").classList.toggle("opacity-50", !confirmedBatchPlan);
         document.getElementById("btnAbortBatch").classList.add("hidden");
       }
 
@@ -5172,65 +5169,71 @@
           });
       }
 
-      function openBatchModal() {
-        const activeItems = state.items.filter(i => {
-          return !i.isMarketWatch && !i.excludedSelfUse && !i.quoteIsPlaceholder && !i.haltedByPump && !i.belowReservation && batchQty(i) > 0;
-        });
-        confirmedBatchItems = activeItems.map(i => ({hashName: i.hashName}));
-        const totalQty = activeItems.reduce((acc, i) => acc + batchQty(i), 0);
-        const totalNet = activeItems.reduce((acc, i) => acc + getItemValuationSummary(i).totalNet, 0);
-        const excludedQty = state.items.filter(i => i.excludedSelfUse).reduce((acc, i) => acc + i.quantity, 0);
-        const haltedQty = state.items.filter(i => i.haltedByPump).reduce((acc, i) => acc + i.quantity, 0);
-        const belowQty = state.items.filter(i => i.belowReservation && !i.excludedSelfUse && !i.haltedByPump).reduce((acc, i) => acc + i.quantity, 0);
-        const pendingQty = state.items.reduce((acc, i) => acc + Number(i.pendingQuantity || 0), 0);
-        const listedQty = state.items.reduce((acc, i) => acc + Number(i.listedQuantity || 0), 0);
-
-        const reviewCount = activeItems.filter(i => i.historyNote ||
-          (state.strategy === "DEADLINE" && i.deadlineDate && !(i.bid1Volume >= batchQty(i)))).length;
-        document.getElementById("batchSummaryBox").innerHTML = `
-          ${reviewCount ? `<div class="text-[#9A5300]">${reviewCount} 个品种的历史或买单深度不足，建议先复核报价。</div>` : ""}
-          <div class="flex justify-between"><span>当前启用策略:</span><strong>${escapeHtml(state.strategy)} (${state.enablePyramid ? "金字塔阶梯分批" : "单档基准"})</strong></div>
-          <div class="flex justify-between"><span>待推送上架总件数:</span><strong>${totalQty} 件 (${activeItems.length} 个品种)</strong></div>
-          <div class="flex justify-between"><span>已自动排除:</span><strong>${excludedQty} 件自用 · ${haltedQty} 件锁仓 · ${belowQty} 件低于底价</strong></div>
-          <div class="flex justify-between"><span>台账已有记录:</span><strong>${listedQty} 件已上架 · ${pendingQty} 件待确认</strong></div>
-          <div class="flex justify-between text-sm text-[#007AFF] pt-1 border-t border-black/5"><span>预计税后到手总净余额:</span><strong>¥${totalNet.toFixed(2)}</strong></div>
-        `;
+      async function openBatchModal() {
+        const generation = ++batchPreviewGeneration;
+        confirmedBatchPlan = "";
+        const confirm = document.getElementById("btnStartQueuePush");
+        const summary = document.getElementById("batchSummaryBox");
+        confirm.disabled = true;
+        confirm.classList.add("opacity-50");
+        summary.textContent = "正在核对当前可上架资产和人民币报价…";
+        const active = () => generation === batchPreviewGeneration && !modalBatch.classList.contains("hidden");
         document.getElementById("batchProgressBar").style.width = "0%";
         document.getElementById("batchProgressPct").textContent = "0%";
-        document.getElementById("batchProgressText").textContent = "准备就绪（每次请求间隔 1.5s ~ 2.2s 防 429 限流）";
+        document.getElementById("batchProgressText").textContent = "";
         document.getElementById("batchResults").classList.add("hidden");
         document.getElementById("batchResults").innerHTML = "";
         modalBatch.classList.remove("hidden");
-        // Show a queue that is already running after a page refresh.
-        fetch("/api/batch_sell/status")
-          .then(r => {
-            if (!r.ok) throw new Error(`HTTP ${r.status}`);
-            return r.json();
-          })
-          .then(status => {
-            if (status.running) {
-              batchActive = true;
-              window.__safBatchActive = true;
-              batchPollFailCount = 0;
-              document.getElementById("btnStartQueuePush").disabled = true;
-              document.getElementById("btnStartQueuePush").classList.add("opacity-50");
-              document.getElementById("btnAbortBatch").classList.remove("hidden");
-              renderBatchStatus(status);
-              pollBatchStatus();
-            }
-          })
-          .catch(() => {});
+        try {
+          const response = await fetch("/api/batch_sell/status");
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const status = await response.json();
+          if (!active()) return;
+          if (status.running) {
+            summary.textContent = "当前正在执行已确认的上架队列";
+            batchActive = true;
+            window.__safBatchActive = true;
+            batchPollFailCount = 0;
+            document.getElementById("btnAbortBatch").classList.remove("hidden");
+            renderBatchStatus(status);
+            pollBatchStatus();
+            return;
+          }
+
+          const plan = await window.safPostJson("/api/batch_sell/preview", {});
+          if (!active()) return;
+          summary.innerHTML = `
+            ${plan.reviewCount ? `<div class="text-[#9A5300]">${Number(plan.reviewCount)} 个品种历史或买单深度不足，建议先复核报价。</div>` : ""}
+            <div class="flex justify-between"><span>报价策略</span><strong>${escapeHtml(plan.strategy)} · ${plan.enablePyramid ? "金字塔分批" : "单档基准"}</strong></div>
+            <div class="flex justify-between"><span>待上架</span><strong>${Number(plan.total)} 件</strong></div>
+            <div class="max-h-48 overflow-y-auto">
+              ${plan.items.map(i => `<div class="flex justify-between gap-2 py-1">
+                <span>${escapeHtml(i.hashName)} · ${Number(i.appId) === 570 ? "Dota 2" : "CS2"} ×${Number(i.count)}</span>
+                <span class="shrink-0">买家 ¥${(Number(i.buyerCents) / 100).toFixed(2)} · 实收 ¥${(Number(i.sellerCents) / 100).toFixed(2)}</span>
+              </div>`).join("")}
+            </div>
+            <div class="flex justify-between text-[#007AFF]"><span>预计实收总额</span><strong>¥${(Number(plan.sellerTotalCents) / 100).toFixed(2)}</strong></div>`;
+          confirmedBatchPlan = plan.planId;
+          confirm.disabled = false;
+          confirm.classList.remove("opacity-50");
+        } catch (error) {
+          if (active()) summary.textContent = error.message || "无法预览，请关闭后再试";
+        }
       }
 
       document.getElementById("btnBatchSell").addEventListener("click", openBatchModal);
       document.getElementById("btnCloseBatchModal").addEventListener("click", () => {
         modalBatch.classList.add("hidden");
+        confirmedBatchPlan = "";
+        ++batchPreviewGeneration;
         // Keep polling while a real queue is running so the completion toast
         // still appears; stop only if it has already finished.
         if (!batchActive) stopBatchPoll();
       });
       document.getElementById("btnStartQueuePush").addEventListener("click", () => {
-        if (batchActive) return;
+        if (batchActive || !confirmedBatchPlan) return;
+        const planId = confirmedBatchPlan;
+        confirmedBatchPlan = "";
         batchActive = true;
         window.__safBatchActive = true;
         document.getElementById("btnStartQueuePush").disabled = true;
@@ -5243,9 +5246,7 @@
           method: "POST",
           headers: {"Content-Type": "application/json"},
           body: JSON.stringify({
-            strategy: state.strategy,
-            enable_pyramid: state.enablePyramid,
-            items: confirmedBatchItems,
+            planId,
             async_mode: true
           })
         })
@@ -5254,16 +5255,14 @@
             renderBatchStatus(res);
             if (!res.ok) {
               batchActive = false; window.__safBatchActive = false;
-              document.getElementById("btnStartQueuePush").disabled = false;
-              document.getElementById("btnStartQueuePush").classList.remove("opacity-50");
+              document.getElementById("batchSummaryBox").textContent = "请关闭窗口，再重新预览并确认";
               document.getElementById("btnAbortBatch").classList.add("hidden");
               showToast(res.message || "批量上架启动失败");
               return;
             }
             if (!res.running) {
               batchActive = false; window.__safBatchActive = false;
-              document.getElementById("btnStartQueuePush").disabled = false;
-              document.getElementById("btnStartQueuePush").classList.remove("opacity-50");
+              document.getElementById("batchSummaryBox").textContent = "请关闭窗口，再重新预览并确认";
               document.getElementById("btnAbortBatch").classList.add("hidden");
               showToast(res.message || "没有可上架的商品");
               return;
@@ -5272,8 +5271,7 @@
           })
           .catch(err => {
             batchActive = false; window.__safBatchActive = false;
-            document.getElementById("btnStartQueuePush").disabled = false;
-            document.getElementById("btnStartQueuePush").classList.remove("opacity-50");
+            document.getElementById("batchSummaryBox").textContent = "请关闭窗口，再重新预览并确认";
             document.getElementById("btnAbortBatch").classList.add("hidden");
             document.getElementById("batchProgressText").textContent = `启动失败: ${err}`;
             showToast("批量上架启动失败，请检查本地服务");

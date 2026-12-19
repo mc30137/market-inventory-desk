@@ -11,7 +11,7 @@
 | 1. 定价与手续费 | `pricing.py`、`models.py`，回放见 `pricing_replay.py`、`liquidity_review.py`、`offline_calibration.py`，全窗口评审见 `feedback_readiness.py`，盘口与历史来源另走第 2 域 | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
 | 2. 库存同步与缓存 | `steam_client.py`、`inventory_sync_flow.py`、`storage.py`、后端 B8 | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
 | 3. 挂单巡检与对账 | `listing_patrol_mixin.py`、`storage.py`、后端 B4，复盘见 `feedback_orders.py`、`feedback_evidence.py`、`feedback_quality.py`、`feedback_cohorts.py`、`forward_review.py`、`pricing_feedback.py` | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
-| 4. 批量上架 | `batch_sell_flow.py`、`storage.py`、后端 B3 和 B10 的批量路由 | `pricing.py`, `buff_sync.py` |
+| 4. 批量上架 | `batch_sell_flow.py`、`trade_preview.py`、`storage.py`、后端 B3 和 B10 的批量路由 | `pricing.py`, `buff_sync.py` |
 | 5. Apple 前端与图表 | 界面 U1–U6、U8–U10 按需选段，后端 B1、B5，复盘见 B4 | `pricing.py`, `steam_client.py`, `buff_sync.py` |
 | 6. Steam 登录 | `cdp_auto_auth.py`、后端 B6 的配置与登录、B9 | `ui/*`, `pricing.py` |
 | 7. BUFF 买单 | `buff_sync.py`、`storage.py`、后端 B6 的成本与买单 | `ui/*`, `pricing.py` |
@@ -32,7 +32,7 @@
 |---|---|
 | B1 | 桌面桥接 `DESKTOP_BRIDGE_JS` 82、`DEFAULT_APPLE_PORT` |
 | B2 | `resolve_resource_path` 702、`ReusableThreadingHTTPServer` 717、`AppleDesktopBackend` 812 |
-| B3 | `_item_quantities` 1106、`_preflight_batch_relist_entry` 1375、`preview_batch_relist` 1490、`start_batch_relist` 1501、`start_batch_sell` 1551 |
+| B3 | `_item_quantities` 1106、`_preflight_batch_relist_entry` 1375、`preview_batch_relist` 1490、`start_batch_relist` 1501、`preview_batch_sell`、`start_batch_sell`、`_require_cny_wallet` |
 | B4 | `_run_patrol` 1598、`reconcile_listed_assets` 1973、`_build_my_listing_summary` 2182、`sync_my_active_listings` 3256、`_sync_listings_once` 3282、`_observe_feedback_plan` 2799、`pricing_feedback_action` 3730 |
 | B5 | `search_market_catalog` 4172、`inspect_market_item` 4223、`get_state_payload` 4404 |
 | B6 | `update_item_cost` 4862、`_clear_account_runtime_state` 4974、`save_config_dict` 5033、`save_login_session` 5162、`sync_buff_orders` 5223 |

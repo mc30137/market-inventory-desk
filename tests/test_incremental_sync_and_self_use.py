@@ -231,7 +231,7 @@ class TestIncrementalSync(_TempConfigMixin, unittest.TestCase):
         reloaded = InventorySnapshotCache(
             backend.config.inventory_cache_file, backend.config.steam_id
         )
-        self.assertEqual(list(reloaded.asset_index), ["a2"])
+        self.assertEqual(list(reloaded.asset_index), [(730, "a2")])
 
     def test_incremental_diff_only_fetches_market_for_newly_bought_buff_items(self) -> None:
         old_hash = "AK-47 | Redline (Field-Tested)"

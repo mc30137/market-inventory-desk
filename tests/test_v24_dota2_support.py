@@ -23,9 +23,9 @@ class TestDota2Support(unittest.TestCase):
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
         self.cfg = AppConfig(
-            steam_id="76561199001766871",
+            steam_id="76561202255232512",
             session_id="0123456789abcdef01234567",
-            steam_login_secure="76561199001766871||fake.jwt.sig",
+            steam_login_secure="76561202255232512||fake.jwt.sig",
             config_file=os.path.join(self.tempdir.name, "config.json"),
             exclusion_file=os.path.join(self.tempdir.name, "excluded_items.json"),
             cache_file=os.path.join(self.tempdir.name, "item_nameid_cache.json"),
@@ -165,6 +165,7 @@ class TestDota2Support(unittest.TestCase):
 
     def test_batch_sell_and_reprice_send_appid_570_for_dota2(self) -> None:
         backend = AppleDesktopBackend(self.cfg)
+        backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
         dota_group = InventoryGroup(
             market_hash_name="Twilight Schism",
             market_name_cn="暮临",
@@ -330,7 +331,7 @@ class TestDota2Support(unittest.TestCase):
         pld = base64.urlsafe_b64encode(
             json.dumps({"exp": int(time.time() + 36000)}).encode()
         ).decode().rstrip("=")
-        self.cfg.steam_login_secure = f"76561199001766871||{hdr}.{pld}.sig"
+        self.cfg.steam_login_secure = f"76561202255232512||{hdr}.{pld}.sig"
         self.cfg.enabled_app_ids = [730]
 
         backend = AppleDesktopBackend(self.cfg)
@@ -422,8 +423,8 @@ class TestDota2Support(unittest.TestCase):
         backend.snapshot_cache.steam_id = self.cfg.steam_id
         backend.snapshot_cache.sync_from_valuations([usd_corrupted_val])
         # Simulate pre-fix cache without currency_verified
-        backend.snapshot_cache.valuations["Dark Maw Inhibitor"].pop("currency_verified", None)
-        backend.snapshot_cache.valuations["Dark Maw Inhibitor"].pop("currency", None)
+        backend.snapshot_cache.valuations[570, "Dark Maw Inhibitor"].pop("currency_verified", None)
+        backend.snapshot_cache.valuations[570, "Dark Maw Inhibitor"].pop("currency", None)
 
         cny_tiers = [OrderTier(price_cny=2.09, tier_volume=5, cumulative_volume=5)]
         cny_hist = [
@@ -444,7 +445,7 @@ class TestDota2Support(unittest.TestCase):
 
         self.assertTrue(ok)
         self.assertAlmostEqual(backend.valuations[0].metrics.ask1_cny, 2.09, places=2)
-        self.assertTrue(backend.snapshot_cache.valuations["Dark Maw Inhibitor"]["currency_verified"])
+        self.assertTrue(backend.snapshot_cache.valuations[570, "Dark Maw Inhibitor"]["currency_verified"])
 
 
 if __name__ == "__main__":

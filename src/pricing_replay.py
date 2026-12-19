@@ -22,7 +22,9 @@ CATEGORIES = ("case", "sticker", "weapon", "agent", "music", "treasure", "wearab
 
 def category_of(item_type: str) -> str:
     """Only this coarse label may be persisted, even if Steam sends free text."""
-    value = str(item_type).lower()
+    value = str(item_type).strip().lower()
+    if value in CATEGORIES:
+        return value
     for category, tokens in (
         ("sticker", ("sticker", "印花")),
         ("music", ("music kit", "音乐盒")),
@@ -257,7 +259,7 @@ def _simulate(row, history):
         engine.recompute_deadline_for_valuation(val, now=utc)
     frame = freeze_quote(val, at, deadline, row.get("strategy", "T1"), config.reservation_floor())
     if frame:
-        frame.update(item=item, category=category)
+        frame["item"] = item
     return frame
 
 

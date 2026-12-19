@@ -17,7 +17,6 @@ import copy
 import datetime as dt
 import math
 import threading
-import uuid
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -27,10 +26,10 @@ from src.listing_patrol_mixin import classify_cancel_failure, compute_stale_mark
 from src.models import SUPPORTED_APP_IDS, ledger_listing_timestamp, strict_supported_app_id
 from src.models import AppConfig, CancelResult, ItemValuation, SellResult, SteamFeeCalculator, write_rate_limit_message
 from src.storage import ListedAssetLedger, PersistenceManager
+from src.trade_preview import PLAN_EXPIRED, TradePreviews
 
 PREVIEW_REQUIRED = "请先预览确认方案后再执行批量重挂"
 WRITE_PAUSED = "Steam 写入限流 (HTTP 429)，已暂停批量重挂，请稍后重试"
-PLAN_EXPIRED = "预览方案已过期或账号已切换，请重新预览"
 EXCLUSION_ERROR = "自用记忆文件已损坏，已暂停批量重挂替换上架"
 
 
@@ -52,8 +51,6 @@ def _cancel_listing_structured(client, listing_id: str) -> CancelResult:
 
 @dataclass(frozen=True)
 class _Preview:
-    created_at: float
-    account: Tuple[int, str]
     mode: str
     action: str
     target_buyer_cny: float
@@ -184,7 +181,7 @@ class BatchRelistCoordinator:
         self._thread: Optional[threading.Thread] = None
         self._job_id = 0
         self._snapshot: Dict[str, Any] = self._empty_snapshot()
-        self._previews: Dict[str, _Preview] = {}
+        self._previews: TradePreviews[_Preview] = TradePreviews()
         self._succ_groups: Dict[Tuple[str, float], Dict[str, Any]] = {}
         self._succ_index: Dict[Tuple[str, float], int] = {}
         self._succ_hashes: Set[str] = set()
@@ -693,16 +690,13 @@ class BatchRelistCoordinator:
             olds = g.pop("_old")
             g["oldBuyerCny"] = round(sum(olds) / len(olds), 2) if olds else 0.0
             preview_items.append(g)
-        plan_id = uuid.uuid4().hex
         prices = {e.listing_id: e.new_buyer_cny for e in plan}
         with self._lock:
             if account != self._preview_account():
                 return {"ok": False, "message": PLAN_EXPIRED}
-            if len(self._previews) >= 64:
-                del self._previews[next(iter(self._previews))]
-            self._previews[plan_id] = _Preview(
-                time.time(), account, mode, action, round(float(target_buyer_cny), 2), tuple(prices.items())
-            )
+            plan_id = self._previews.add(account, _Preview(
+                mode, action, round(float(target_buyer_cny), 2), tuple(prices.items())
+            ))
         return {
             "ok": True,
             "planId": plan_id,
@@ -742,9 +736,8 @@ class BatchRelistCoordinator:
         target_buyer_cny: float = 0.0,
     ) -> Optional[_Preview]:
         with self._lock:
-            preview = self._previews.get(plan_id)
-            if (preview is None or not 0 <= time.time() - preview.created_at < 300
-                    or preview.account != account or preview.mode != mode or preview.action != action):
+            preview = self._previews.get(plan_id, account)
+            if preview is None or preview.mode != mode or preview.action != action:
                 return None
             if mode == "targeted" and action == "reprice_custom" and (
                 not valid_target(target_buyer_cny)

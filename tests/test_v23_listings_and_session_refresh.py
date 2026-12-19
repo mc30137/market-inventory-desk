@@ -40,9 +40,9 @@ class TestV23ListingsAndSessionRefresh(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.cfg = AppConfig(
-            steam_id="76561199001766871",
+            steam_id="76561202255232512",
             session_id="testsession1234567890abcd",
-            steam_login_secure="76561199001766871%7C%7CeyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9",
+            steam_login_secure="76561202255232512%7C%7CeyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9",
             exclusion_file=os.path.join(self.tmp_dir.name, "excluded_items.json"),
             purchase_ledger_file=os.path.join(self.tmp_dir.name, "purchase_ledger.json"),
             listed_assets_file=os.path.join(self.tmp_dir.name, "listed_assets.json"),
@@ -188,6 +188,7 @@ class TestV23ListingsAndSessionRefresh(unittest.TestCase):
 
     def test_cancel_market_listing_falls_back_to_cancel_sell_listing_mutation(self) -> None:
         client = SteamClient(self.cfg)
+        client.wallet_trade_error = lambda: None  # synthetic CNY session
         with mock.patch.object(
             client, "request_text", side_effect=RuntimeError("HTTP 404 (removelisting)")
         ), mock.patch.object(
@@ -199,17 +200,17 @@ class TestV23ListingsAndSessionRefresh(unittest.TestCase):
 
     def test_jwt_expiry_detection_and_cdp_refresh(self) -> None:
         now = time.time()
-        fresh_cookie = _make_steam_jwt_cookie("76561199001766871", now + 3600)
-        expired_cookie = _make_steam_jwt_cookie("76561199001766871", now - 3600)
+        fresh_cookie = _make_steam_jwt_cookie("76561202255232512", now + 3600)
+        expired_cookie = _make_steam_jwt_cookie("76561202255232512", now - 3600)
 
         self.assertIsNotNone(parse_steam_jwt_expiry(fresh_cookie))
         self.assertFalse(is_steam_cookie_expired(fresh_cookie, now=now))
         self.assertTrue(is_steam_cookie_expired(expired_cookie, now=now))
-        self.assertFalse(is_steam_cookie_expired("76561199001766871%7C%7Cnon_jwt_test"))
+        self.assertFalse(is_steam_cookie_expired("76561202255232512%7C%7Cnon_jwt_test"))
 
         seq = [
             {
-                "steam_id": "76561199001766871",
+                "steam_id": "76561202255232512",
                 "steam_login_secure": expired_cookie,
                 "session_id": "old_sess",
                 "buff_session": "",
@@ -217,7 +218,7 @@ class TestV23ListingsAndSessionRefresh(unittest.TestCase):
                 "has_steam_refresh": "1",
             },
             {
-                "steam_id": "76561199001766871",
+                "steam_id": "76561202255232512",
                 "steam_login_secure": fresh_cookie,
                 "session_id": "new_sess_1234567890abcd",
                 "buff_session": "",
@@ -293,7 +294,7 @@ class TestV23ListingsAndSessionRefresh(unittest.TestCase):
 
     def test_silent_expired_cookie_triggers_refresh_and_preserves_cd_on_failure(self) -> None:
         now = time.time()
-        expired_cookie = _make_steam_jwt_cookie("76561199001766871", now - 600)
+        expired_cookie = _make_steam_jwt_cookie("76561202255232512", now - 600)
         self.cfg.steam_login_secure = expired_cookie
         backend = AppleDesktopBackend(self.cfg)
 

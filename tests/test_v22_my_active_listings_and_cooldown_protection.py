@@ -30,9 +30,9 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.cfg = AppConfig(
-            steam_id="76561199001766871",
+            steam_id="76561202255232512",
             session_id="testsession1234567890abcd",
-            steam_login_secure="76561199001766871%7C%7CeyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9",
+            steam_login_secure="76561202255232512%7C%7CeyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9",
             exclusion_file=os.path.join(self.tmp_dir.name, "excluded_items.json"),
             purchase_ledger_file=os.path.join(self.tmp_dir.name, "purchase_ledger.json"),
             listed_assets_file=os.path.join(self.tmp_dir.name, "listed_assets.json"),
@@ -110,6 +110,7 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
         with exact listed price tiers and overpricing diagnosis vs current ask1.
         """
         backend = AppleDesktopBackend(self.cfg)
+        backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
         backend.client.fetch_wallet_fee_info = mock.Mock(return_value=None)
         real_steam_payload = {
             "success": True,
@@ -295,6 +296,7 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
 
     def test_reprice_requires_confirmation_returns_mobile_confirm_prompt(self) -> None:
         backend = AppleDesktopBackend(self.cfg)
+        backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
         backend.client.fetch_wallet_fee_info = mock.Mock(return_value=None)
         backend.valuations = [
             backend.engine.evaluate_item(
@@ -349,6 +351,7 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
 
     def test_reprice_without_confirmation_sets_requires_confirmation_false(self) -> None:
         backend = AppleDesktopBackend(self.cfg)
+        backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
         backend.client.fetch_wallet_fee_info = mock.Mock(return_value=None)
         backend.valuations = [
             backend.engine.evaluate_item(
@@ -399,6 +402,7 @@ class TestV22MyActiveListingsAndCooldownProtection(unittest.TestCase):
 
     def test_patrol_relist_requires_confirmation_and_ui_banner_markers(self) -> None:
         backend = AppleDesktopBackend(self.cfg)
+        backend.client.wallet_trade_error = lambda: None  # synthetic CNY session
         backend.valuations = [backend.engine.evaluate_item(
             InventoryGroup("Kilowatt Case", "千瓦武器箱", 730, 2, True, "普通级 武器箱", []),
             [OrderTier(7.50, 10, 10)], 7.35, [],

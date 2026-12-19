@@ -23,9 +23,9 @@ class TestV21MarketExplorerAndChart(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.cfg = AppConfig(
-            steam_id="76561199001766871",
+            steam_id="76561202255232512",
             session_id="testsession1234567890abcd",
-            steam_login_secure="76561199001766871%7C%7CeyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9",
+            steam_login_secure="76561202255232512%7C%7CeyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9",
             exclusion_file=os.path.join(self.tmp_dir.name, "excluded_items.json"),
             purchase_ledger_file=os.path.join(self.tmp_dir.name, "purchase_ledger.json"),
             listed_assets_file=os.path.join(self.tmp_dir.name, "listed_assets.json"),

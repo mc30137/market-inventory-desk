@@ -25,6 +25,9 @@ class _Cfg:
 class _FakeClient(ListingPatrolMixin):
     """Records calls instead of hitting the network."""
 
+    def wallet_trade_error(self):
+        return None  # synthetic CNY session
+
     def __init__(self, pages):
         self.config = _Cfg()
         self._pages = list(pages)

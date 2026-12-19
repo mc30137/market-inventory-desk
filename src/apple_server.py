@@ -837,6 +837,7 @@ class AppleDesktopBackend:
         )
         self.batch_coordinator.on_batch_complete = self._on_batch_sell_complete
         self.batch_coordinator.account_guard = self._current_account_guard
+        self.batch_coordinator.current_plan = self._current_batch_sell_plan
         self.batch_coordinator.worker_registry_lock = _BACKGROUND_WORKERS_LOCK
         self.batch_coordinator.shared_start_lock = self._trade_queue_lock
         self.batch_coordinator.on_worker_started = lambda thread: self._register_background_worker(thread)
@@ -915,7 +916,7 @@ class AppleDesktopBackend:
         self.last_diff: Dict[str, Any] = {}
         self.last_patrol_report: Dict[str, Any] = {}
         self._wallet_fee_synced: bool = False
-        self._wallet_fee_synced_cookie: str = ""
+        self._wallet_fee_synced_session: Optional[Tuple[str, str, str]] = None
 
         # v1.7: mount the previous inventory snapshot before any network call,
         # so the window paints the real list in ~0.05s instead of going blank
@@ -1234,7 +1235,9 @@ class AppleDesktopBackend:
         aid = str(asset_id)
         with self._valuations_lock:
             live_val = next(
-                (v for v in self.valuations if v.group.market_hash_name == h and v.group.app_id == valuation.group.app_id),
+                (v for v in self.valuations if v.group.market_hash_name == h
+                 and v.group.app_id == valuation.group.app_id
+                 and v.group.context_id == valuation.group.context_id),
                 None,
             )
             if live_val is None:
@@ -1257,11 +1260,13 @@ class AppleDesktopBackend:
                 batch is not None and batch.buyer_pays_cny < floor
             ):
                 return "已触发防卖飞熔断或低于心理底价，发单前复核已跳过"
-            if strategy == "DEADLINE" and batch is not None and not any(
-                aid in map(str, b.asset_ids) and b.seller_receives_cents == batch.seller_receives_cents
+            if batch is not None and not any(
+                aid in map(str, b.asset_ids)
+                and b.seller_receives_cents == batch.seller_receives_cents
+                and round(b.buyer_pays_cny * 100) == round(batch.buyer_pays_cny * 100)
                 for b in allowed
             ):
-                return "截止日报价已变化，请复核后重新提交"
+                return "报价已变化，请重新预览并确认"
         return None
 
     @staticmethod
@@ -1276,7 +1281,8 @@ class AppleDesktopBackend:
 
     def _reset_auth_and_channel_state(self) -> None:
         self._wallet_fee_synced = False
-        self._wallet_fee_synced_cookie = ""
+        self._wallet_fee_synced_session = None
+        self.client.clear_wallet_currency()
         self.client.last_session_auth_failed = False
         if hasattr(self.client, "reset_usd_to_cny_rate"):
             self.client.reset_usd_to_cny_rate()
@@ -1287,23 +1293,28 @@ class AppleDesktopBackend:
 
     def _ensure_wallet_fee_synced(self) -> None:
         start_acct = self._current_account_guard()
-        cur_cookie = str(self.config.steam_login_secure or "")
-        if not cur_cookie:
+        session = self.client.wallet_session_key()
+        if not all(session):
             return
-        if self._wallet_fee_synced and self._wallet_fee_synced_cookie == cur_cookie:
+        if self._wallet_fee_synced and self._wallet_fee_synced_session == session:
             return
         try:
             wallet = self.client.fetch_wallet_fee_info()
             with self._valuations_lock:
-                if (not wallet or start_acct != self._current_account_guard()
-                        or cur_cookie != self.config.steam_login_secure):
+                if (not isinstance(wallet, dict) or start_acct != self._current_account_guard()
+                        or session != self.client.wallet_session_key()):
                     return
-                if isinstance(wallet, dict):
+                self.client.remember_wallet_currency(session, wallet.get("wallet_currency"))
+                if self.client.wallet_trade_error() is None:
                     SteamFeeCalculator.configure_from_wallet_info(wallet)
-                self._wallet_fee_synced = True
-                self._wallet_fee_synced_cookie = cur_cookie
+                    self._wallet_fee_synced = True
+                    self._wallet_fee_synced_session = session
         except Exception:
             pass
+
+    def _require_cny_wallet(self) -> Optional[str]:
+        self._ensure_wallet_fee_synced()
+        return self.client.wallet_trade_error()
 
     @staticmethod
     def _strict_relist_app_id(raw: Any) -> int:
@@ -1513,7 +1524,9 @@ class AppleDesktopBackend:
             plan_id, account, args["mode"], args["action"], args["target_buyer_cny"]
         ) is None):
             return self.batch_relist_coordinator.reject_start(PLAN_EXPIRED)
-        self._ensure_wallet_fee_synced()
+        wallet_error = self._require_cny_wallet()
+        if wallet_error:
+            return self.batch_relist_coordinator.reject_start(wallet_error)
         listings, val_by_hash = self._collect_relist_context()
         if args["mode"] == "targeted" and (
             args["listing_ids"] is None or len(args["listing_ids"]) > 0
@@ -1550,24 +1563,38 @@ class AppleDesktopBackend:
             **args,
         )
 
+    def _current_batch_sell_plan(self):
+        with self._valuations_lock:
+            strategy = self.config.strategy
+            pyramid = self.config.enable_pyramid
+            plan, skipped = self.batch_coordinator.build_plan(self.valuations, strategy, pyramid)
+            # A live inventory replacement or edit must not alter an enqueued payload.
+            frozen = []
+            for valuation, batch, asset_id in plan:
+                sent = copy.copy(valuation)
+                sent.group = copy.copy(valuation.group)
+                frozen.append((sent, copy.copy(batch), asset_id))
+            return strategy, pyramid, frozen, skipped
+
+    def preview_batch_sell(self) -> Dict[str, Any]:
+        self.touch_heartbeat()
+        wallet_error = self._require_cny_wallet()
+        if wallet_error:
+            return {"ok": False, "message": wallet_error}
+        return self.batch_coordinator.preview()
+
     def start_batch_sell(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         self.touch_heartbeat()
-        self._ensure_wallet_fee_synced()
-        strategy = str(payload.get("strategy") or self.config.strategy).upper()
-        if strategy not in ("T1", "T14", "DEADLINE"):
-            strategy = "T1"
-        enable_pyramid = payload.get(
-            "enable_pyramid", self.config.enable_pyramid
-        )
-        async_mode = bool(payload.get("async_mode", False))
-        raw_items = payload.get("items")
-        items = raw_items if isinstance(raw_items, list) else None
+        plan_id = payload.get("planId")
+        if not isinstance(plan_id, str) or not plan_id:
+            return {"ok": False, "message": "请先预览并确认上架方案"}
+        account = self._current_account_guard()
+        wallet_error = self._require_cny_wallet()
+        if wallet_error:
+            return {"ok": False, "message": wallet_error}
         return self.batch_coordinator.start(
-            self.valuations,
-            strategy=strategy,
-            enable_pyramid=bool(enable_pyramid),
-            items=items,
-            async_mode=async_mode,
+            [], plan_id=plan_id, expected_account=account,
+            async_mode=bool(payload.get("async_mode", False)),
         )
 
 
@@ -1619,6 +1646,9 @@ class AppleDesktopBackend:
             }
             self.last_patrol_report = copy.deepcopy(report)
             return report
+        wallet_error = self._require_cny_wallet()
+        if wallet_error:
+            return self._patrol_error(wallet_error)
         try:
             with self._listing_request_lock:
                 fetched = self._fetch_listings_locked()
@@ -2166,6 +2196,7 @@ class AppleDesktopBackend:
                 {
                     "listingId": str(rec.get("listing_id") or ""),
                     "assetId": aid,
+                    "appId": strict_supported_app_id(rec.get("app_id")),
                     "hashName": h,
                     "cnName": h,
                     "buyerCny": buyer_cny,
@@ -2498,7 +2529,7 @@ class AppleDesktopBackend:
         start_acct = self._current_account_guard()
         manual = PersistenceManager.load_manual_buy_costs(self.config.exclusion_file)
         by_hash = self._collect_my_listings_by_hash()
-        inv_hashes = {v.group.market_hash_name for v in self.valuations}
+        inventory_keys = {(v.group.app_id, v.group.market_hash_name) for v in self.valuations}
         excl_set, _incl, saved_costs = PersistenceManager.load_tri_state_prefs(
             self.config.exclusion_file
         )
@@ -2510,10 +2541,13 @@ class AppleDesktopBackend:
         price_ttl = float(getattr(self.config, "price_cache_ttl_sec", 1800) or 1800)
         new_my_vals: Dict[str, ItemValuation] = {}
         for h, entries in by_hash.items():
-            if h in inv_hashes:
+            item_apps = {strict_supported_app_id(e.get("appId")) for e in entries}
+            known_app = next(iter(item_apps)) if len(item_apps) == 1 else 0
+            item_app_id = known_app or self.config.app_id or 730
+            if (item_app_id, h) in inventory_keys:
                 continue
             existing = self.my_listing_valuations.get(h)
-            if existing is not None and not fetch_market_metrics:
+            if known_app and existing and existing.group.app_id == known_app and not fetch_market_metrics:
                 new_my_vals[h] = existing
                 continue
 
@@ -2526,12 +2560,8 @@ class AppleDesktopBackend:
                 sum(float(e["buyerCny"]) for e in entries) / max(1, len(entries)), 2
             )
 
-            # Check snapshot cache first
-            cached_entry = self.snapshot_cache.valuations.get(h)
-            item_app_id = next(
-                (int(e.get("appId") or 0) for e in entries if e.get("appId")),
-                0,
-            ) or int((cached_entry or {}).get("app_id") or self.config.app_id or 730)
+            # Never infer a listing's game from a same-name cached item.
+            cached_entry = self.snapshot_cache.get_valuation_copy(h, app_id=known_app)
             grp = InventoryGroup(
                 market_hash_name=h,
                 market_name_cn=str(cn_name),
@@ -2560,7 +2590,7 @@ class AppleDesktopBackend:
 
             if cached_entry and (
                 not fetch_market_metrics
-                or self.snapshot_cache.price_is_fresh(h, price_ttl)
+                or self.snapshot_cache.price_is_fresh(h, price_ttl, app_id=known_app)
                 or self.client.is_market_rate_limited()
             ):
                 try:
@@ -2580,7 +2610,7 @@ class AppleDesktopBackend:
             using_cached_quote = False
             has_verified_ask1 = False
             quote_source = "catalog_default"
-            if fetch_market_metrics and not self.client.is_market_rate_limited():
+            if known_app and fetch_market_metrics and not self.client.is_market_rate_limited():
                 try:
                     tiers, bid1 = self.client.fetch_orderbook(
                         h, fast_mode=True, **self._app_id_kwargs(item_app_id)
@@ -2642,11 +2672,11 @@ class AppleDesktopBackend:
                     OrderTier(price_cny=round(ask1 + 0.05, 2), tier_volume=35, cumulative_volume=55),
                     OrderTier(price_cny=round(ask1 + 0.12, 2), tier_volume=60, cumulative_volume=115),
                 ]
-            if fetch_market_metrics and not self.client.is_market_rate_limited():
+            if known_app and fetch_market_metrics and not self.client.is_market_rate_limited():
                 hist, hist_fetched_at, hist_fresh = self._resolve_history(h, item_app_id)
             else:
-                hist = self._stored_history(h)
-                hist_fetched_at = self.snapshot_cache.history_fetched_at(h)
+                hist = self._stored_history(h, known_app)
+                hist_fetched_at = self.snapshot_cache.history_fetched_at(h, app_id=known_app)
                 hist_fresh = False
 
             if grp.unit_buy_cost_cny <= 0:
@@ -2679,7 +2709,7 @@ class AppleDesktopBackend:
             val.quote_source = quote_source
             if using_cached_quote:
                 val.restored_from_cache = True
-                val.cached_at = self.snapshot_cache.price_cached_at(h)
+                val.cached_at = self.snapshot_cache.price_cached_at(h, app_id=known_app)
             with self._valuations_lock:
                 if self._current_account_guard() != start_acct:
                     return
@@ -2690,7 +2720,7 @@ class AppleDesktopBackend:
                     val.reservation_floor_cny = float(cached_entry.get("reservation_floor_cny") or 0)
                 self._apply_current_settings_to_valuation(val)
                 self._apply_manual_cost(val, manual)
-                self._remember_fresh_history(h, hist, hist_fresh)
+                self._remember_fresh_history(h, hist, hist_fresh, app_id=known_app)
                 if price_refreshed:
                     try:
                         if self._current_account_guard() != start_acct:
@@ -2833,9 +2863,9 @@ class AppleDesktopBackend:
             v.below_reservation_price = False
             v.reservation_reason = ""
 
-    def _start_background_tier2_pricing(self, target_hashes: List[str]) -> None:
+    def _start_background_tier2_pricing(self, target_keys: List[Tuple[int, str]]) -> None:
         """Asynchronously price deferred 7-day cooldown / self-use items after READY."""
-        if not target_hashes:
+        if not target_keys:
             return
         with self._valuations_lock:
             self._tier2_generation += 1
@@ -2845,7 +2875,7 @@ class AppleDesktopBackend:
 
         def _worker() -> None:
             try:
-                self._run_tier2_pricing_worker(target_hashes, my_gen, start_rev)
+                self._run_tier2_pricing_worker(target_keys, my_gen, start_rev)
             finally:
                 with self._valuations_lock:
                     if my_gen == self._tier2_generation:
@@ -2917,14 +2947,14 @@ class AppleDesktopBackend:
                     self.engine.recompute_deadline_for_valuation(target_val)
 
     def _run_tier2_pricing_worker(
-        self, target_hashes: List[str], my_gen: int, start_rev: int
+        self, target_keys: List[Tuple[int, str]], my_gen: int, start_rev: int
     ) -> None:
-            for h in target_hashes:
+            for app_id, h in target_keys:
                 with self._valuations_lock:
                     if my_gen != self._tier2_generation:
                         return
                     existing = next(
-                        (v for v in self.valuations if v.group.market_hash_name == h),
+                        (v for v in self.valuations if (v.group.app_id, v.group.market_hash_name) == (app_id, h)),
                         None,
                     )
                     if existing is None:
@@ -2969,13 +2999,13 @@ class AppleDesktopBackend:
                             if my_gen != self._tier2_generation:
                                 return
                             live_cur = next(
-                                (v for v in self.valuations if v.group.market_hash_name == h),
+                                (v for v in self.valuations if (v.group.app_id, v.group.market_hash_name) == (app_id, h)),
                                 None,
                             )
                             if live_cur is not None:
                                 live_cur.metrics.history = list(hist)
                                 live_cur.history_fetched_at = hist_fetched_at
-                        self._remember_fresh_history(h, hist, True)
+                        self._remember_fresh_history(h, hist, True, app_id=app_id)
                     continue
                 new_val.quote_source = quote_source
                 new_val.history_fetched_at = hist_fetched_at
@@ -2986,7 +3016,7 @@ class AppleDesktopBackend:
                         (
                             i
                             for i, v in enumerate(self.valuations)
-                            if v.group.market_hash_name == h
+                            if (v.group.app_id, v.group.market_hash_name) == (app_id, h)
                         ),
                         None,
                     )
@@ -3018,12 +3048,14 @@ class AppleDesktopBackend:
         if not by_hash:
             return
         with self._valuations_lock:
-            inv_hashes = {v.group.market_hash_name for v in self.valuations}
-        stale_hashes = [
-            h
-            for h in by_hash.keys()
-            if h not in inv_hashes and not self.snapshot_cache.price_is_fresh(h, price_ttl)
-        ]
+            inventory_keys = {(v.group.app_id, v.group.market_hash_name) for v in self.valuations}
+            stale_hashes = [
+                (h, v.group.app_id)
+                for h, v in self.my_listing_valuations.items()
+                if (v.group.app_id, h) not in inventory_keys and h in by_hash
+                and {strict_supported_app_id(e.get("appId")) for e in by_hash[h]} == {v.group.app_id}
+                and not self.snapshot_cache.price_is_fresh(h, price_ttl, app_id=v.group.app_id)
+            ]
         if not stale_hashes:
             return
         with self._valuations_lock, self._listing_price_refresh_lock:
@@ -3039,7 +3071,7 @@ class AppleDesktopBackend:
 
         def _worker() -> None:
             try:
-                for h in stale_hashes:
+                for h, app_id in stale_hashes:
                     with self._listing_price_refresh_lock:
                         if not _current():
                             return
@@ -3047,7 +3079,7 @@ class AppleDesktopBackend:
                         return
                     with self._valuations_lock:
                         existing = self.my_listing_valuations.get(h)
-                        if existing is None:
+                        if existing is None or existing.group.app_id != app_id:
                             continue
                         g_snapshot = copy.deepcopy(existing.group)
                     hist, hist_fetched_at, hist_fresh = self._resolve_history(
@@ -3098,10 +3130,10 @@ class AppleDesktopBackend:
                                 if not _current():
                                     return
                                 live_cur = self.my_listing_valuations.get(h)
-                                if live_cur is not None:
+                                if live_cur is not None and live_cur.group.app_id == app_id:
                                     live_cur.metrics.history = list(hist)
                                     live_cur.history_fetched_at = hist_fetched_at
-                                    self._remember_fresh_history(h, hist, True)
+                                    self._remember_fresh_history(h, hist, True, app_id=app_id)
                         continue
                     new_val.quote_source = quote_source
                     new_val.history_fetched_at = hist_fetched_at
@@ -3109,7 +3141,7 @@ class AppleDesktopBackend:
                         if not _current():
                             return
                         live_cur = self.my_listing_valuations.get(h)
-                        if live_cur is None:
+                        if live_cur is None or live_cur.group.app_id != app_id:
                             continue
                         if new_val.history_fetched_at <= 0:
                             new_val.history_fetched_at = float(
@@ -3169,7 +3201,7 @@ class AppleDesktopBackend:
             return {"ok": True, "refreshed": False, "skippedReason": "rate_limited"}
 
         price_ttl = float(getattr(self.config, "price_cache_ttl_sec", 1800) or 1800)
-        if not force and self.snapshot_cache.price_is_fresh(h, price_ttl):
+        if not force and self.snapshot_cache.price_is_fresh(h, price_ttl, app_id=target_app_id):
             return {"ok": True, "refreshed": False, "skippedReason": "fresh"}
 
         if not self._item_quote_lock.acquire(blocking=False):
@@ -3218,7 +3250,7 @@ class AppleDesktopBackend:
                     if hist_fresh and hist and len(hist) >= 2:
                         current.metrics.history = list(hist)
                         current.history_fetched_at = hist_fetched_at
-                        self._remember_fresh_history(h, hist, True)
+                        self._remember_fresh_history(h, hist, True, app_id=target_app_id)
                     return {"ok": False, "refreshed": False, "skippedReason": "fetch_failed",
                             "error": last_err or "盘口拉取失败"}
                 if current.history_fetched_at > hist_fetched_at:
@@ -3952,6 +3984,9 @@ class AppleDesktopBackend:
                 return self._reprice_error("请先在「账号连接向导」完成登录或配置 Cookie 后再撤单/改价")
             if self.listed_ledger.load_corrupted:
                 return self._reprice_error("挂单台账已损坏，已暂停操作")
+            wallet_error = self._require_cny_wallet()
+            if wallet_error:
+                return self._reprice_error(wallet_error)
             return self._execute_listing_action(h, listing_ids, action, target)
 
     @staticmethod
@@ -4023,7 +4058,6 @@ class AppleDesktopBackend:
         cancelled_lids: Set[str] = set()
         effective_buyer = 0.0
         seen = set()
-        wallet_checked = False
         feedback_run = new_run()
         if action != "cancel_only":
             record_plan(self.listed_ledger, sid, feedback_run,
@@ -4034,10 +4068,6 @@ class AppleDesktopBackend:
                 continue
             seen.add(lid)
             entry, reason = evaluate(act)
-            if entry is not None and action != "cancel_only" and not wallet_checked:
-                self._ensure_wallet_fee_synced()
-                wallet_checked = True
-                entry, reason = evaluate(act)
             if entry is None:
                 cancel_errors.append(reasons[reason])
                 continue
@@ -4373,7 +4403,7 @@ class AppleDesktopBackend:
         with self._valuations_lock:
             if account != self._current_account_guard():
                 return {}
-            self._remember_fresh_history(h, real_history, hist_fresh)
+            self._remember_fresh_history(h, real_history, hist_fresh, app_id=target_app_id)
             for idx, existing in enumerate(self.valuations):
                 if not quote_is_real or (existing.group.app_id, existing.group.market_hash_name) != (target_app_id, h):
                     continue
@@ -5506,9 +5536,9 @@ class AppleDesktopBackend:
             **supported_kwargs(start, force_listing_sync=force_listing_sync),
         )
 
-    def _stored_history(self, hash_name: str) -> List[Any]:
+    def _stored_history(self, hash_name: str, app_id: int) -> List[Any]:
         """Last persisted curve for this item, regardless of freshness."""
-        data = self.snapshot_cache.valuations.get(hash_name) or {}
+        data = self.snapshot_cache.get_valuation_copy(hash_name, app_id=app_id) or {}
         metrics = data.get("metrics") or {}
         try:
             metrics_obj = MarketMetrics.from_cache_dict(metrics)
@@ -5516,15 +5546,16 @@ class AppleDesktopBackend:
             return []
         return list(metrics_obj.history)
 
-    def _cached_history(self, hash_name: str) -> List[Any]:
+    def _cached_history(self, hash_name: str, app_id: int) -> List[Any]:
         """Reuse the cached 30-day curve when it is younger than the TTL."""
         if not self.snapshot_cache.history_is_fresh(
             hash_name,
             self.config.market_cache_ttl_sec,
             stale_tail_sec=float(getattr(self.config, "history_stale_tail_sec", 86400)),
+            app_id=app_id,
         ):
             return []
-        return self._stored_history(hash_name)
+        return self._stored_history(hash_name, app_id)
 
     def _resolve_history(
         self,
@@ -5539,8 +5570,9 @@ class AppleDesktopBackend:
         A failed / empty / breaker-skipped fetch NEVER renews the timestamp:
         it falls back to the previous curve with its previous fetch time.
         """
-        prev_fetched = self.snapshot_cache.history_fetched_at(hash_name)
-        cached = self._cached_history(hash_name)
+        app_id = self.config.app_id if app_id is None else app_id
+        prev_fetched = self.snapshot_cache.history_fetched_at(hash_name, app_id=app_id)
+        cached = self._cached_history(hash_name, app_id)
         if cached and not force_refresh:
             return cached, prev_fetched, False
         if skip_history:
@@ -5559,18 +5591,18 @@ class AppleDesktopBackend:
         # Failure: keep the previous curve AND its previous fetch time, so the
         # next sync still sees it as stale and retries (never "renewed").
         status = "sparse" if hist else getattr(hist, "status", "unavailable")
-        curve = cached or self._stored_history(hash_name) or hist or []
+        curve = cached or self._stored_history(hash_name, app_id) or hist or []
         return PriceHistory(curve, status), prev_fetched, False
 
     def _remember_fresh_history(
-        self, hash_name: str, history: List[Any], freshly_fetched: bool
+        self, hash_name: str, history: List[Any], freshly_fetched: bool, *, app_id: int
     ) -> None:
         """Persist a real fetch made by the explorer / listing paths."""
         if not freshly_fetched or not history:
             return
         try:
             self.snapshot_cache.steam_id = self.config.steam_id
-            self.snapshot_cache.record_history(hash_name, history)
+            self.snapshot_cache.record_history(hash_name, history, app_id=app_id)
         except Exception as exc:
             self._warn_local_failure("历史曲线保存失败", exc)
 
@@ -5936,20 +5968,20 @@ class AppleDesktopBackend:
                 groups,
                 key=lambda g: (bool(g.excluded_self_use), g.market_hash_name),
             )
-            new_hashes = set(diff.get("newHashNames") or [])
-            stale_currency_hashes = set(diff.get("staleCurrencyHashNames") or [])
-            stale_price_hashes = set()
+            new_keys = set(diff.get("newItemKeys") or [])
+            stale_currency_keys = set(diff.get("staleCurrencyItemKeys") or [])
+            stale_price_keys = set()
             if incremental:
-                stale_price_hashes = set(diff.get("stalePriceHashNames") or [])
-                all_fetch_targets = new_hashes | stale_currency_hashes | stale_price_hashes
+                stale_price_keys = set(diff.get("stalePriceItemKeys") or [])
+                all_fetch_targets = new_keys | stale_currency_keys | stale_price_keys
             else:
                 # Full refresh: every sellable item, plus excluded items that
                 # have never been priced.
                 all_fetch_targets = {
-                    g.market_hash_name
+                    (g.app_id, g.market_hash_name)
                     for g in ordered
-                    if (not g.excluded_self_use) or g.market_hash_name in new_hashes
-                } | stale_currency_hashes
+                    if (not g.excluded_self_use) or (g.app_id, g.market_hash_name) in new_keys
+                } | stale_currency_keys
 
             # v2.5 Tier-1 / Tier-2 split: only items that are sellable *right
             # now* block the startup path. Pure 7-day cooldown buckets and
@@ -5962,21 +5994,21 @@ class AppleDesktopBackend:
             tier1_targets: set = set()
             tier2_deferred_targets: set = set()
             for g in ordered:
-                h = g.market_hash_name
-                if h not in all_fetch_targets:
+                key = (g.app_id, g.market_hash_name)
+                if key not in all_fetch_targets:
                     continue
                 is_sellable_now = bool(len(g.asset_ids) > 0 and not g.excluded_self_use)
                 if not defer_tier2 or is_sellable_now:
-                    tier1_targets.add(h)
+                    tier1_targets.add(key)
                 else:
-                    tier2_deferred_targets.add(h)
+                    tier2_deferred_targets.add(key)
 
             manual = PersistenceManager.load_manual_buy_costs(self.config.exclusion_file)
             real_vals: List[ItemValuation] = []
             price_warnings: List[str] = list(secondary_app_warnings)
             hardcoded_failures = 0
             refreshed_price_count = 0
-            failed_hashes: set = set()
+            failed_keys: set = set()
             fetched_groups = 0
             total_to_fetch = len(tier1_targets)
             cat_by_hash = {str(e["hashName"]): dict(e) for e in HOT_MARKET_CATALOG}
@@ -5991,7 +6023,7 @@ class AppleDesktopBackend:
                         self.snapshot_cache.save()
 
             def _publish_live_valuation(published_val: ItemValuation) -> None:
-                target_h = published_val.group.market_hash_name
+                key = (published_val.group.app_id, published_val.group.market_hash_name)
                 with self._valuations_lock:
                     if (
                         int(getattr(self, "_account_generation", 0) or 0) != my_acct_gen
@@ -6003,7 +6035,7 @@ class AppleDesktopBackend:
                         (
                             i
                             for i, item_v in enumerate(cur_list)
-                            if item_v.group.market_hash_name == target_h
+                            if (item_v.group.app_id, item_v.group.market_hash_name) == key
                         ),
                         None,
                     )
@@ -6026,6 +6058,7 @@ class AppleDesktopBackend:
                         self.valuations = cur_list
                     self.data_source = "real"
             for index, g in enumerate(ordered, start=1):
+                key = (g.app_id, g.market_hash_name)
                 if cancel_event is not None and cancel_event.is_set():
                     return False, "库存同步已取消"
 
@@ -6046,12 +6079,12 @@ class AppleDesktopBackend:
                         src_note, had_saved_cost or ledger_cost > 0
                     )
 
-                cached_entry = self.snapshot_cache.valuations.get(g.market_hash_name)
+                cached_entry = self.snapshot_cache.get_valuation_copy(g.market_hash_name, app_id=g.app_id)
                 is_verified_cny_cache = bool(cached_entry) and (
-                    g.market_hash_name not in stale_currency_hashes
+                    key not in stale_currency_keys
                 )
-                is_deferred = g.market_hash_name in tier2_deferred_targets
-                if is_verified_cny_cache and (g.market_hash_name not in all_fetch_targets or is_deferred):
+                is_deferred = key in tier2_deferred_targets
+                if is_verified_cny_cache and (key not in all_fetch_targets or is_deferred):
                     try:
                         val = ItemValuation.from_cache_dict(cached_entry, g)
                         self.engine.recompute_deadline_for_valuation(val)
@@ -6074,7 +6107,7 @@ class AppleDesktopBackend:
                     except Exception:
                         # corrupted cache entry -> re-price in the foreground
                         cached_entry = None
-                        tier1_targets.add(g.market_hash_name)
+                        tier1_targets.add(key)
                         total_to_fetch = len(tier1_targets)
 
                 if is_deferred:
@@ -6101,7 +6134,7 @@ class AppleDesktopBackend:
                     prov_val.quote_is_placeholder = True
                     # Keep the placeholder out of inventory_cache.json until the
                     # background worker produces a real price.
-                    failed_hashes.add(g.market_hash_name)
+                    failed_keys.add(key)
                     real_vals.append(prov_val)
                     if not _account_stale():
                         _publish_live_valuation(prov_val)
@@ -6128,7 +6161,7 @@ class AppleDesktopBackend:
                 )
                 force_hist = False
                 if not incremental:
-                    last_fetch = self.snapshot_cache.history_fetched_at(g.market_hash_name)
+                    last_fetch = self.snapshot_cache.history_fetched_at(g.market_hash_name, app_id=g.app_id)
                     force_hist = (time.time() - last_fetch) > float(
                         getattr(self.config, "history_force_refresh_min_gap_sec", 3600)
                     )
@@ -6192,7 +6225,7 @@ class AppleDesktopBackend:
                             )
                         else:
                             hardcoded_failures += 1
-                            failed_hashes.add(g.market_hash_name)
+                            failed_keys.add(key)
                             val = self.engine.evaluate_item(
                                 g,
                                 [],
@@ -6212,7 +6245,7 @@ class AppleDesktopBackend:
                 if _account_stale():
                     return False, "账号已切换，已中止旧账号库存同步"
                 if val is not None:
-                    if price_refreshed and g.market_hash_name in stale_price_hashes:
+                    if price_refreshed and key in stale_price_keys:
                         refreshed_price_count += 1
                     val.cost_source = cost_source
                     val.history_fetched_at = hist_fetched_at
@@ -6220,7 +6253,7 @@ class AppleDesktopBackend:
                     _publish_live_valuation(val)
                     # v1.8: real-time per-item persistence. Closing the window
                     # at 6/14 no longer throws away the 6 priced items.
-                    if g.market_hash_name not in failed_hashes and not _account_stale():
+                    if key not in failed_keys and not _account_stale():
                         try:
                             self.snapshot_cache.steam_id = self.config.steam_id
                             self.snapshot_cache.upsert_valuation(val)
@@ -6266,14 +6299,14 @@ class AppleDesktopBackend:
                     or str(self.config.steam_id or "") != my_steam_id
                 ):
                     return False, "账号已切换，已中止旧账号库存同步"
-                live_by_hash = {
-                    v.group.market_hash_name: v for v in self.valuations
+                live_by_key = {
+                    (v.group.app_id, v.group.market_hash_name): v for v in self.valuations
                 }
                 manual = PersistenceManager.load_manual_buy_costs(self.config.exclusion_file)
                 for rv in real_vals:
                     self._merge_user_overrides_locked(
                         rv,
-                        live_by_hash.get(rv.group.market_hash_name),
+                        live_by_key.get((rv.group.app_id, rv.group.market_hash_name)),
                         disk_excl_set=latest_excl,
                         disk_costs=latest_costs,
                         disk_sell_dates=latest_sell_dates,
@@ -6290,7 +6323,7 @@ class AppleDesktopBackend:
                 self._restore_fallback_assets()
                 # Publish the clean app flags and their inventory together, under the account guard.
                 self.snapshot_cache.steam_id = my_steam_id
-                cache_vals = [v for v in real_vals if v.group.market_hash_name not in failed_hashes]
+                cache_vals = [v for v in real_vals if (v.group.app_id, v.group.market_hash_name) not in failed_keys]
                 if cache_vals:
                     self.snapshot_cache.sync_from_valuations(cache_vals)
                 else:
@@ -7108,6 +7141,8 @@ def create_apple_http_server(
                 )
                 sync_result["state"] = backend.get_state_payload()
                 self._send_json(sync_result)
+            elif self.path == "/api/batch_sell/preview":
+                self._send_json(backend.preview_batch_sell())
             elif self.path == "/api/batch_sell":
                 self._send_json(backend.start_batch_sell(body))
             elif self.path == "/api/batch_sell/abort":

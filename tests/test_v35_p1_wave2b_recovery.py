@@ -43,6 +43,7 @@ class RecoveryTests(TradingFixture):
 
     def test_malformed_cancel_and_mutation_are_unknown(self):
         client = SteamClient(self.cfg)
+        client.wallet_trade_error = lambda: None  # synthetic CNY session
         for body in ('{"unexpected":true}', '{', '[]', '{}', '', 'null', '{"success":null}'):
             client.request_text = Mock(return_value=body)
             self.assertTrue(client.cancel_market_listing_structured("123").outcome_unknown)
@@ -80,6 +81,7 @@ class RecoveryTests(TradingFixture):
             self.assertTrue(contradictory.outcome_unknown)
 
         real_client = SteamClient(self.cfg)
+        real_client.wallet_trade_error = lambda: None  # synthetic CNY session
         real_client.validate_session_credentials = Mock(return_value=(True, ""))
         real_client.request_text = Mock(side_effect=RuntimeError("HTTP 404 (removelisting)"))
         real_client._throttle = Mock()
@@ -284,6 +286,7 @@ class RecoveryTests(TradingFixture):
 
     def test_secondary_message_429_not_masked_by_error_field(self):
         client = SteamClient(self.cfg)
+        client.wallet_trade_error = lambda: None  # synthetic CNY session
         client.validate_session_credentials = Mock(return_value=(True, ""))
         for payload in (
             '{"error":"Temporary failure","message":"HTTP 429"}',
@@ -309,7 +312,7 @@ class RecoveryTests(TradingFixture):
             self.client.sell_item_structured.return_value = response
             self.ledger.mark_cancelled("a")
             self.ledger.clear_relist_journal("a")
-            sell = self.be.start_batch_sell({})
+            sell = self.be.start_batch_sell(self.be.preview_batch_sell())
             self.assertIn("429", sell["message"])
             self.assertEqual((sell["summary"]["total"], sell["summary"]["processed"]), (2, 1))
             self.assertEqual(self.reload().get_status("a"), "unverified")
@@ -325,6 +328,7 @@ class RecoveryTests(TradingFixture):
 
     def test_non_dict_json_cancel_429_brakes_queue_and_keeps_locks(self):
         real_client = SteamClient(self.cfg)
+        real_client.wallet_trade_error = lambda: None  # synthetic CNY session
         real_client.validate_session_credentials = Mock(return_value=(True, ""))
         self.be.client = real_client
         self.be.batch_relist_coordinator.client = real_client
@@ -358,6 +362,7 @@ class RecoveryTests(TradingFixture):
 
     def test_duplicate_json_keys_in_write_responses_stay_unknown(self):
         client = SteamClient(self.cfg)
+        client.wallet_trade_error = lambda: None  # synthetic CNY session
         client.validate_session_credentials = Mock(return_value=(True, ""))
         client.request_text = Mock(return_value='{"success":false,"success":true}')
         dup_cancel = client.cancel_market_listing_structured("123")
@@ -411,6 +416,7 @@ class RecoveryTests(TradingFixture):
 
     def test_cancel_body_429_is_not_http_rejection(self):
         client = SteamClient(self.cfg)
+        client.wallet_trade_error = lambda: None  # synthetic CNY session
         client.request_text = Mock(return_value='{"message":"HTTP 429"}')
         result = client.cancel_market_listing_structured("123")
         self.assertTrue(result.outcome_unknown and result.rate_limited)
@@ -418,6 +424,7 @@ class RecoveryTests(TradingFixture):
 
     def test_ambiguous_429_brakes_and_keeps_locks(self):
         client = SteamClient(self.cfg)
+        client.wallet_trade_error = lambda: None  # synthetic CNY session
         client.validate_session_credentials = Mock(return_value=(True, ""))
         other = self.valuation("b")
         other.group.market_hash_name = "Other"
@@ -429,7 +436,7 @@ class RecoveryTests(TradingFixture):
             response = client.sell_item_structured("a", 100)
             self.assertTrue(response.rate_limited and response.outcome_unknown)
             self.client.sell_item_structured.return_value = response
-            sell = self.be.start_batch_sell({})
+            sell = self.be.start_batch_sell(self.be.preview_batch_sell())
             self.assertIn("429", sell["message"])
             self.assertEqual((sell["summary"]["total"], sell["summary"]["processed"]), (2, 1))
             self.assertEqual(self.reload().get_status("a"), "unverified")
@@ -462,7 +469,7 @@ class RecoveryTests(TradingFixture):
             self.assertFalse(coord.status()["running"])
             self.assertTrue(coord.is_worker_active())
             self.assertFalse(self.be.run_deadline_and_pump_patrol()["ok"])
-            self.assertFalse(self.be.start_batch_sell({})["ok"])
+            self.assertFalse(self.be.start_batch_sell(self.be.preview_batch_sell())["ok"])
         finally:
             release.set()
             self.be.join_background_workers()
@@ -480,7 +487,7 @@ class RecoveryTests(TradingFixture):
 
         self.client.sell_item_structured.side_effect = sell
         coord = self.be.batch_coordinator
-        self.assertTrue(self.be.start_batch_sell({"async_mode": True})["ok"])
+        self.assertTrue(self.be.start_batch_sell(dict(self.be.preview_batch_sell(), async_mode=True))["ok"])
         try:
             self.assertTrue(entered.wait(4))
             self.switch_account()
@@ -496,7 +503,7 @@ class RecoveryTests(TradingFixture):
     def test_worker_start_failure_rolls_back_both_queues(self):
         with patch.object(threading.Thread, "start", side_effect=RuntimeError("startup")), patch.object(
                 self.be, "_register_background_worker") as register:
-            self.assertFalse(self.be.start_batch_sell({"async_mode": True})["ok"])
+            self.assertFalse(self.be.start_batch_sell(dict(self.be.preview_batch_sell(), async_mode=True))["ok"])
             self.assertFalse(self.relist(async_mode=True)["ok"])
             register.assert_not_called()
         for coord in (self.be.batch_coordinator, self.be.batch_relist_coordinator):
@@ -603,7 +610,7 @@ class RecoveryTests(TradingFixture):
         self.client.sell_item_structured.return_value = SellResult("a", self.NAME, False, message="rejected")
         with patch.object(self.be, "_register_background_worker",
                           wraps=self.be._register_background_worker) as register:
-            self.assertTrue(self.be.start_batch_sell({"async_mode": True})["ok"])
+            self.assertTrue(self.be.start_batch_sell(dict(self.be.preview_batch_sell(), async_mode=True))["ok"])
             self.be.join_background_workers()
             self.assertFalse(self.be.batch_coordinator._thread.is_alive())
             self.assertTrue(self.relist(async_mode=True)["ok"])
@@ -614,6 +621,7 @@ class RecoveryTests(TradingFixture):
 
     def test_write_cooldown_prevents_more_requests_until_reset(self):
         client = SteamClient(self.cfg)
+        client.wallet_trade_error = lambda: None  # synthetic CNY session
         client.validate_session_credentials = Mock(return_value=(True, ""))
         client._post_form_with_status = Mock(return_value=(429, ""))
         client.request_text = Mock(return_value="")
@@ -639,7 +647,7 @@ class RecoveryTests(TradingFixture):
         other.group.market_hash_name = "Other"
         self.be.valuations.append(other)
         self.client.sell_item_structured.return_value = SellResult("a", self.NAME, False, rate_limited=True)
-        result = self.be.start_batch_sell({})
+        result = self.be.start_batch_sell(self.be.preview_batch_sell())
         self.assertEqual(result["summary"]["total"], 2)
         self.assertEqual(result["summary"]["processed"], 1)
         self.assertIn("429", result["message"])
@@ -664,6 +672,7 @@ class RecoveryTests(TradingFixture):
 
     def test_structured_cancel_classification_and_legacy_tuple(self):
         client = SteamClient(self.cfg)
+        client.wallet_trade_error = lambda: None  # synthetic CNY session
         client.request_text = Mock(return_value='{"success":true}')
         self.assertEqual(client.cancel_market_listing_structured("123"), CancelResult(True, "已撤单"))
         self.assertTrue(client.cancel_market_listing("123")[0])
@@ -721,7 +730,7 @@ class RecoveryTests(TradingFixture):
             try:
                 barrier.wait()
                 self.assertFalse(self.relist()["ok"])
-                self.assertFalse(self.be.start_batch_sell({})["ok"])
+                self.assertFalse(self.be.start_batch_sell(self.be.preview_batch_sell())["ok"])
                 self.assertFalse(self.be.run_deadline_and_pump_patrol()["ok"])
             finally:
                 release.set()
