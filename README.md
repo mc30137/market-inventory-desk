@@ -1,5 +1,7 @@
 # Steam AutoFlip
 
+> **自用说明 / Personal Use Notice**：本项目为个人自用与日常归档的桌面端市场库存估值与挂单辅助工具，按原样提供（as-is），不提供对外分发、托管或技术支持。
+
 面向 CS2 箱子、胶囊与贴纸（同质化商品 `commodity == 1`）的 Steam 倒余额智能定价与批量上架桌面工具。
 
 - [项目规则与验收](AGENTS.md) · [任务与源码索引](PROJECT_INDEX.md)
