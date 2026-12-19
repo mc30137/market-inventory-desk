@@ -716,6 +716,20 @@
         <p id="reviewEvidence"></p>
         <p id="reviewWindow"></p>
       </section>
+      <section aria-labelledby="reviewQualityTitle">
+        <h3 id="reviewQualityTitle">校准样本质量</h3>
+        <div class="reviewFigures">
+          <div>到期结果覆盖率<strong id="qualityCoverage"></strong></div>
+          <div>多件批次提交齐全率<strong id="qualityComplete"></strong></div>
+          <div>单件样本 / 最低要求<strong id="qualityUnits"></strong></div>
+          <div>整批样本 / 最低要求<strong id="qualityBatches"></strong></div>
+        </div>
+        <p id="qualityDetails"></p>
+        <p id="qualityPlans"></p>
+        <p id="qualityUnitGate"></p>
+        <p id="qualityBatchGate"></p>
+        <p>初筛只用于判断数据是否足够继续评估，不预测成交概率，也不调整挂价。</p>
+      </section>
       <section>
         <div class="reviewRow">
           <h3>同批库存的报价对照</h3>
@@ -1296,7 +1310,32 @@
       const label = {T1:"24 小时", T14:"14 天", DEADLINE:"截止日"}[e.horizon];
       return `首次在售均价 ${amount(e.mean_buyer)}（${e.priced} 件），${e.batches} 个匿名批次共记录 ${e.members} 件。` +
         `首次在售起算（${label}）：已售 ${e.sold} · 到期仍在售 ${e.unsold} · 观察中 ${e.observing} · 撤单 ${e.cancelled} · 未知 ${e.unknown}。` +
-        `未见在售 ${e.no_live} · 无有效窗口 ${e.no_window} · 旧记录 ${e.legacy}。证据不足以估计成交概率。`;
+        `未见在售 ${e.no_live} · 无有效窗口 ${e.no_window} · 旧记录 ${e.legacy}。`;
+    }
+
+    function renderSampleQuality(q, text, pct) {
+      const l = q.limits;
+      text("qualityCoverage", pct(q.coverage_pct));
+      text("qualityComplete", pct(q.complete_pct));
+      text("qualityUnits", `${q.usable} / ${l.units}`);
+      text("qualityBatches", `${q.batch_usable} / ${l.batches}`);
+      text("qualityDetails", (q.mature
+        ? `已到期 ${q.mature} 件，结果明确 ${q.coverage} 件，价格有效 ${pct(q.priced_pct)}，未知 ${pct(q.unknown_pct)}，撤单 ${q.cancelled} 件。可用样本占 ${pct(q.usable_pct)}。`
+        : "暂无已到期样本。") + `未到期 ${q.immature} 件。只有能关联当前策略、估值和有效执行价的明确结果才进入校准样本。`);
+      text("qualityPlans", `计划 ${q.plans} 批（含单件），提交齐全 ${q.complete} 批，缺件或待核对 ${q.partial} 批，无记录 ${q.empty} 批。另有 ${q.unplanned} 批缺计划。多件批次 ${q.multi_complete}/${q.multi} 提交齐全，已到期 ${q.batch_mature} 批，结果明确 ${q.batch_known} 批（${pct(q.batch_coverage_pct)}）。`);
+      const gaps = {
+        write_failed: "排查记录写入失败", units: `至少 ${l.units} 件`,
+        unit_class: `已售和到期仍在售各至少 ${l.unit_class} 件`,
+        coverage: `结果覆盖率 ≥ ${l.coverage}%`, priced: `有效价格占比 ≥ ${l.priced}%`,
+        unknown: `未知占比 ≤ ${l.unknown}%`, batches: `至少 ${l.batches} 批`,
+        batch_class: `全售和未全售各至少 ${l.batch_class} 批`,
+        complete: `提交齐全率 ≥ ${l.complete}%`, batch_coverage: `整批结果覆盖率 ≥ ${l.coverage}%`
+      };
+      const missing = keys => keys.map(k => gaps[k]).join("、");
+      text("qualityUnitGate", `单件初筛（已售 ${q.positive}，未售 ${q.negative}）` +
+        (q.unit_pass ? "通过" : "未通过，需满足 " + missing(q.unit_gaps)));
+      text("qualityBatchGate", `整批初筛（全售 ${q.all_sold}，未全售 ${q.not_all_sold}）` +
+        (q.batch_pass ? "通过" : "未通过，需满足 " + [q.unit_pass ? "" : "单件初筛通过", missing(q.batch_gaps)].filter(Boolean).join("、")));
     }
 
     function initPricingReview() {
@@ -1321,6 +1360,7 @@
           ? `台账挂价均值 ${amount(a.mean_buyer)}（${a.priced} 件），${a.linked} 件有近期报价。成交中 ${a.net_known} 件有人民币实收凭据，远端消失不算成交。`
           : "仅匹配到 Steam 成交历史后才计入已售。");
         text("reviewWindow", a.total ? formatOfferWindow(data.evidence, amount) : "");
+        renderSampleQuality(data.quality, text, pct);
         text("reviewCoverage", c.samples
           ? `${c.samples} 次估值中，${c.eligible} 次可比较排队情景（${c.eligible_units} 件），覆盖率 ${pct(c.coverage_pct)}。`
           : c.horizon === "DEADLINE" ? "暂时没有设定有效截止日的估值。" : "暂无样本，等待开启记录后的真实库存估值。");

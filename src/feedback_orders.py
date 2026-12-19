@@ -37,10 +37,14 @@ def token(secret, kind, value, app=0):
     return hmac.new(secret, content, hashlib.sha256).digest()[:16]
 
 
+def batch_key(owner, run, app, item):
+    return token(owner, "batch", run + ":" + item.hex(), app) if run else None
+
+
 def _execution(db, owner, app, item, context, enabled_at, opened):
     if not isinstance(context, Submission):
         return None, None, None, None
-    batch = token(owner, "batch", context.run + ":" + item.hex(), app) if context.run else None
+    batch = batch_key(owner, context.run, app, item)
     end = PricingBaselineV34.parse_deadline_datetime(context.deadline)
     try:
         deadline = int(end.timestamp()) if end else None

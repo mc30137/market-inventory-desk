@@ -313,6 +313,9 @@ class TestBatchRelistPreviewAndExecution(unittest.TestCase):
             self.assertEqual(res["summary"]["cancelled"], 4)
             self.assertEqual(res["summary"]["repriced"], 2)
             evidence = be.pricing_feedback.report(cfg.steam_id)["evidence"]
+            quality = be.pricing_feedback.report(cfg.steam_id)["quality"]
+            self.assertEqual((quality["plans"], quality["expected"]), (4, 5))
+            self.assertEqual((quality["complete"], quality["partial"], quality["empty"]), (1, 1, 2))
             self.assertEqual((evidence["members"], evidence["batches"]), (3, 2))
             self.assertEqual((evidence["no_live"], evidence["priced"]), (2, 1))
             self.assertEqual(res["summary"]["failed"], 3)

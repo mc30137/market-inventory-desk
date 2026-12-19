@@ -10,6 +10,7 @@ from contextlib import closing, contextmanager
 
 from src import feedback_orders as orders
 from src.feedback_evidence import summarize_windows
+from src.feedback_quality import PLAN_SCHEMA, SampleQuality, save_plan
 from src.pricing_replay import DAY, HORIZONS, compare_items, freeze_quote
 from src.pricing import PricingBaselineV34
 
@@ -24,7 +25,12 @@ CREATE TABLE points(owner BLOB,app INTEGER,item BLOB,ts INTEGER,seen INTEGER,cen
                     PRIMARY KEY(owner,app,item,ts));
 CREATE TABLE spans(owner BLOB,app INTEGER,item BLOB,ts INTEGER,start INTEGER,through INTEGER,
                    PRIMARY KEY(owner,app,item,ts));
-""" + orders.SCHEMA + "PRAGMA user_version=2;"
+""" + orders.SCHEMA + PLAN_SCHEMA + "PRAGMA user_version=3;"
+
+
+def _tables(db):
+    base = ("offers", "quotes", "points", "spans")
+    return base + ("batch_plans",) if db.execute("PRAGMA user_version").fetchone()[0] >= 3 else base
 
 
 class PricingFeedback:
@@ -51,7 +57,7 @@ class PricingFeedback:
                 # A report may scan many items while a trade appends an observation.
                 db.execute("PRAGMA journal_mode=WAL")
                 db.executescript("BEGIN IMMEDIATE;" + _SCHEMA + "COMMIT;")
-            elif version not in (1, 2):
+            elif version not in (1, 2, 3):
                 raise ValueError("incompatible feedback schema")
             db.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
             secret = db.execute("SELECT salt FROM installation").fetchone()[0]
@@ -61,7 +67,7 @@ class PricingFeedback:
 
     @staticmethod
     def _purge(db, owner, before=None):
-        for table in ("offers", "quotes", "points", "spans"):
+        for table in _tables(db):
             column = "observed" if table == "offers" else "ts"
             if before is None:
                 db.execute("DELETE FROM " + table + " WHERE owner=?", (owner,))
@@ -95,11 +101,14 @@ class PricingFeedback:
             with self._session(sid) as (db, owner, account):
                 if not account or not account["enabled"]:
                     return 0
-                # Only an opted-in write can upgrade a v1 database. Existing rows stay NULL.
-                if db.execute("PRAGMA user_version").fetchone()[0] == 1:
+                # Only an opted-in write can migrate the database. Never infer old plans.
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version == 1:
                     for column in orders.EVIDENCE_COLUMNS:
                         db.execute("ALTER TABLE offers ADD COLUMN " + column)
-                    db.execute("PRAGMA user_version=2")
+                if version < 3:
+                    db.execute(PLAN_SCHEMA)
+                    db.execute("PRAGMA user_version=3")
                 now = int(self.clock())
                 if now - account["pruned"] >= DAY:
                     self._purge(db, owner, now - RETENTION)
@@ -108,6 +117,9 @@ class PricingFeedback:
         except Exception:
             self._failed_accounts.add(sid)
             return 0
+
+    def observe_plan(self, sid, run, members):
+        self._write(sid, lambda db, owner, account, now: save_plan(db, owner, now, run, members))
 
     def observe_listing(self, entry, ttl=1800):
         def record(db, owner, account, now):
@@ -189,10 +201,15 @@ class PricingFeedback:
         with self._session(sid, readonly=True) as (db, owner, account):
             enabled = bool(account and account["enabled"])
             actual = orders.summarize(db, owner, now)
-            evidence = summarize_windows(db, owner, now, horizon)
+            quality = SampleQuality(now, horizon)
+            evidence = summarize_windows(db, owner, now, horizon, quality)
+            tables = _tables(db) if db is not None else ()
+            plans = (db.execute("SELECT * FROM batch_plans WHERE owner=?", (owner,))
+                     if "batch_plans" in tables else ())
+            assessment = quality.finish(plans, sid in self._failed_accounts)
             comparison = compare_items(self._item_groups(db, owner), now, horizon)
             has_data = bool(account and any(db.execute(
                 "SELECT 1 FROM " + table + " WHERE owner=? LIMIT 1", (owner,)).fetchone()
-                for table in ("quotes", "offers", "points", "spans")))
+                for table in tables))
         return {"enabled": enabled, "has_data": has_data, "write_failed": sid in self._failed_accounts,
-                "actual": actual, "evidence": evidence, "comparison": comparison}
+                "actual": actual, "evidence": evidence, "quality": assessment, "comparison": comparison}

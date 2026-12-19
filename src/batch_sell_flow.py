@@ -16,7 +16,7 @@ import inspect
 import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from src.feedback_evidence import new_run, submission
+from src.feedback_evidence import new_run, record_plan, submission
 from src.models import (
     AppConfig,
     ItemValuation,
@@ -355,6 +355,8 @@ class BatchSellCoordinator:
         if run_steam_id is None:
             run_steam_id = str(getattr(self.ledger, "active_steam_id", "") or "").strip()
         run = new_run()
+        record_plan(self.ledger, run_steam_id, run,
+                    ((v.group.app_id, v.group.market_hash_name, aid) for v, _, aid in plan))
         for valuation, batch, asset_id in plan:
             if self._abort_event.is_set():
                 break

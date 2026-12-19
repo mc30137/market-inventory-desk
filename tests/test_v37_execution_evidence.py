@@ -81,6 +81,7 @@ class EvidenceTests(unittest.TestCase):
         self.ledger = ListedAssetLedger(str(path), self.sid)
         self.ledger._now = lambda: self.now + 0.1
         self.ledger.on_feedback = self.store.observe_listing
+        self.ledger.on_feedback_plan = self.store.observe_plan
         self.cfg = AppConfig(steam_id=self.sid, exclusion_file=str(path.with_name("prefs.json")))
 
     def rows(self, sid=None):
@@ -109,6 +110,9 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(client.sell_item_structured.call_count, 2)
         pending, live = self.rows()
+        quality = self.store.report(self.sid, "T14")["quality"]
+        self.assertEqual((quality["multi_complete"], quality["expected"]), (1, 2))
+        self.assertEqual(quality["batch_mature"], 0)
         self.assertEqual((pending["submitted_seller"], live["submitted_seller"]), (7827, 7914))
         self.assertIsNone(live["net"])
         self.assertEqual((pending["first_live"], pending["live_buyer"]), (None, None))
@@ -131,6 +135,9 @@ class EvidenceTests(unittest.TestCase):
         stats = self.evidence()
         self.assertEqual((stats["batches"], stats["members"], stats["mean_buyer"]), (1, 2, 9200))
         self.assertEqual((stats["unsold"], stats["unknown"]), (1, 1))
+        quality = self.store.report(self.sid, "T14")["quality"]
+        self.assertEqual((quality["mature"], quality["coverage_pct"], quality["usable"]), (2, 50, 0))
+        self.assertEqual(quality["batch_usable"], 0)
         self.assertEqual(self.evidence("DEADLINE")["unsold"], 1)
         self.assertNotIn("private-run", Path(self.ledger.path).read_text("utf-8"))
         raw = self.store.path.read_bytes() + json.dumps(stats).encode()

@@ -63,7 +63,7 @@ from src import start_menu as start_menu_helper
 from src.models import ledger_listing_timestamp, supported_kwargs
 from src.models import AppConfig, InventoryGroup, ItemValuation, MarketMetrics, OrderTier, PriceHistory, PricePoint, SellResult, SteamFeeCalculator
 from src.pricing import SmartPricingEngine
-from src.feedback_evidence import new_run, submission
+from src.feedback_evidence import new_run, record_plan, submission
 from src.pricing_feedback import PricingFeedback
 from src.pricing_replay import HORIZONS
 from src.steam_client import HOT_MARKET_CATALOG, SteamClient
@@ -829,6 +829,7 @@ class AppleDesktopBackend:
         )
         self.pricing_feedback = PricingFeedback(config.listed_assets_file)
         self.listed_ledger.on_feedback = self._observe_listing_feedback
+        self.listed_ledger.on_feedback_plan = self._observe_feedback_plan
         self._trade_queue_lock = threading.RLock()
         self._patrol_active = False
         self.batch_coordinator = BatchSellCoordinator(
@@ -2795,6 +2796,10 @@ class AppleDesktopBackend:
                 _BACKGROUND_WORKERS.append(self._listing_sync_thread)
             self._listing_sync_thread.start()
 
+    def _observe_feedback_plan(self, sid, run, members):
+        if self.config.currency == 23 and sid == self.config.steam_id:
+            self.pricing_feedback.observe_plan(sid, run, members)
+
     def _observe_listing_feedback(self, entry: dict) -> None:
         # Called under the ledger lock. Do not take the valuations or trade queue lock here.
         if self.config.currency == 23 and entry["steam_id"] == self.config.steam_id:
@@ -4005,6 +4010,9 @@ class AppleDesktopBackend:
         seen = set()
         wallet_checked = False
         feedback_run = new_run()
+        if action != "cancel_only":
+            record_plan(self.listed_ledger, sid, feedback_run,
+                        ((act.app_id, h, act.asset_id) for act in candidates))
         for act in candidates:
             lid = str(act.listing_id or "").strip()
             if lid in seen:

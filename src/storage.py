@@ -1120,6 +1120,7 @@ class ListedAssetLedger:
         self.path = path
         self.active_steam_id: str = str(steam_id or "").strip()
         self.on_feedback = None
+        self.on_feedback_plan = None
         self._inflight_relists: Set[str] = set()
         self.relist_journal: Dict[str, Dict[str, Any]] = {}
         self.listed: Dict[str, Dict[str, Any]] = {}

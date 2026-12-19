@@ -21,6 +21,17 @@ def new_run():
         return None
 
 
+def record_plan(ledger, sid, run, members):
+    """Pass the fixed queue to the optional recorder before any item can be skipped."""
+    try:
+        callback = getattr(ledger, "on_feedback_plan", None)
+        if run and sid and callback and sid == ledger.active_steam_id:
+            callback(sid, run, members)
+    except Exception:
+        # Never abort a trade or retry a write for a reporting failure.
+        pass
+
+
 def submission(run, method, valuation=None, deadline=""):
     """Snapshot only execution inputs. Optional metadata must never interrupt a sale."""
     try:
@@ -38,6 +49,16 @@ def submission(run, method, valuation=None, deadline=""):
         return None
 
 
+def window_end(row, horizon):
+    start = row["first_live"]
+    if start is None:
+        return None
+    if horizon == "DEADLINE":
+        end = row["deadline"]
+        return end if end and end > start else None
+    return start + {"T1": DAY, "T14": 14 * DAY}[horizon]
+
+
 def classify_window(row, now, horizon):
     """Endpoint evidence only. A later sale or disappearance cannot prove a negative."""
     if "initial_state" not in row.keys() or not row["initial_state"]:
@@ -45,12 +66,9 @@ def classify_window(row, now, horizon):
     start = row["first_live"]
     if start is None or start > now:
         return "no_live"
-    if horizon == "DEADLINE":
-        end = row["deadline"]
-        if not end or end <= start:
-            return "no_window"
-    else:
-        end = start + {"T1": DAY, "T14": 14 * DAY}[horizon]
+    end = window_end(row, horizon)
+    if end is None:
+        return "no_window"
     sold = row["sold_at"]
     if sold is not None and start <= sold <= min(end, now):
         return "sold"
@@ -63,7 +81,7 @@ def classify_window(row, now, horizon):
     return "observing" if now < end else "unknown"
 
 
-def summarize_windows(db, owner, now, horizon):
+def summarize_windows(db, owner, now, horizon, quality=None):
     """Expose counts only. Observed members do not establish a complete batch."""
     counts = Counter(dict.fromkeys(("legacy", "no_live", "no_window", "sold", "unsold",
                                     "cancelled", "unknown", "observing", "priced",
@@ -71,11 +89,19 @@ def summarize_windows(db, owner, now, horizon):
     batches = set()
     total = 0
     if db is not None:
-        for row in db.execute("SELECT * FROM offers WHERE owner=?", (owner,)):
+        query = "SELECT * FROM offers WHERE owner=?"
+        if quality is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 2:
+            # Pruning can remove the input quote while the order remains active.
+            query = ("SELECT o.*, q.ts AS retained_quote FROM offers o LEFT JOIN quotes q "
+                     "ON q.owner=o.owner AND q.app=o.app AND q.item=o.item AND q.ts=o.execution_quote_at "
+                     "WHERE o.owner=?")
+        for row in db.execute(query, (owner,)):
             result = classify_window(row, now, horizon)
             counts[result] += 1
             if result == "legacy":
                 continue
+            if quality is not None:
+                quality.observe(row, result)
             if row["live_buyer"] is not None:
                 total += row["live_buyer"]
                 counts["priced"] += 1

@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from src.feedback_evidence import new_run, submission
+from src.feedback_evidence import new_run, record_plan, submission
 from src.listing_patrol_mixin import classify_cancel_failure, compute_stale_markdown_plan
 from src.models import SUPPORTED_APP_IDS, ledger_listing_timestamp, strict_supported_app_id
 from src.models import AppConfig, CancelResult, ItemValuation, SellResult, SteamFeeCalculator, write_rate_limit_message
@@ -974,6 +974,8 @@ class BatchRelistCoordinator:
             return True, entry, ""
 
         run = new_run()
+        record_plan(self.ledger, start_steam_id, run,
+                    ((e.app_id, e.market_hash_name, e.asset_id) for e in plan if e.action != "cancel_only"))
         inflight = contextlib.ExitStack()
 
         def journal(item: RelistPlanEntry, phase: str) -> None:
