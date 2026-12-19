@@ -433,8 +433,14 @@ class TestDota2Support(unittest.TestCase):
         with mock.patch.object(backend.client, "fetch_inventory_groups", return_value=[dota_group]), \
              mock.patch.object(backend.client, "fetch_history", return_value=cny_hist), \
              mock.patch.object(backend.client, "fetch_orderbook", return_value=(cny_tiers, 1.85)), \
+             mock.patch.object(backend.client, "fetch_external_cash_price", return_value=None), \
              mock.patch.object(backend.client, "fetch_wallet_fee_info", return_value=None):
             ok, _ = backend.fetch_real_inventory(_allow_cookie_refresh=False, incremental=True)
+            # Cooldown-only pricing runs after READY. Keep the mocks alive until it completes.
+            worker = backend._tier2_pricing_thread
+            if worker is not None:
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
 
         self.assertTrue(ok)
         self.assertAlmostEqual(backend.valuations[0].metrics.ask1_cny, 2.09, places=2)
