@@ -8,7 +8,7 @@
 
 | 任务 | 最小读取范围（Python 模块在 `src/`） | 额外禁读 |
 |---|---|---|
-| 1. 定价与手续费 | `pricing.py`、`models.py`，回放见 `pricing_replay.py`，盘口与历史来源另走第 2 域 | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
+| 1. 定价与手续费 | `pricing.py`、`models.py`，回放见 `pricing_replay.py`、`liquidity_review.py`，盘口与历史来源另走第 2 域 | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
 | 2. 库存同步与缓存 | `steam_client.py`、`inventory_sync_flow.py`、`storage.py`、后端 B8 | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
 | 3. 挂单巡检与对账 | `listing_patrol_mixin.py`、`storage.py`、后端 B4，复盘见 `feedback_orders.py`、`pricing_feedback.py` | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
 | 4. 批量上架 | `batch_sell_flow.py`、`storage.py`、后端 B3 和 B10 的批量路由 | `pricing.py`, `buff_sync.py` |
@@ -26,7 +26,7 @@
 
 ## 2. 后端 `src/apple_server.py`
 
-下表及界面表列出 v3.5 的定位锚点。先搜索符号，按需读取命中点附近约 50 行，证据足够即停止。
+下表及界面表列出 v3.6 的定位锚点。先搜索符号，按需读取命中点附近约 50 行，证据足够即停止。
 
 | 编号 | 入口与职责（行号） |
 |---|---|
@@ -46,12 +46,12 @@
 | 编号 | 入口与职责（行号） |
 |---|---|
 | U1 | Tailwind、Lucide 与全局样式 1–173 |
-| U2 | 静态 DOM、库存栏、详情与弹窗 174–1205 |
-| U3 | 状态、API 与初始化脚本 1206 起 |
-| U4 | `renderAll` 1870、`renderInventoryList` 1964、`renderMarketExplorerCatalog` 2428 |
-| U5 | `renderMyActiveListingsCard` 3261、`renderDetailPanel` 3534 |
-| U6 | `renderMarketOrderTiersAndLegend` 3747、30 日图表与交互 |
-| U7 | `btnPinToStart` 1068、`renderStartPinState` 4613、`refreshStartPinStatus`、`runStartPinAction` |
-| U8 | `renderBatchStatus` 4896、`openBatchModal` 4983 |
-| U9 | `renderBatchRelistStatus` 2741、`pollBatchRelistStatus` 2906、`startTargetedRelist` 3074 |
-| U10 | 定价复盘 `pricingReview` 691、`initPricingReview` 1242 |
+| U2 | 静态 DOM、库存栏、详情与弹窗 174–1216 |
+| U3 | 状态、API 与初始化脚本 1217 起 |
+| U4 | `renderAll` 1922、`renderInventoryList` 2016、`renderMarketExplorerCatalog` 2480 |
+| U5 | `renderMyActiveListingsCard` 3313、`renderDetailPanel` 3586 |
+| U6 | `renderMarketOrderTiersAndLegend` 3799、30 日图表与交互 |
+| U7 | `btnPinToStart` 1079、`renderStartPinState` 4665、`refreshStartPinStatus`、`runStartPinAction` |
+| U8 | `renderBatchStatus` 4948、`openBatchModal` 5035 |
+| U9 | `renderBatchRelistStatus` 2793、`pollBatchRelistStatus` 2958、`startTargetedRelist` 3126 |
+| U10 | 定价复盘 `pricingReview` 691、`initPricingReview` 1293、`renderLiquidityReview` 1253 |
