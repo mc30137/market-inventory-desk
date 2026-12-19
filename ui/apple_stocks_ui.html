@@ -729,6 +729,17 @@
           </tbody>
         </table>
         <p id="reviewGaps"></p>
+        <details id="liquidityReview">
+          <summary class="cursor-pointer py-2 font-medium text-[#0051c2]">按流动性对照候选规则</summary>
+          <p id="liquidityStatus"></p>
+          <select id="liquidityGroup" aria-label="选择流动性分组" style="max-width:100%"></select>
+          <p id="liquidityCounts"></p>
+          <table id="liquidityTable" aria-label="分组报价对照">
+            <thead><tr><th>独立规则</th><th>变化次数</th><th>单件实收差</th><th>排队区间</th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <p>按近 7 天成交天数、件数、买卖价差和末笔行情时距分组。差额为相对 v3.4 的平均预估实收变化。每次只试一项规则，保留原价的样本计零差额。仅供复盘，不影响上架。</p>
+        </details>
         <p>每次估值按单档基准价比较。区间按聚合行情估算可覆盖件数占比，分别假设同价排在队尾或队首。触价不保证成交，报价差额不能计为收益。</p>
       </section>
       <section>
@@ -1239,6 +1250,46 @@
       });
     }
 
+    function renderLiquidityReview(report) {
+      const el = id => document.getElementById(id);
+      const select = el("liquidityGroup"), table = el("liquidityTable");
+      const groups = report.groups;
+      const categories = {case:"箱子", sticker:"印花", weapon:"武器", agent:"探员", music:"音乐盒",
+        treasure:"珍藏", wearable:"饰品", bundle:"套装", other:"其他"};
+      const spread = {tight:"≤1%", medium:"1–5%", wide:">5%", unknown:"未知"};
+      const age = {"6h":"≤6h", "24h":"6–24h", stale:">24h", missing:"无记录"};
+      const rules = {fixed:"v3.4", decay:"趋势衰减", volatility:"波动保护", outlier:"异常过滤"};
+      el("liquidityStatus").textContent = (groups.length ? groups.length + " 个分组" : "暂无新分组样本")
+        + (report.legacy_samples ? "，另有 " + report.legacy_samples + " 条旧估值缺少当时的分组信息" : "");
+      select.replaceChildren();
+      select.hidden = table.hidden = !groups.length;
+      el("liquidityCounts").textContent = "";
+      groups.forEach(({labels:l}, i) => {
+        const label = [l.app === "730" ? "CS2" : "Dota 2", categories[l.category], l.days+" 天",
+          l.volume+" 件", "价差 "+spread[l.spread], "时距 "+age[l.freshness]].join(" · ");
+        select.add(new Option(label, String(i)));
+      });
+      select.onchange = () => {
+        const g = groups[select.selectedIndex];
+        const body = table.tBodies[0];
+        body.replaceChildren();
+        if (!g) return;
+        el("liquidityCounts").textContent = g.samples + " 次估值，证据不足 " + g.fallback +
+          " 次，触发保护 " + g.protected + " 次。可比较排队 " + g.eligible + " 次，共 " + g.units + " 件。";
+        for (const [key, label] of Object.entries(rules)) {
+          const p = g.policies[key], row = body.insertRow();
+          const header = document.createElement("th");
+          header.scope = "row";
+          header.textContent = label;
+          row.appendChild(header);
+          row.insertCell().textContent = key === "fixed" ? "—" : String(p.changed);
+          row.insertCell().textContent = key === "fixed" ? "基准" : p.delta_net + " 分";
+          row.insertCell().textContent = p.low_pct == null ? "—" : p.low_pct + "% – " + p.high_pct + "%";
+        }
+      };
+      select.onchange();
+    }
+
     function initPricingReview() {
       const el = id => document.getElementById(id);
       const dialog = el("pricingReview");
@@ -1248,6 +1299,7 @@
       let request = 0, last = null;
       function render(data) {
         const a = data.actual, c = data.comparison;
+        renderLiquidityReview(c.liquidity);
         text("reviewStatus", data.enabled ? "正在记录" : data.has_data ? "已暂停" : "未开启");
         text("reviewTotal", a.total);
         text("reviewSold", a.sold);

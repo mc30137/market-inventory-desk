@@ -12,6 +12,7 @@ from src.models import (
     PricePoint, SteamFeeCalculator as Fees,
 )
 from src.pricing import PricingBaselineV34
+from src.liquidity_review import GroupComparison, attach_experiments, matched
 
 DAY = 86400
 VERSIONS = {"legacy": "c2a2e8b", "fixed": "abdf5a6", "ask": "ask1-v1"}
@@ -113,6 +114,7 @@ def freeze_quote(val: ItemValuation, at: int, deadline: int, strategy: str,
                 "queue": _queue(val.metrics.tiers, buyer) if book else None,
             }
         frame["plans"][horizon] = {"end": end, "blocked": blocked, "quotes": quotes}
+    attach_experiments(frame, val, floor, _queue)
     return frame
 
 
@@ -133,6 +135,7 @@ def compare_items(groups, as_of, horizon):
     """Consume one item's frames, price buckets and coverage spans at a time."""
     if horizon not in HORIZONS:
         raise ValueError("invalid horizon")
+    liquidity = GroupComparison()
     totals = dict(samples=0, units=0, protected=0, quote_only=0, observing=0,
                   unknown=0, eligible=0, eligible_units=0)
     results = {key: dict(quote_sum=0, net_sum=0, matched_low=0, matched_high=0)
@@ -160,25 +163,26 @@ def compare_items(groups, as_of, horizon):
                 row["quote_sum"] += quote["buyer"]
                 row["net_sum"] += quote["net"]
             end = plan["end"]
+            points = None
+            if end <= as_of and covered_until[bisect_right(starts, at)] >= end:
+                points = prices[bisect_right(times, at):bisect_right(times, end)]
+            liquidity.add(frame, plan, points)
             if plan["blocked"]:
                 totals["protected"] += 1
             elif not frame["book"] or any(q["queue"] is None for q in plan["quotes"].values()):
                 totals["quote_only"] += 1
             elif end > as_of:
                 totals["observing"] += 1
-            elif covered_until[bisect_right(starts, at)] < end:
+            elif points is None:
                 totals["unknown"] += 1
             else:
                 totals["eligible"] += 1
                 totals["eligible_units"] += qty
-                points = prices[bisect_right(times, at):bisect_right(times, end)]
                 for key, row in results.items():
                     quote = plan["quotes"][key]
-                    ahead, tied = quote["queue"]
-                    above = sum(n for p, n in points if p > quote["buyer"])
-                    touched = sum(n for p, n in points if p == quote["buyer"])
-                    row["matched_low"] += min(qty, max(0, above - tied))
-                    row["matched_high"] += min(qty, max(0, above + touched - ahead))
+                    low, high = matched(quote, points, qty)
+                    row["matched_low"] += low
+                    row["matched_high"] += high
     for row in results.values():
         for name in ("quote", "net"):
             total = row.pop(name + "_sum")
@@ -188,7 +192,8 @@ def compare_items(groups, as_of, horizon):
             row[suffix + "_pct"] = _ratio(count, totals["eligible_units"])
     totals["coverage_pct"] = _ratio(totals["eligible"], totals["samples"])
     totals["unknown_pct"] = _ratio(totals["unknown"], totals["unknown"] + totals["eligible"])
-    return dict(totals, horizon=horizon, policies=results, versions=dict(VERSIONS))
+    return dict(totals, horizon=horizon, policies=results, versions=dict(VERSIONS),
+                liquidity=liquidity.report())
 
 
 def _number(value, low=1, high=4102444800):
