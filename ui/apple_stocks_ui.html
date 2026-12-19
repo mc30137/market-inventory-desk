@@ -3665,9 +3665,16 @@
       }
 
       const stratTag = v.cooldown.stratTag;
-      const activeRecBuyer = item.overrideBuyer && item.overrideBuyer > 0
-        ? Number(item.overrideBuyer)
-        : (item.isMarketWatch || cooldownOnly ? v.cooldown.activeBuyer : v.unitBuyer);
+      // No executable batch for open listings. Keep the reference quote out of totals.
+      let activeRecBuyer = v.unitBuyer;
+      if (item.overrideBuyer > 0) {
+        activeRecBuyer = Number(item.overrideBuyer);
+      } else if (item.isMarketWatch || cooldownOnly || (!item.excludedSelfUse && v.sellableQty <= 0)) {
+        // Local fee conversion rounds missing prices up to the minimum listing price.
+        const referenceBuyer = item.batchesMatrix?.[currentBatchKey()]?.[0]?.buyerYuan;
+        if (v.cooldown.activeBuyer > 0) activeRecBuyer = v.cooldown.activeBuyer;
+        else if (referenceBuyer > 0) activeRecBuyer = Number(referenceBuyer);
+      }
       const activeRecNet = buyerYuanToSeller(activeRecBuyer).sellerYuan;
       const activeRecRatio = (activeRecNet > 0 && item.unitBuyCost > 0)
         ? (item.unitBuyCost / activeRecNet) * 10.0

@@ -8,6 +8,8 @@ import http.client
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -331,6 +333,61 @@ class TestWave2CdpAndSessionGuards(unittest.TestCase):
 
 
 class TestWave2FrontendStaticContracts(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Node is required for detail rendering")
+    def test_detail_strategy_price_without_sellable_batches(self):
+        html = _read_text("ui/apple_stocks_ui.html")
+        names = ("getFeeParams sellerToBuyerCents buyerYuanToSeller currentBatchKey "
+                 "buildPyramidBatches buildPyramidBatchesLocal getCooldownForecast "
+                 "getItemValuationSummary renderDetailPanel renderMarketOrderTiersAndLegend").split()
+        script = "\n".join(re.search(r"^    function " + name + r"\(.*?^    }", html,
+                                     re.M | re.S).group() for name in names)
+        script += """
+        const assert = require('node:assert/strict');
+        const state = {}, elements = {};
+        const document = {
+          createElement() { return {appendChild(){}, classList:{add(){},remove(){}}}; },
+          getElementById(id) {
+            if (id === 'marketOrderTiersGrid') return null;
+            return elements[id] ||= this.createElement();
+          }
+        };
+        const escapeHtml = String, formatVolume = String, formatBestBid = String,
+              formatQuoteFreshness = String, renderMyActiveListingsCard = () => {},
+              drawAppleStocksChart = () => {}, getSelectedItem = () => selected;
+        let selected;
+        function check(strategy, extra, price) {
+          state.strategy = strategy;
+          selected = {quantity:10, sellableQuantity:0, batches:[], unitBuyCost:9.84,
+                      ask1:13.86, t1Buyer:13.99, t14Buyer:14.50, deadlineBuyer:13.77,
+                      vwap7d:14, p85_14d:14, slope7dPct:0, r2:0, ...extra};
+          renderDetailPanel();
+          const v = getItemValuationSummary(selected);
+          assert.equal(v.sellableQty, selected.sellableQuantity);
+          assert.equal(v.totalNet, selected.sellableQuantity ? 12 : 0);
+          assert.equal(elements.detailBuyerPrice.textContent, price);
+          if (!extra.excludedSelfUse) assert.ok(elements.legendRecSellPill.textContent.includes(price));
+          assert.ok(elements.legendAsk1Text.textContent.includes('¥13.86'));
+        }
+        for (const key of ['myPendingCount','myActiveListedCount','myOnHoldCount','myUnverifiedCount']) {
+          check('T1', {[key]:10}, '¥13.99');
+          assert.equal(elements.detailRatioPill.textContent, 'T+1 8.08 折');
+          assert.equal(elements.legendRecSellPill.textContent, 'T+1建议卖价 ¥13.99 (税后 ¥12.18 · 8.08折)');
+          check('T14', {[key]:10}, '¥14.50');
+          check('DEADLINE', {[key]:10}, '¥13.77');
+        }
+        check('T1', {myPendingCount:10, overrideBuyer:15}, '¥15.00');
+        check('T1', {cooldownQuantity:10}, '¥13.99');
+        check('T1', {isMarketWatch:true}, '¥13.99');
+        check('T1', {excludedSelfUse:true}, '参考 ¥13.99');
+        check('T1', {belowReservation:true}, '¥13.99');
+        assert.equal(elements.detailRatioPill.textContent, '低于底价');
+        const batch = {count:1, buyerYuan:13.80, sellerYuan:12};
+        check('T1', {sellableQuantity:1, batches:[batch]}, '¥13.80');
+        check('T1', {t1Buyer:0, batchesMatrix:{T1_flat:[batch]}}, '¥13.80');
+        check('T1', {t1Buyer:0}, '¥13.86');
+        """
+        subprocess.run(["node", "-"], input=script.encode(), check=True, timeout=10)
+
     def test_frontend_xss_tiers_chart_and_batch_contracts(self):
         html = _read_text(os.path.join("ui", "apple_stocks_ui.html"))
         server_py = _read_text(os.path.join("src", "apple_server.py"))

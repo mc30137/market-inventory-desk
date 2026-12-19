@@ -18,6 +18,10 @@
 - `launch_apple_webview_window` 在 `proc.wait()` 后必须进入 `wait_for_window_lifecycle()` 看门狗循环，防止 `msedge.exe` 启动器秒退误杀本地 HTTP 服务。
 - 运行时严禁注入演示库存（`AppleDesktopBackend` 默认 `valuations=[]`, `data_source="empty"`）；`build_demo_valuations()` 仅用于 `--headless-self-test` 和单测。
 
+### 详情建议价
+
+手动指定价优先。非自用且无可售件时，建议价、税后折数与图例按当前策略展示，缺价时依次检查后端参考批次与卖一。不得把本地最低手续费换算出的价格当作缺价参考。自用保留参考标记，低于底价保留拦截提示。展示价不生成可执行批次，不计入可售总额。回归见 `test_v30_wave2_security_frontend.py`。
+
 ### 定价复盘
 
 「刷新」旁的 `btnPricingReview` 打开原生对话框。所有动作经 `postJson` 调用 `POST /api/pricing_feedback`，复用 Host 和 CSRF 校验，响应只含汇总与账号切换序号。开启、暂停、清除、核对历史均校验序号，清除须经界面二次确认。打开和刷新报告只读本地数据，严禁在状态轮询里采样。手动核对仅读取成交历史，遵守限流，不改交易台账。
