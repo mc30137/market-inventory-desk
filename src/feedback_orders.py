@@ -148,6 +148,23 @@ def confirm(db, owner, response, now):
     return count
 
 
+def classify_offer(row, now: int) -> str:
+    """Classify one snapshot for the report without changing the stored state."""
+    state = row["state"]
+    if state not in ("listed", "hold", "pending"):
+        return state
+    observed = row["observed"]
+    if now - observed >= DAY:
+        return "unknown"
+    if state != "listed":
+        return state
+    # first_seen includes pending time. Age alone cannot confirm a listing at 24h.
+    first_seen = row["first_seen"]
+    if observed - first_seen >= DAY:
+        return "unsold_24h"
+    return "observing" if now - first_seen < DAY else "unknown"
+
+
 def summarize(db, owner, now):
     counts = Counter({k: 0 for k in ("total", "sold", "cancelled", "pending", "hold", "unknown",
                                      "observing", "unsold_24h", "net_known", "net_cents",
@@ -155,14 +172,7 @@ def summarize(db, owner, now):
     buyer = 0
     if db is not None:
         for row in db.execute("SELECT * FROM offers WHERE owner=?", (owner,)):
-            state = row["state"]
-            if state in ("listed", "hold", "pending") and now - row["observed"] >= DAY:
-                state = "unknown"
-            if state == "listed":
-                if row["observed"] - row["first_seen"] >= DAY:
-                    state = "unsold_24h"
-                else:
-                    state = "observing" if now - row["first_seen"] < DAY else "unknown"
+            state = classify_offer(row, now)
             counts["total"] += 1
             counts[state] += 1
             counts["linked"] += int(row["quote_at"] is not None)

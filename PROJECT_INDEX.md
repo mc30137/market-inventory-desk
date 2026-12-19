@@ -20,7 +20,7 @@
 | 10. 开始屏幕 | `start_menu.py`、后端 B7、B10 固定路由、界面 U7 | `pricing.py`, `steam_client.py`, `buff_sync.py`, `cdp_auto_auth.py` |
 | 11. 批量重挂与中断恢复 | `batch_relist_flow.py` 的 `BatchRelistCoordinator`、`_run_plan`，后端 B3、B10，界面 U9，台账见 `storage.py` | `pricing.py`, `buff_sync.py` |
 
-定价复盘见[使用说明](docs/PRICING_REPLAY.md)。策略对照搜 `PricingBaselineV34`、`freeze_quote`、`compare_items`。本地采样搜 `PricingFeedback`、`_observe_price_feedback`、`_notify_feedback`，核销证据搜 `feedback_orders.confirm`。
+定价复盘见[使用说明](docs/PRICING_REPLAY.md)。策略对照搜 `PricingBaselineV34`、`freeze_quote`、`compare_items`。本地采样搜 `PricingFeedback`、`_observe_price_feedback`、`_notify_feedback`。在 `feedback_orders.py` 中，核销证据见 `confirm`，单条挂单分类见 `classify_offer`，账号汇总见 `summarize`。
 
 定价后续工作见[开发计划](docs/PRICING_ROADMAP.md)。截止日搜 `SmartPricingEngine.compute_deadline_plan`、`_near_ask_quote`，成交样本搜 `_history_status`，买一数量搜 `SteamClient._best_bid`，可执行批次搜 `ItemValuation.get_active_batches`，缓存恢复搜 `from_cache_dict`、`build_pyramid_batches`。UU 路由搜 `_UUFirstHandler`、`steam_route_label`、`_build_opener`，挂单错误搜 `_listing_http_status`、`_sync_listings_once`，线路表单搜 `setSteamProxyForm`、`steamRoute`。
 

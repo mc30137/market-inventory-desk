@@ -7,13 +7,49 @@ import sqlite3
 import tempfile
 import threading
 import time
+from types import MappingProxyType
 import unittest
 from unittest.mock import Mock, patch
 
+from src import feedback_orders
 from src.apple_server import AppleDesktopBackend, create_apple_http_server
 from src.models import AppConfig, InventoryGroup, OrderTier, PricePoint, PriceHistory
 from src.pricing_feedback import PricingFeedback, RETENTION
 from src.pricing_replay import DAY
+
+
+class OfferClassificationTests(unittest.TestCase):
+    def test_report_time_boundaries(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript(feedback_orders.SCHEMA)
+        start = 10 * DAY
+        db.execute("INSERT INTO offers(owner,app,asset,opened,first_seen) VALUES(?,?,?,?,?)",
+                   (b"owner", 730, b"asset", start, start))
+
+        def check(state, seen_for, age, expected):
+            # Vary evidence duration separately from time since the last observation.
+            with self.subTest(state=state, seen_for=seen_for, age=age):
+                observed = start + seen_for
+                snapshot = dict(state=state, first_seen=start, observed=observed)
+                self.assertEqual(feedback_orders.classify_offer(MappingProxyType(snapshot), observed + age),
+                                 expected)
+                db.execute("UPDATE offers SET state=?, observed=?", (state, observed))
+                changes = db.total_changes
+                result = feedback_orders.summarize(db, b"owner", observed + age)
+                self.assertEqual(db.total_changes, changes)
+                self.assertEqual(result["total"], 1)
+                self.assertEqual(result[expected], 1)
+                self.assertEqual(result["unknown_pct"], 100 if expected == "unknown" else 0)
+
+        for delta in (-1, 0, 1):
+            check("listed", DAY - 2, 2 + delta, "observing" if delta < 0 else "unknown")
+            check("listed", DAY + delta, 2, "unknown" if delta < 0 else "unsold_24h")
+            for state, fresh in (("listed", "unsold_24h"), ("pending", "pending"), ("hold", "hold")):
+                check(state, DAY, DAY + delta, fresh if delta < 0 else "unknown")
+            for state in ("sold", "cancelled", "unknown"):
+                check(state, DAY, DAY + delta, state)
 
 
 class FeedbackTests(unittest.TestCase):
@@ -348,6 +384,35 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(self.store.observe_sales(self.sid, self.history(listing_id="")), 0)
         self.assertEqual(self.store.observe_sales(self.sid, self.history(listing_id="replacement")), 1)
         self.assertEqual(self.actual()["sold"], 1)
+
+    def test_pending_to_listed_preserves_first_seen_and_relist_resets_it(self):
+        self.enable()
+        self.listed(self.lid, status="pending")
+        self.now += DAY - 1
+        self.assertEqual(self.actual()["pending"], 1)
+        self.listed(self.lid)
+        self.assertEqual(self.actual()["observing"], 1)
+        self.now += 1
+        self.assertEqual(self.actual()["unknown"], 1)
+        self.listed(self.lid)
+        self.assertEqual(self.actual()["unsold_24h"], 1)
+        self.ledger.mark_cancelled(self.aid)
+        self.now += 1
+        self.listed("replacement")
+        report = self.actual()
+        self.assertEqual((report["total"], report["cancelled"], report["observing"]), (2, 1, 1))
+
+    def test_stale_then_confirmed_sale_without_amount_keeps_report_contract(self):
+        self.enable()
+        self.listed(self.lid)
+        self.now += DAY
+        self.assertEqual(self.actual()["unknown"], 1)
+        self.assertEqual(self.store.observe_sales(self.sid, self.history(received_amount=None)), 1)
+        self.now += DAY + 1
+        self.assertEqual(self.actual(), dict(
+            total=1, sold=1, cancelled=0, pending=0, hold=0, unknown=0, observing=0,
+            unsold_24h=0, net_known=0, net_cents=0, priced=1, linked=0,
+            mean_buyer=9999, unknown_pct=0))
 
     def test_missing_confirmation_after_24_hours_does_not_become_unsold_by_age_alone(self):
         self.enable()
