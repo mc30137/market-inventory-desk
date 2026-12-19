@@ -28,13 +28,18 @@ TABLES = (
 )
 
 
+def model_snapshot(cuts, model):
+    prior, scores, mapping = model
+    cells = {"|".join(map(str, key)): [score, mapping[int(score * 5)]]
+             for key, score in scores.items() if int(score * 5) in mapping}
+    payload = json.dumps(dict(engine=VERSION, cuts=cuts, baseline=prior, cells=cells),
+                         sort_keys=True, allow_nan=False)
+    return hashlib.sha256(payload.encode()).hexdigest(), payload
+
+
 def register(db, owner, now, horizon, cuts, approved):
-    for kind, (prior, scores, mapping) in approved.items():
-        cells = {"|".join(map(str, key)): [score, mapping[int(score * 5)]]
-                 for key, score in scores.items() if int(score * 5) in mapping}
-        payload = json.dumps(dict(engine=VERSION, cuts=cuts, baseline=prior, cells=cells),
-                             sort_keys=True, allow_nan=False)
-        version = hashlib.sha256(payload.encode()).hexdigest()
+    for kind, model in approved.items():
+        version, payload = model_snapshot(cuts, model)
         db.execute("INSERT OR REPLACE INTO shadow_models VALUES(?,?,?,?,?,?)",
                    (owner, horizon, kind, now, version, payload))
     return sorted(approved)
@@ -130,7 +135,7 @@ def _match(db, owner, p, now):
     return "matched", sample
 
 
-def _score(db, owner, now, kind, rows, failed):
+def _score(db, owner, now, kind, rows, failed, scored=None):
     counts = Counter(dict.fromkeys(("waiting", "missing", "mismatch", "matched"), 0))
     selected, by_key = [], {}
     for p in rows:
@@ -141,6 +146,8 @@ def _score(db, owner, now, kind, rows, failed):
             by_key[sample.batch] = p
     independent, _ = thin(selected)
     usable = [s for s in independent if s.outcome is not None]
+    if scored is not None:
+        scored.update((s.batch, s) for s in usable)
     total = len(independent) + counts["mismatch"] + counts["missing"]
     stats = _stats(usable, total, kind)
     if failed:

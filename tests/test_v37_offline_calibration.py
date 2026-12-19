@@ -213,6 +213,25 @@ class StoreTests(unittest.TestCase):
         self.assertNotIn(self.sid.encode(), proc.stdout + proc.stderr)
         self.assertIsNone(json.loads(proc.stdout)["evaluations"]["batch"]["metrics"])
 
+    def test_all_windows_no_store_is_unknown_and_cannot_register(self):
+        path = self.root / "config.json"
+        path.write_text(json.dumps(dict(steam_id=self.sid)), "utf-8")
+        args = [sys.executable, "-m", "src.offline_calibration", "--config", str(path),
+                "--horizon", "ALL", "--cuts", "2024-01-01", "2024-02-01", "2024-03-01", "2024-04-01"]
+        data = json.loads(subprocess.check_output(args, timeout=10))
+        self.assertFalse(data["ready_for_review"] or data["rollout_allowed"])
+        self.assertEqual(set(data["pending"]), {"T1", "T14", "DEADLINE"})
+        for window in data["windows"].values():
+            report = window["readiness"]
+            self.assertFalse(report["store_present"])
+            for row in report["kinds"].values():
+                self.assertIsNone(row["coverage_pct"])
+                self.assertIsNone(row["forward"]["metrics"])
+                self.assertIn("training_unknown", row["blockers"])
+        proc = subprocess.run(args + ["--register-shadow"], capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode, 2)
+        self.assertFalse(self.store.path.exists())
+
     @unittest.skipUnless(shutil.which("node"), "Node needed for diagnostic rendering")
     def test_render_diagnostics(self):
         html = (Path(__file__).resolve().parents[1] / "ui/apple_stocks_ui.html").read_text("utf8")

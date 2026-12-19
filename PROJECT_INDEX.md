@@ -8,7 +8,7 @@
 
 | 任务 | 最小读取范围（Python 模块在 `src/`） | 额外禁读 |
 |---|---|---|
-| 1. 定价与手续费 | `pricing.py`、`models.py`，回放见 `pricing_replay.py`、`liquidity_review.py`、`offline_calibration.py`，盘口与历史来源另走第 2 域 | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
+| 1. 定价与手续费 | `pricing.py`、`models.py`，回放见 `pricing_replay.py`、`liquidity_review.py`、`offline_calibration.py`，全窗口评审见 `feedback_readiness.py`，盘口与历史来源另走第 2 域 | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
 | 2. 库存同步与缓存 | `steam_client.py`、`inventory_sync_flow.py`、`storage.py`、后端 B8 | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
 | 3. 挂单巡检与对账 | `listing_patrol_mixin.py`、`storage.py`、后端 B4，复盘见 `feedback_orders.py`、`feedback_evidence.py`、`feedback_quality.py`、`feedback_cohorts.py`、`forward_review.py`、`pricing_feedback.py` | `ui/*`, `buff_sync.py`, `cdp_auto_auth.py` |
 | 4. 批量上架 | `batch_sell_flow.py`、`storage.py`、后端 B3 和 B10 的批量路由 | `pricing.py`, `buff_sync.py` |

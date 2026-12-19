@@ -105,6 +105,13 @@ def _metrics(pairs):
                 ece=round(error / len(pairs), 6), bins=reliability)
 
 
+def shifted(shifts, before, after):
+    return bool(before and after and any(
+        abs(g["before"] * after - g["after"] * before) * 100 >
+        CHECKS["max_shift_pp"] * before * after
+        for groups in shifts.values() for g in groups))
+
+
 def evaluate(rows, cuts, kind, passed, approved=None):
     in_scope = [r for r in rows if r.quote is None or cuts[0] <= r.quote < cuts[-1]]
     selected, removed = thin(in_scope)
@@ -122,11 +129,8 @@ def evaluate(rows, cuts, kind, passed, approved=None):
     for name in PERIODS[1:]:
         other = folds[name]
         shifts[name] = distribution(train, other)
-        if train and other:
-            if any(abs(g["before"] * len(other) - g["after"] * len(train)) * 100 >
-                   CHECKS["max_shift_pp"] * len(train) * len(other)
-                   for groups in shifts[name].values() for g in groups):
-                blockers.append(name + "_shift")
+        if shifted(shifts[name], len(train), len(other)):
+            blockers.append(name + "_shift")
     result = dict(periods=reports, discarded=removed, exclusions=exclusions,
                   shifts=shifts, blockers=blockers, metrics=None)
     if blockers:
@@ -155,11 +159,14 @@ def main():
     from src.pricing_feedback import PricingFeedback
     parser = argparse.ArgumentParser(description="默认只读本地复盘，时间边界均为 UTC 日期，右端不含。")
     parser.add_argument("--config", required=True, type=Path)
-    parser.add_argument("--horizon", choices=HORIZONS, required=True)
+    parser.add_argument("--horizon", choices=(*HORIZONS, "ALL"), required=True,
+                        help="ALL 只读核验全部窗口的 v3.8 评审条件")
     parser.add_argument("--cuts", nargs=4, required=True, metavar="YYYY-MM-DD")
     parser.add_argument("--register-shadow", action="store_true",
                         help="仅在已开启复盘且通过校准门槛时，保存本账号后续模拟预测所用参数")
     args = parser.parse_args()
+    if args.horizon == "ALL" and args.register_shadow:
+        parser.error("全窗口评审只读，注册预测须单独指定窗口。")
     try:
         cuts = tuple(int(dt.datetime.strptime(v, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc).timestamp())
                      for v in args.cuts)
@@ -168,8 +175,13 @@ def main():
         if not sid or sid == "0" or str(config.get("currency", 23)) != "23":
             raise ValueError("missing CNY account")
         ledger = args.config.parent / (config.get("listed_assets_file") or "listed_assets.json")
-        result = PricingFeedback(ledger).calibrate(sid, args.horizon, cuts,
-                                                  register=args.register_shadow)
+        store = PricingFeedback(ledger)
+        if args.horizon == "ALL":
+            windows = {h: store.calibrate(sid, h, cuts) for h in HORIZONS}
+            pending = [h for h, report in windows.items() if not report["readiness"]["ready_for_review"]]
+            result = dict(windows=windows, pending=pending, ready_for_review=not pending, rollout_allowed=False)
+        else:
+            result = store.calibrate(sid, args.horizon, cuts, register=args.register_shadow)
     except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError, sqlite3.Error):
         parser.error("请检查本地人民币账号配置、复盘库及四个已到达的递增日期。")
     json.dump(result, sys.stdout, ensure_ascii=True, indent=2, allow_nan=False)

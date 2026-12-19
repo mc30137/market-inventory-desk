@@ -14,6 +14,8 @@ from src import feedback_orders as orders, forward_review
 from src.apple_server import AppleDesktopBackend
 from src.batch_sell_flow import BatchSellCoordinator
 from src.feedback_evidence import submission
+from src.feedback_cohorts import Sample
+from src.feedback_readiness import assess_kind, improves
 from src.feedback_quality import save_plan
 from src.models import AppConfig, InventoryGroup, OrderTier, PricePoint, SellResult
 from src.pricing_replay import DAY, freeze_quote
@@ -108,10 +110,10 @@ class ForwardTests(unittest.TestCase):
         self.assertEqual(self.client.fetch_market_sale_history.call_args.kwargs["max_pages"], 1)
         self.assertEqual(self.store.report(self.sid)["actual"]["sold"], 0)
 
-    def seed(self):
+    def seed(self, positives=(50, 70, 40), forward=False):
         frame = freeze_quote(self.val(), self.now, 0, "T1")
         with self.store._session(self.sid) as (db, owner, _):
-            for fold, positive in enumerate((50, 70, 40)):
+            for fold, positive in enumerate(positives, 3 if forward else 0):
                 for i in range(100):
                     ts = self.cuts[fold] + i % 10 * DAY
                     run = "group-{}-{}".format(fold, i)
@@ -121,6 +123,11 @@ class ForwardTests(unittest.TestCase):
                     key = orders.batch_key(owner, run, 730, item)
                     db.execute("INSERT INTO quotes VALUES(?,?,?,?,?)",
                                (owner, 730, item, ts, json.dumps(dict(frame, at=ts))))
+                    if forward:
+                        v = self.val(run, ids)
+                        v.cached_at = ts
+                        forward_review.predict(db, owner, ts, run, [
+                            (730, run, aid, submission(run, "T1", v), 100) for aid in ids])
                     sold = i < positive
                     for aid in ids:
                         db.execute("INSERT INTO offers(owner,app,item,asset,opened,first_seen,observed,"
@@ -158,6 +165,30 @@ class ForwardTests(unittest.TestCase):
         with self.store._session(self.sid, readonly=True) as (db, _, _):
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
         self.assertEqual(self.forecasts(), [])
+
+    def test_readiness_requires_independent_future_and_matching_version(self):
+        self.seed((50, 70, 70))
+        initial = self.store.calibrate(self.sid, "T1", self.cuts, register=True)
+        self.assertFalse(initial["readiness"]["ready_for_review"])
+        self.seed((70,), forward=True)
+        self.now += 11 * DAY
+        def audit():
+            return self.store.calibrate(self.sid, "T1", self.cuts)["readiness"]
+        result = audit()
+        for kind in ("unit", "batch"):
+            review = result["kinds"][kind]
+            self.assertEqual(review["blockers"], [])
+            self.assertEqual(review["coverage_pct"], 100)
+            self.assertEqual(review["scored"], 100)
+        self.assertTrue(result["ready_for_review"])
+        self.assertFalse(result["rollout_allowed"])
+        with self.store._session(self.sid) as (db, _, _):
+            db.execute("UPDATE predictions SET version='different' WHERE kind='batch'")
+        result = audit()
+        self.assertTrue(result["kinds"]["unit"]["ready_for_review"])
+        self.assertFalse(result["ready_for_review"])
+        self.assertEqual(result["kinds"]["batch"]["uncovered"], 100)
+        self.assertNotIn("group-3-", json.dumps(result))
 
     def test_registration_is_explicit_gated_and_account_scoped(self):
         empty = self.store.calibrate(self.sid, "T1", self.cuts, register=True)
@@ -285,3 +316,35 @@ class ForwardTests(unittest.TestCase):
         assert(el("reviewStopShadow").hidden);
         """
         subprocess.run(["node", "-"], input=js.encode(), timeout=10, check=True)
+
+
+class DecisionTests(unittest.TestCase):
+    good = dict(baseline=dict(ece=.2, brier=.25), raw=dict(ece=.1, brier=.22),
+                calibrated=dict(ece=.05, brier=.21))
+
+    def evaluate(self, count=90, shifted=18, repeated=False, worse=False):
+        def sample(i, t, high=False):
+            return Sample((730, i), (i,), str(i), t, t, t+1, t+1,
+                          ("730", "case", "6-7", "350+" if high else "35-349", "tight", "6h"),
+                          0, i % 2)
+        past = [sample(-i, 1) for i in range(1, 101)]
+        future = [sample(i, 40, i <= shifted) for i in range(1, 101)]
+        if repeated:
+            future[0] = future[0]._replace(assets=(-1,))
+        metrics = dict(self.good, calibrated=self.good["raw"]) if worse else self.good
+        return assess_kind(past, future, (1, 10, 20, 40), dict(unit_pass=True), "unit",
+                           dict(blockers=[], metrics=metrics), dict(issued=count, metrics=metrics),
+                           {s.batch: s for s in future[:count]})
+
+    def test_coverage_and_shift_inclusive_boundaries(self):
+        self.assertTrue(self.evaluate()["ready_for_review"])
+        self.assertIn("forecast_coverage", self.evaluate(89, 0)["blockers"])
+        self.assertIn("training_shift", self.evaluate(90, 19)["blockers"])
+
+    def test_reused_asset_across_cut_is_rejected(self):
+        self.assertIn("non_independent_or_unmatched", self.evaluate(repeated=True)["blockers"])
+
+    def test_both_metrics_must_beat_both_comparators(self):
+        self.assertFalse(improves(None))
+        self.assertFalse(improves(dict(self.good, baseline=dict(ece=.04, brier=.3))))
+        self.assertEqual(self.evaluate(worse=True)["blockers"], ["holdout_error", "forward_error"])

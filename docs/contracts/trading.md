@@ -51,6 +51,8 @@
 
 ### v3.7 实际挂单证据
 
+- `feedback_readiness` 仅经离线评估调用。按相同日期和参数版本匹配留出后的新执行，未覆盖的合格挂单保留在分母。跨期资产重复、同品重叠、缺少比较组或误差未改善均不得通过。[全窗口检查](../PRICING_REPLAY.md#v38-评审条件)只读，禁止注册、联网或修改交易策略。回归见 `test_v37_forward_review.py` 和 `test_v37_offline_calibration.py`。
+
 - 仅已开启记录的账号可在采样写入事务中升级复盘库。格式 1 至 4 只读兼容，既有行不补证据。挂单结果仅通过台账保存后的回调传递。格式 3 在固定队列执行前独立记录匿名计划，计划不证明已发单。格式 4 记录首次核销时间及各窗口到期在售证据的首次观察时间，重复核销不改原时间。不写交易台账，不触发网络请求或交易重试。
 - 任务随机值按本机、账号、游戏、饰品派生匿名批次键，不回传明细。执行策略来自发单路径，`execution_quote_at` 仅关联当前估值的同秒本地样本，禁止用最近报价推断。卖家提交价、首次在售买家价、实际成交实收分开记录。首次在售缺价或仅有手续费估算时留空。
 - `feedback_evidence.classify_window` 独立于原有 `classify_offer`。窗口及局限见[复盘说明](../PRICING_REPLAY.md#v37-首次在售与实际窗口)。回归见 `test_v37_execution_evidence.py`、`test_v32_batch_relist_progress.py` 和 `test_v29_listing_schema_and_ctx16_fix.py`。

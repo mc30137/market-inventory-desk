@@ -264,6 +264,7 @@ class PricingFeedback:
     def calibrate(self, sid, horizon, cuts, *, register=False):
         """Explicit offline evaluation only. No UI poll or trade calls this method."""
         from src.offline_calibration import CHECKS, evaluate, validate_cuts
+        from src.feedback_readiness import assess
         if horizon not in HORIZONS:
             raise ValueError("invalid horizon")
         now = int(self.clock())
@@ -273,11 +274,15 @@ class PricingFeedback:
                 raise ValueError("enable feedback before registration")
             _, quality, cohorts = self._audit(db, owner, now, horizon, sid in self._failed_accounts,
                                               (cuts[0], cuts[-1]))
-        approved = {} if register else None
-        evaluations = {kind: evaluate(rows, cuts, kind, quality[kind + "_pass"], approved)
-                       for kind, rows in cohorts.samples.items()}
+            approved = {}
+            evaluations = {kind: evaluate(rows, cuts, kind, quality[kind + "_pass"], approved)
+                           for kind, rows in cohorts.samples.items()}
+            failed = sid in self._failed_accounts
+            _, recent, future = self._audit(db, owner, now, horizon, failed, (cuts[-1], now + 1))
+            readiness = assess(db, owner, now, horizon, cuts, cohorts, future, recent,
+                               evaluations, approved, failed)
         registered = []
-        if approved:
+        if register and approved:
             def save(db, active, current, stamp):
                 if active != owner or current["since"] != account["since"] or stamp < now:
                     return None
@@ -286,7 +291,8 @@ class PricingFeedback:
             if not registered:
                 raise ValueError("registration failed")
         return dict(horizon=horizon, cuts_utc=list(cuts), checks=CHECKS.copy(), quality=quality,
-                    diagnostics=cohorts.diagnostics(), evaluations=evaluations, registered=registered)
+                    diagnostics=cohorts.diagnostics(), evaluations=evaluations, registered=registered,
+                    readiness=readiness)
 
     def report(self, sid, horizon="T1"):
         if horizon not in HORIZONS:
